@@ -1,6 +1,6 @@
 """Subcommand router: pure routing, zero business logic.
 
-Maps the first argv token to one of the eight entry modules and
+Maps the first argv token to one of the nine entry modules and
 delegates the remaining argv unchanged to that module's ``main``.
 Empty argv routes to the help entry (general overview, stdout,
 exit 0); an unknown token also routes to the help entry, which
@@ -24,6 +24,7 @@ from gleam.entries import (
     investigate,
     repology,
     searxng,
+    serve,
     udd,
     version,
 )
@@ -39,6 +40,7 @@ _ROUTES = {
     "check": check,
     "investigate": investigate,
     "searxng": searxng,
+    "serve": serve,
     "help": help_entry,
     "version": version,
 }

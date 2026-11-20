@@ -29,7 +29,7 @@ from gleam.router import dispatch
 from tests._helpers import capture_run as run_main
 
 MODULES = ("udd", "bts", "repology", "check", "investigate", "searxng",
-           "help", "version")
+           "serve", "help", "version")
 # Real flags from each module's parser surface; help (positional only)
 # and version (no fields) define none.
 PRIMARY_FLAGS = {
@@ -39,6 +39,7 @@ PRIMARY_FLAGS = {
     "check": "--store",
     "investigate": "--max-report-repairs",
     "searxng": "--start",
+    "serve": "--stop",
 }
 VERSION_SHAPE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+\Z")
 PYPROJECT = Path(__file__).resolve().parents[1] / "pyproject.toml"

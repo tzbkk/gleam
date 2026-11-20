@@ -1,6 +1,6 @@
 """help - show the gleam overview or one module's own help
 
-With no argument, print the one-page overview of all eight modules.
+With no argument, print the one-page overview of all nine modules.
 With a module name, print that module's own self-contained help: what
 it does, its modes, every flag with its default, exit codes, storage
 behavior, and examples. The module name is a positional argument, not
@@ -12,7 +12,7 @@ Usage: gleam help [MODULE]
 
 Argument:
   MODULE    one of: udd, bts, repology, check, investigate, searxng,
-            help, version (omitted: the overview)
+            serve, help, version (omitted: the overview)
 
 Output: the requested text on stdout, exit 0. On a usage error the
 diagnostic goes to stderr, nothing goes to stdout, and the exit code
@@ -48,7 +48,7 @@ __all__ = ["general_help", "main", "module_help", "parser"]
 
 _MODULE = "help"
 
-#: Import paths of the eight entry modules, keyed by target name
+#: Import paths of the nine entry modules, keyed by target name
 #: (canonical order). Resolved lazily per delegation so that the
 #: overview path imports no heavyweight module stack.
 _ENTRY_MODULES = {
@@ -58,6 +58,7 @@ _ENTRY_MODULES = {
     "check": "gleam.entries.check",
     "investigate": "gleam.entries.investigate",
     "searxng": "gleam.entries.searxng",
+    "serve": "gleam.entries.serve",
     "help": "gleam.entries.help",
     "version": "gleam.entries.version",
 }
@@ -77,6 +78,7 @@ _OVERVIEW = textwrap.dedent(
       check        validate an evidence store for structural integrity
       investigate  run a bounded tool-calling investigation of one package
       searxng      manage the local SearXNG search service (start/stop/validate)
+      serve        run the task scheduler and its read-only web panel
       help         show this overview or one module's own help
       version      print the gleam version
 
@@ -94,7 +96,7 @@ def parser(
 
     The flag surface is the declarative ``MODULE_SPECS["help"]``:
     one optional positional ``target_module`` restricted to
-    the eight module names. Unknown flags (including ``-h``/``--help``),
+    the nine module names. Unknown flags (including ``-h``/``--help``),
     unknown targets (choice violation), and extra positionals
     raise ``UsageError`` here.
     """

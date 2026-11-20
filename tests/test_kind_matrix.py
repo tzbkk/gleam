@@ -1,4 +1,4 @@
-"""Status x kind reachability matrix for all eight entries.
+"""Status x kind reachability matrix for all nine entries.
 
 Every REACHABLE combo below is produced by the REAL entry -- ``main()``
 with ``--json`` (adapter classes / model client doubled exactly like
@@ -13,7 +13,7 @@ test pins three things at once:
    only from the frozen mapper table: ok -> 0, and each of
    partial / failed / storage-error -> 1.
 
-Combo census (26 reachable + 2 asserted-unreachable = 28 minimum):
+Combo census (27 reachable + 2 asserted-unreachable = 29 minimum):
 
 - udd: (ok, list-datasets), (ok, query-result), (partial,
   query-result), (failed, query-result)
@@ -30,6 +30,12 @@ Combo census (26 reachable + 2 asserted-unreachable = 28 minimum):
   searxng-started) via a faked bring-up guard refusal; (ok,
   searxng-stopped) via the faked absent no-op, (failed,
   searxng-stopped) via a faked daemon-unreachable refusal
+- serve: (ok, serve-stopped) via run() with the panel server and
+  scheduler faked to an immediate graceful stop (a live serve would
+  block on the serve loop forever). Serve's exit paths that carry no
+  Result at all -- usage/registry/state exit 2, bind failure exit 1,
+  second-signal 130/143, and the --stop/--status action exits -- are
+  pinned in tests/test_entry_serve.py, outside this matrix.
 - help: (ok, help); version: (ok, version) -- informational
   stdout-only shells: no Result, no JSON kind exists, so they
   are pinned as exit 0 == ``exit_code_for("ok")`` plus non-empty stdout
@@ -52,6 +58,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -91,6 +98,8 @@ from gleam.entries.searxng import (
     KIND_SEARXNG_VALIDATED,
 )
 from gleam.entries.searxng import main as searxng_main
+from gleam.entries.serve import KIND_SERVE_STOPPED
+from gleam.entries.serve import main as serve_main
 from gleam.entries.version import main as version_main, version_string
 
 # Fixture doubles reused wholesale from the entry tests.
@@ -110,6 +119,7 @@ from tests.test_entry_investigate import (
 )
 from tests.test_entry_udd import fake_udd_result
 from tests.test_entry_repology import fake_repology_result
+from tests.test_entry_serve import faked_serve_run
 from tests.test_searxng_validate import blocker_outcome, pass_outcome
 
 UDD_WHERE = "gleam.core.sources.udd"
@@ -344,6 +354,27 @@ class SearxngMatrix(MatrixTestCase):
                    return_value=blocker_outcome()):
             code, payload = self._searxng_main_json(["--validate"])
         self.assertCombo(code, payload, "failed", KIND_SEARXNG_VALIDATED)
+
+
+class ServeMatrix(MatrixTestCase):
+    """(ok, serve-stopped) via the entry's faked internal chain: a
+    real registry loads in a tmp store, the panel server and
+    scheduler are faked to an immediate graceful stop, and the
+    handlers-installer fires the stop from a side thread (a live
+    serve would block on its loop forever)."""
+
+    def test_serve_ok_serve_stopped(self):
+        with tempfile.TemporaryDirectory() as store:
+            with open(os.path.join(store, "gleam-sigma.tasks.json"),
+                      "w", encoding="utf-8") as fh:
+                json.dump({"tasks": []}, fh)
+            with faked_serve_run():
+                out, err = io.StringIO(), io.StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    code = serve_main(["--store", store, "--json"])
+        self.assertEqual(err.getvalue(), "", err.getvalue())
+        payload = json.loads(out.getvalue())
+        self.assertCombo(code, payload, "ok", KIND_SERVE_STOPPED)
 
 
 class InvestigateMatrix(MatrixTestCase):

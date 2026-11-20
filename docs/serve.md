@@ -1,0 +1,113 @@
+# Serve: declarative scheduler + read-only panel
+
+`gleam serve` is a single-process, pure-standard-library daemon that (1) reads an operator-authored task registry, (2) runs `investigate`/`check` tasks on fixed intervals via child processes (`python -m gleam ...`), one at a time, most-overdue-first, and (3) serves a read-only HTTP panel of the evidence store. It stays in the foreground; lifecycle is signals plus `--stop`/`--status` action flags backed by a pid file.
+
+## The task registry: `<store>/gleam-sigma.tasks.json`
+
+You author this file; serve validates it strictly at startup (every problem is a usage error: exit 2, stderr diagnostic, nothing runs).
+
+Shape:
+
+```json
+{
+  "tasks": [
+    {
+      "name": "daily-archaeology",
+      "type": "investigate",
+      "enabled": true,
+      "interval_s": 21600,
+      "timeout_s": 7200,
+      "params": {
+        "packages_file": "lists/core.txt",
+        "model": "my-model",
+        "model_base": "http://127.0.0.1:8000/v1"
+      }
+    },
+    {
+      "name": "store-check",
+      "type": "check",
+      "interval_s": 3600,
+      "params": {}
+    }
+  ]
+}
+```
+
+Field rules:
+
+- Top level: an object with exactly one key `tasks` (a list; an empty list is a valid idle serve). Any other top-level key is refused.
+- `name`: lowercase slug matching `^[a-z0-9][a-z0-9-]{0,63}$`, unique across the file.
+- `type`: `"investigate"` or `"check"`.
+- `enabled`: boolean, default `true`. Disabled tasks are rendered on the panel but never scheduled; delete or disable a task by editing this file (there is no UI write, ever).
+- `interval_s`: required integer, 60..2147483647.
+- `timeout_s`: optional integer, 60..86400, default 3600. A child that exceeds it is killed (process group) and recorded as `"timeout"`; the next package of the cycle still runs.
+- `params` (investigate): exactly one of `package` (a single package name) or `packages_file` (see below), plus `model` and `model_base` (presence checked at load; their values are the child's job to validate). Every other key must be a real `investigate` flag (the allowlist is computed from investigate's own flag table, so new investigate flags become task params automatically). The serve-owned keys are refused: `store`, `json`, `verbose`, `env_file`, `origin`, and `packages_file` never reaches the child as a flag (serve resolves the list and passes `--package` itself). `origin` is refused because serve always injects its own `serve/<task>/<package>` provenance into every scheduled run's `run.json`.
+- `params` (check): must be `{}` — serve passes its own `--store`.
+- Unknown fields inside a task entry are refused.
+
+Load-time validation checks shape, presence, and the allowlist only. Value semantics (URL shapes, numeric ranges inside `params`) belong to the child entry: a bad value surfaces later as a failed cycle, never as a load error.
+
+## Package list files
+
+A `packages_file` value is relative to the store root (or absolute) and must resolve inside it — `../` and symlink escapes are refused, and the file must exist at serve startup (typo guard). It is re-read at every cycle start, so edits take effect without restarting serve. Format: one package name per line; `#` starts a comment; blank lines are ignored. Zero packages means a successful no-op cycle.
+
+## Scheduling semantics
+
+- Intervals are measured from each cycle's **completion**: a task re-arms at `last_completion + interval_s`.
+- A **failed run consumes its slot**: the next attempt is a full interval later (no tight retry loop).
+- **Catch-up after downtime**: missed time is not forgotten — overdue tasks run as soon as serve is running again, most-overdue first (ties resolve to registry order).
+- **One child at a time**: the executor is strictly serial; a global invariant of at most one task subprocess at any instant.
+- A never-run task is due immediately at serve startup.
+- `interval_s` edits take effect at the next due-time computation (no restart needed).
+
+The scheduler keeps its history in `<store>/gleam-sigma.state.json` (machine-owned; per-task last completion, consecutive failures, and the last 50 cycles with each child's outcome and, on failed cycles, the tail of the first failed child's output). If that file is ever corrupt, serve refuses to start and says so; deleting it resets scheduler history (tasks simply look never-run).
+
+## The HTTP panel
+
+Read-only, GET only, no JavaScript, no CSS, no cookies, no auth — bind it to loopback (the default) and keep it there. Default URL: `http://127.0.0.1:8090`.
+
+| Route | What it shows |
+|---|---|
+| `GET /` | Dashboard: one section per task (status, on/off, interval, next due / overdue, consecutive failures). |
+| `GET /tasks/{name}` | The task's packages with run counts, its registry entry, and its cycle history (failed cycles nest the captured output tail). |
+| `GET /tasks/{name}/{package}` | All runs of that package in the store — manual runs included; the `origin` line distinguishes scheduled (`serve/<task>/<package>`) from manual. |
+| `GET /runs/{run_id}` | The run's `run.json` (origin included) and its evidence groups. |
+| `GET /runs/{run_id}/file?path=REL` | A file inside that run, as plain text (jailed to the run directory; capped at 256 KB with a truncation marker). |
+
+POST/PUT/DELETE/PATCH answer `405`. There is no refresh, no trigger button, and no toggle: manual runs come from the CLI (`gleam investigate ...`), enable/disable comes from editing the registry file.
+
+## Lifecycle, exit codes
+
+`gleam serve` runs in the foreground. The first `SIGINT` (Ctrl-C) or `SIGTERM` walks the graceful ladder: stop the HTTP server, bring an in-flight child down its own SIGTERM → grace → SIGKILL ladder, record the interrupted cycle, save state, remove the pid file, print the shutdown Result, exit 0. A **second** signal during shutdown skips the waiting: it SIGKILLs the in-flight child immediately and exits 130 (SIGINT) / 143 (SIGTERM).
+
+- exit 0 — clean stop; the `serve-stopped` Result reports `bind`, `port`, `store`, `uptime_s`, `tasks_executed` (cycles run), `cycles_completed`, `http_requests`, and `child_forced_kill` (children ended by timeout or shutdown kills).
+- exit 2 — usage errors, or registry/state validation failures (stderr diagnostic, no Result).
+- exit 1 — the panel address could not be bound (one stderr line, no Result).
+- `--stop`: exit 0 when nothing was running (a missing, stale, garbage, or foreign pid file is a success no-op that also removes the file) or when the process exited within the wait window; exit 1 with a stderr escalation line if it survived.
+- `--status`: exit 0 running, 1 not running.
+
+Serve defines no `.env` key and reads nothing from `.env`; model configuration reaches children explicitly through task `params`.
+
+## Running in the background
+
+There is no `--start` because serve has no external runner to hand the process to (unlike `searxng`, which delegates to Docker); self-daemonization is deliberately rejected. Use your operating system:
+
+```bash
+# nohup: survive the terminal, log to a file
+nohup python -m gleam serve --store runs >serve.log 2>&1 &
+
+# tmux: keep a pane you can watch
+tmux new-session -s gleam-serve 'python -m gleam serve --store runs'
+
+# systemd (user or system unit): ExecStart wiring SIGTERM to the
+# graceful ladder; Type=exec + TimeoutStopSec >= 40 covers the stop wait
+[Unit]
+Description=gleam serve
+[Service]
+ExecStart=/usr/bin/env python -m gleam serve --store /srv/gleam/runs
+TimeoutStopSec=45
+[Install]
+WantedBy=default.target
+```
+
+`gleam serve --stop --store <store>` sends SIGTERM and waits (35 s) for that graceful exit; `gleam serve --status --store <store>` reports the pid and address. Both combine only with `--store` (and `--verbose`).

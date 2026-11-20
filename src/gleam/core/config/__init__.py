@@ -16,7 +16,7 @@ end-to-end tests):
   classes; both subclass :class:`gleam.core.result.UsageError` so the
   exit-2 path stays unified.
 - :data:`ENV_KEYS` / :data:`ALL_ENV_KEYS` / :data:`MODULE_SPECS` — the
-  closed ``GLEAM_*`` key table and the eight modules' flag
+  closed ``GLEAM_*`` key table and the nine modules' flag
   surfaces, as data.
 
 The whole package is offline and side-effect free apart from reading

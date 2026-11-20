@@ -112,7 +112,7 @@ class DiagnosticItem:
 
 @dataclass(frozen=True, kw_only=True)
 class Result:
-    """Unified business Result shell shared by all eight entry modules.
+    """Unified business Result shell shared by all nine entry modules.
 
     Field order mirrors the golden serialization order. The
     constructor validates every invariant eagerly and raises ``ValueError``

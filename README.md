@@ -6,13 +6,13 @@ Gleam is Debian QA evidence-investigation infrastructure. It collects verifiable
 
 ## Quick start
 
-The CLI has eight modules: `udd`, `bts`, `repology`, `check`, `investigate`, `searxng`, `help`, and `version`. Install the Python dependencies (trafilatura for HTML body text, markdown-it-py for README markdown, verbatimeter for quote verification, pg8000 for the UDD database connection; everything else is the standard library), then try the offline commands:
+The CLI has nine modules: `udd`, `bts`, `repology`, `check`, `investigate`, `searxng`, `serve`, `help`, and `version`. Install the Python dependencies (trafilatura for HTML body text, markdown-it-py for README markdown, verbatimeter for quote verification, pg8000 for the UDD database connection; everything else is the standard library), then try the offline commands:
 
 ```bash
 cd /path/to/gleam
 uv venv .venv && uv pip install -r requirements.txt    # or: uv sync
 
-python -m gleam help                    # one-page overview of all eight modules
+python -m gleam help                    # one-page overview of all nine modules
 python -m gleam help investigate        # one module's self-contained help
 python -m gleam version                 # print the gleam version
 python -m gleam udd --list-datasets     # the 18-dataset catalog, no database contact
@@ -35,7 +35,7 @@ python -m gleam investigate --package wizznic --store runs \
 
 `investigate` rejects startup without a model name and endpoint (exit 2) before it creates any run directory.
 
-## The eight modules
+## The nine modules
 
 ### udd
 
@@ -86,6 +86,14 @@ Flags: `--image REF` (default `searxng/searxng:latest`), `--name NAME` (default 
 
 Deployment shape: the official `docker.io/searxng/searxng` image, bound to `127.0.0.1:8888` by default, no host networking, no privileged mode, no docker socket mounted. The shipped `searxng-settings.yml` (package data under `src/gleam/data/`, mounted read-only at bring-up) enables the JSON format and disables the limiter for local-only use; its loopback-only `secret_key` is a deliberate public constant, replaced only if you ever expose the service beyond loopback.
 
+### serve
+
+Run scheduled `investigate`/`check` tasks from an operator-authored task registry (`<store>/gleam-sigma.tasks.json`, see [docs/serve.md](docs/serve.md)) and serve a read-only, zero-JS, zero-CSS HTML panel of the evidence store at `http://127.0.0.1:8090` (dashboard → task → package → run list → run detail → file view; GET only). Tasks run one at a time, most-overdue-first, on fixed intervals measured from each run's completion; a failed run consumes its slot, and missed time after downtime catches up. The command stays in the foreground: stop it with Ctrl-C/SIGTERM or `gleam serve --stop`; backgrounding belongs to nohup/tmux/systemd (there is deliberately no `--start`).
+
+Flags: `--store DIR` (default `runs`), `--bind ADDRESS` (default `127.0.0.1`), `--port N` (default 8090, 1..65535), `--json`, `--verbose`. The action flags combine only with `--store` (and `--verbose`): `--stop` sends SIGTERM to the serve process recorded in the store's pid file and waits for a graceful exit (a missing, stale, or foreign pid file is a success no-op that also removes the file), `--status` prints `running pid N on BIND:PORT (store: S)` or `not running`. Serve defines no `.env` key and reads nothing from `.env`.
+
+Exit codes: 2 for usage, registry, or state validation errors (stderr diagnostic, no Result); 0 for a clean stop (the shutdown `serve-stopped` Result reports uptime, cycles run/completed, HTTP requests, and force-killed children) and for both actions' success paths; 1 for a bind failure, a `--status` "not running", or a `--stop` that could not stop in time; 130/143 when a second Ctrl-C/SIGTERM during shutdown forces an immediate kill. Serve writes only flat store-root scheduler files (`gleam-sigma.state.json`, `gleam-sigma.pid`); run evidence still lands only in per-run directories, so `gleam check` on a served store behaves exactly as before.
+
 ### help
 
 Print the overview (`gleam help`) or one module's self-contained documentation (`gleam help MODULE`). The module name is a positional argument, not a flag. There are no `-h`/`--help`/`--version` builtins anywhere in gleam: unknown flags, unknown targets, and stray arguments are usage errors (exit 2).
@@ -101,5 +109,6 @@ Print one version line. The single source of truth is `pyproject.toml`; the inst
 - [Configuration (.env)](docs/configuration.md)
 - [Security boundaries](docs/security-boundaries.md)
 - [Evidence store](docs/evidence-store.md)
+- [Serve (scheduler + panel)](docs/serve.md)
 - [Investigation stack (SearXNG)](docs/investigation-stack-searxng.md)
 - [Release process](docs/release.md)

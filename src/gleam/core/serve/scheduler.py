@@ -186,6 +186,7 @@ def sigkill_group(pgid: int) -> None:
 def run_child(argv: Sequence[str], *, timeout: float,
               kill_group: _KillGroup,
               stop_event: threading.Event | None = None,
+              spawn_hook: Callable[[int], None] | None = None,
               ) -> subprocess.CompletedProcess:
     """Default runner: one child under the exact S4 subprocess contract.
 
@@ -196,6 +197,12 @@ def run_child(argv: Sequence[str], *, timeout: float,
     it raises ``TimeoutExpired``, and the child's pgid (== its pid:
     ``start_new_session`` made it the group leader) is required to
     kill the whole group.
+
+    ``spawn_hook`` (added for the serve entry's second-signal
+    escalation; optional and behavior-neutral when absent) is called
+    with the child's pid immediately after the spawn so an external
+    observer can SIGKILL that process group without waiting for the
+    poll loop's own ladder.
 
     Outcomes:
 
@@ -210,6 +217,8 @@ def run_child(argv: Sequence[str], *, timeout: float,
         list(argv), cwd=os.getcwd(),
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=True, start_new_session=True)
+    if spawn_hook is not None:
+        spawn_hook(proc.pid)
     deadline = time.monotonic() + timeout
     while True:
         try:

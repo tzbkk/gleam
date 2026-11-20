@@ -1,0 +1,641 @@
+# noqa: SIZE_OK — the foreground run loop, the --stop/--status
+# actions, and the shutdown ladder all live in this one module
+# (parser/run/render_human/render_json/main), like every sibling
+# entry module.
+"""serve - run the task scheduler and its read-only web panel
+
+Run scheduled investigate/check tasks from the store's task registry
+(`<store>/gleam-sigma.tasks.json`, authored per docs/serve.md) and
+serve a read-only HTML panel of the evidence store at
+http://127.0.0.1:8090. The command stays in the foreground; stop it
+with Ctrl-C (SIGINT) or SIGTERM, or from another terminal with
+`gleam serve --stop`.
+
+Scheduling semantics:
+  - every task runs on a fixed interval measured from its last
+    completion;
+  - a failed run consumes its slot (the next attempt is a full
+    interval later);
+  - missed time after downtime catches up (overdue tasks run first);
+  - at most one task subprocess runs at any instant.
+
+Usage: gleam serve [flags]
+
+Flags:
+  --store DIR        evidence store root to schedule over and serve
+                     (default runs)
+  --bind ADDRESS     address to bind the panel to (default 127.0.0.1)
+  --port N           port to serve the panel on, 1..65535 (default
+                     8090)
+  --stop             stop the serve process recorded for this store;
+                     combines only with --store
+  --status           report whether serve is running for this store
+                     (exit 0 running, 1 not running); combines only
+                     with --store
+   --json             print the machine-readable Result envelope (the
+                       shutdown summary; run mode only)
+   --verbose          narrate progress to stderr (mutually exclusive
+                      with --json; allowed with --stop/--status)
+
+There is no --start: serve has no external runner to hand the
+process to, so backgrounding belongs to the operating system (nohup,
+tmux, systemd — see docs/serve.md).
+
+Output and exit codes: run mode prints its Result when it stops (a
+clean stop is status ok). Usage, registry, and state validation
+errors exit 2 with a stderr diagnostic and no Result; a bind failure
+exits 1; a second Ctrl-C/SIGTERM during shutdown exits 130/143.
+
+Storage: writes only flat store-root scheduler files (the pid file
+`gleam-sigma.pid` and the history `gleam-sigma.state.json`); run
+evidence still lands only in per-run directories.
+
+Examples:
+  python -m gleam serve --store runs
+  python -m gleam serve --store runs --port 9000 --json
+  python -m gleam serve --status --store runs
+  python -m gleam serve --stop --store runs
+"""
+
+# Dev notes: this module owns the flag surface and the process
+# lifecycle; the scheduling/panel capability lives in core.serve.
+# parser -> bind over the declarative flag surface (port range
+# validated there). run -> run mode ONLY (the blocking foreground
+# serve, returning the serve-stopped Result at shutdown); the
+# --stop/--status actions print plain text and return exit codes, so
+# they are handled by main() before run() and run() rejects action
+# flags with a usage error. Shutdown ladder: first SIGINT/SIGTERM
+# stops the HTTP server, requests the scheduler stop (an in-flight
+# child is brought down the scheduler's SIGTERM/grace/SIGKILL
+# ladder), joins both threads bounded, saves state, removes the pid
+# file, emits the Result; a SECOND signal SIGKILLs the in-flight
+# child's group immediately and hard-exits 130 (INT) / 143 (TERM) —
+# the one place gleam installs handlers (tests/test_faults.py
+# allowlists exactly this module). The in-flight child's pid is
+# observed through run_child's spawn_hook (a wrapper runner injects
+# it; the scheduler itself stays untouched). Cycle counters ride a
+# wrapper around ServeState.record_cycle (single writer: the
+# scheduler thread). Bind failure raises the module-private
+# _BindFailure: one stderr line, exit 1, no Result (S6). Exit codes:
+# usage/registry/state -> 2; clean stop -> 0; bind failure -> 1;
+# second signal -> 130/143.
+
+from __future__ import annotations
+
+import os
+import signal
+import sys
+import threading
+import time
+from typing import Callable, Sequence
+
+from gleam.core.config import BoundConfig, bind
+from gleam.core.result import (
+    Result,
+    UsageError,
+    exit_code_for,
+    finalize,
+)
+from gleam.core.serve.http import make_panel_server
+from gleam.core.serve.registry import load_registry
+from gleam.core.serve.scheduler import (
+    STOP_WAIT_S,
+    Scheduler,
+    run_child,
+    sigkill_group,
+)
+from gleam.core.serve.state import load_state
+from gleam.core.verbose import dump_diagnostics, make_verbose
+from gleam.entries._human import problem_lines
+
+__all__ = [
+    "KIND_SERVE_STOPPED",
+    "main",
+    "parser",
+    "render_human",
+    "render_json",
+    "run",
+]
+
+_MODULE = "serve"
+
+#: Stable kind vocabulary of the serve entry (run mode's shutdown
+#: Result; the --stop/--status actions print text, never a Result).
+KIND_SERVE_STOPPED = "serve-stopped"
+
+#: The pid file inside the store root (S1): written right after the
+#: successful bind, removed at clean shutdown, self-cleaning when a
+#: --stop/--status discovery finds it stale.
+_PIDFILE = "gleam-sigma.pid"
+
+#: serve_forever poll cadence for the HTTP thread (fast shutdown).
+_POLL_INTERVAL_S = 0.05
+
+#: Bounded joins on the shutdown ladder. The scheduler's own worst
+#: case is the child ladder (30s grace) plus a cycle close, well
+#: under STOP_WAIT_S (35) + this margin.
+_JOIN_HTTP_S = 5.0
+_JOIN_SCHEDULER_S = STOP_WAIT_S + 10.0
+
+#: Liveness poll cadence for the --stop wait (product code, not a
+#: test seam).
+_STOP_POLL_S = 0.1
+
+#: Child statuses that mean the child was force-killed (timeout or
+#: shutdown interruption) — feeds the Result's child_forced_kill.
+_FORCED_CHILD_STATUSES = frozenset({"timeout", "interrupted"})
+
+
+class _BindFailure(Exception):
+    """The panel's address could not be bound: one stderr line and
+    exit 1, deliberately NOT a Result (S6: no Result is possible
+    before the serve loop exists)."""
+
+    def __init__(self, bind: str, port: int, cause: OSError) -> None:
+        super().__init__(
+            f"{_MODULE}: cannot listen on {bind}:{port}: {cause}")
+        self.bind = bind
+        self.port = port
+
+
+def parser(
+    argv: Sequence[str] | None = None,
+    env_file: str | None = None,
+    **overrides: object,
+) -> BoundConfig:
+    """Bind one serve call from argv/defaults.
+
+    The flag surface is declarative (``MODULE_SPECS["serve"]``);
+    unknown flags, stray positionals, and out-of-range ports raise
+    ``UsageError`` here. Serve defines no env key and no --env-file:
+    it reads nothing from .env.
+    """
+    return bind(_MODULE, argv=argv, env_file=env_file, **overrides)
+
+
+def run(
+    argv: Sequence[str] | None = None,
+    env_file: str | None = None,
+    **overrides: object,
+) -> Result:
+    """Function API for RUN MODE with the same capability as
+    :func:`main`: loads the registry and state, binds the panel,
+    runs the scheduler, and returns the finalized serve-stopped
+    :class:`gleam.core.result.Result` once shutdown completes (the
+    caller renders it and maps the exit code). Blocking: it returns
+    only after a stop. The --stop/--status actions print text and
+    return exit codes instead of Results, so passing them here is a
+    usage error; drive them through :func:`main`.
+    """
+    config = parser(argv=argv, env_file=env_file, **overrides)
+    if config.stop or config.status:
+        raise UsageError(
+            "serve: --stop/--status are terminal actions that print "
+            "text; call main() for them (run() is run mode only)")
+    if config.verbose and config.json:
+        raise UsageError("serve: --verbose and --json are mutually "
+                         "exclusive")
+    return _execute(config, make_verbose(_MODULE, config.verbose))
+
+
+# ---------------------------------------------------------------------------
+# run mode
+# ---------------------------------------------------------------------------
+
+
+class _ChildTracker:
+    """The in-flight child's process group, observed through
+    :func:`run_child`'s spawn_hook.
+
+    Holds a pid only while the wrapped runner is executing a child;
+    the clear-on-return keeps the window so small that a reaped-pid
+    race degrades into killpg's ProcessLookupError (passed), never a
+    wrong-process kill.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._pgid: int | None = None
+
+    def note(self, pid: int) -> None:
+        with self._lock:
+            self._pgid = pid
+
+    def clear(self) -> None:
+        with self._lock:
+            self._pgid = None
+
+    def kill(self) -> None:
+        """SIGKILL the in-flight child's group, if any (second
+        signal: immediate escalation, no ladder)."""
+        with self._lock:
+            pgid = self._pgid
+        if pgid is not None:
+            sigkill_group(pgid)
+
+
+class _Counters:
+    """Result-data counters, fed by wrappers around the scheduler's
+    own calls (single writer: the scheduler thread; read by the main
+    thread only after it joined that thread)."""
+
+    def __init__(self) -> None:
+        self.tracker = _ChildTracker()
+        self.cycles = 0
+        self.completed = 0
+        self.forced_kills = 0
+
+    def observe_cycle(self, cycle: dict) -> None:
+        self.cycles += 1
+        if cycle["status"] == "completed":
+            self.completed += 1
+        self.forced_kills += sum(
+            1 for child in cycle["children"]
+            if child["status"] in _FORCED_CHILD_STATUSES)
+
+
+def _tracking_runner(counters: _Counters) -> Callable:
+    """A runner wrapper that routes the real :func:`run_child` and
+    feeds it a spawn_hook, so the scheduler's own call signature (and
+    therefore every landed fake runner) stays untouched."""
+    tracker = counters.tracker
+
+    def runner(argv: Sequence[str], **kwargs: object):
+        kwargs["spawn_hook"] = tracker.note
+        try:
+            return run_child(argv, **kwargs)
+        finally:
+            tracker.clear()
+
+    return runner
+
+
+def _execute(config: BoundConfig,
+             verbose: Callable[[str], None]) -> Result:
+    """The foreground serve: load, bind, run, and shut down
+    gracefully (S6). Returns the serve-stopped Result; usage-class
+    failures raise before any thread starts, and a bind failure
+    raises :class:`_BindFailure` (no Result is possible)."""
+    store = config.store
+    started = time.time()
+    tasks = load_registry(store)
+    state = load_state(store, [task.name for task in tasks])
+    verbose(f"registry: {len(tasks)} task(s) in {store}")
+    try:
+        server = make_panel_server(store, tasks, state,
+                                   bind=config.bind, port=config.port)
+    except OSError as exc:
+        raise _BindFailure(config.bind, config.port, exc) from exc
+    _write_pidfile(store)
+    verbose(f"pidfile {_PIDFILE} written")
+
+    counters = _Counters()
+    original_record = state.record_cycle
+
+    def _counting_record(name: str, cycle: dict) -> None:
+        counters.observe_cycle(cycle)
+        original_record(name, cycle)
+
+    state.record_cycle = _counting_record
+    scheduler = Scheduler(store, tasks, state,
+                          runner=_tracking_runner(counters))
+    scheduler_thread = threading.Thread(
+        target=scheduler.run, name="gleam-serve-scheduler", daemon=True)
+    http_thread = threading.Thread(
+        target=server.serve_forever,
+        kwargs={"poll_interval": _POLL_INTERVAL_S},
+        name="gleam-serve-http", daemon=True)
+    scheduler_thread.start()
+    http_thread.start()
+    verbose(f"panel listening on http://{config.bind}:{config.port}")
+
+    stop_event = threading.Event()
+    _install_signal_handlers(lambda signum: stop_event.set(),
+                             counters.tracker)
+    stop_event.wait()
+
+    # Graceful ladder (S6): stop the HTTP server, stop the scheduler
+    # (an in-flight child goes down the scheduler's own
+    # SIGTERM/grace/SIGKILL ladder), join both threads bounded, save
+    # state, remove the pidfile, emit the Result.
+    verbose("stop requested; shutting down")
+    server.shutdown()
+    scheduler.request_stop()
+    scheduler.interrupt_child()
+    http_thread.join(_JOIN_HTTP_S)
+    scheduler_thread.join(_JOIN_SCHEDULER_S)
+    server.server_close()
+    state.save()
+    _remove_pidfile(store)
+    return finalize(Result(
+        status="ok",
+        kind=KIND_SERVE_STOPPED,
+        data={
+            "bind": config.bind,
+            "port": config.port,
+            "store": store,
+            "uptime_s": round(time.time() - started, 3),
+            "tasks_executed": counters.cycles,
+            "cycles_completed": counters.completed,
+            "http_requests": server.http_requests,
+            "child_forced_kill": counters.forced_kills,
+        },
+    ))
+
+
+def _install_signal_handlers(
+    on_stop: Callable[[int], None],
+    tracker: _ChildTracker,
+) -> None:
+    """Install the serve SIGINT/SIGTERM handlers (main thread only).
+
+    The FIRST signal invokes ``on_stop(signum)`` (the run loop then
+    walks the graceful ladder in the main thread); any LATER signal
+    escalates immediately: SIGKILL the in-flight child's process
+    group and ``os._exit(128 + signum)`` (130 for SIGINT, 143 for
+    SIGTERM) — the pid file may then be stale, which the next
+    --stop/--status discovery self-cleans. This is the only place
+    gleam installs handlers (tests/test_faults.py pins that
+    contract with exactly this module allowlisted)."""
+    stopping: dict[str, bool] = {"stopping": False}
+
+    def handler(signum: int, frame: object) -> None:
+        if not stopping["stopping"]:
+            stopping["stopping"] = True
+            on_stop(signum)
+            return
+        tracker.kill()
+        os._exit(128 + signum)
+
+    signal.signal(signal.SIGINT, handler)
+    signal.signal(signal.SIGTERM, handler)
+
+
+# ---------------------------------------------------------------------------
+# pid file + process discovery (shared by --stop and --status)
+# ---------------------------------------------------------------------------
+
+
+def _pidfile_path(store: str) -> str:
+    return os.path.join(store, _PIDFILE)
+
+
+def _write_pidfile(store: str) -> None:
+    with open(_pidfile_path(store), "w", encoding="utf-8",
+              newline="\n") as fh:
+        fh.write(f"{os.getpid()}\n")
+
+
+def _remove_pidfile(store: str) -> None:
+    try:
+        os.unlink(_pidfile_path(store))
+    except FileNotFoundError:
+        pass
+
+
+def _read_cmdline(pid: int) -> list[str]:
+    """/proc cmdline tokens of ``pid`` (empty for a zombie or a
+    vanished process)."""
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+            raw = fh.read()
+    except OSError:
+        return []
+    return [part.decode("utf-8", errors="replace")
+            for part in raw.split(b"\0") if part]
+
+
+def _pid_exited(pid: int) -> bool:
+    """True when the pid is gone or a zombie (exited, unreaped)."""
+    try:
+        with open(f"/proc/{pid}/stat", "r", encoding="utf-8",
+                  errors="replace") as fh:
+            stat = fh.read()
+    except OSError:
+        return True
+    # Field 3 (state) follows the parenthesized comm; a zombie
+    # reports "Z" and must count as exited for --stop's wait.
+    try:
+        return stat.rsplit(")", 1)[1].split()[0] == "Z"
+    except IndexError:
+        return True
+
+
+def _serve_marker_end(tokens: list[str]) -> int | None:
+    """Index just past the serve marker in a cmdline, else None.
+
+    Matches ``... -m gleam serve ...`` and the direct module forms
+    ``... -m gleam.entries.serve ...`` / a ``.../gleam/entries/serve.py``
+    script path — the spellings a serve process can really have."""
+    for i in range(len(tokens) - 2):
+        if tokens[i:i + 3] == ["-m", "gleam", "serve"]:
+            return i + 3
+    script_suffix = os.sep.join(("gleam", "entries", "serve.py"))
+    for i, token in enumerate(tokens):
+        if (token == "-m" and i + 1 < len(tokens)
+                and tokens[i + 1] == "gleam.entries.serve"):
+            return i + 2
+        if token.endswith(script_suffix):
+            return i + 1
+    return None
+
+
+def _discover(store: str) -> tuple[int | None, str, int]:
+    """Resolve the serve process recorded for ``store``.
+
+    Returns ``(pid, bind, port)`` for a live serve process (the
+    address parsed from its own cmdline), else ``(None, "", 0)``. A
+    missing file, garbage content, a dead/zombie pid, or a cmdline
+    that is not a serve process all mean "not running"; every stale
+    file is removed on discovery (self-cleaning)."""
+    path = _pidfile_path(store)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            raw = fh.read()
+    except FileNotFoundError:
+        return None, "", 0
+    except OSError:
+        return None, "", 0
+    try:
+        pid = int(raw.strip())
+    except ValueError:
+        _remove_pidfile(store)  # garbage content is stale
+        return None, "", 0
+    tokens = _read_cmdline(pid)
+    end = _serve_marker_end(tokens)
+    if not tokens or _pid_exited(pid) or end is None:
+        _remove_pidfile(store)
+        return None, "", 0
+    bind, port = "127.0.0.1", 8090
+    tail = tokens[end:]
+    for i, token in enumerate(tail):
+        key: str | None = None
+        value: str | None = None
+        if token in ("--bind", "--port") and i + 1 < len(tail):
+            key, value = token[2:], tail[i + 1]
+        elif token.startswith("--bind="):
+            key, value = "bind", token[len("--bind="):]
+        elif token.startswith("--port="):
+            key, value = "port", token[len("--port="):]
+        if key == "bind" and value is not None:
+            bind = value
+        elif key == "port" and value is not None:
+            try:
+                port = int(value)
+            except ValueError:
+                pass
+    return pid, bind, port
+
+
+# ---------------------------------------------------------------------------
+# actions
+# ---------------------------------------------------------------------------
+
+
+def _action_usage_error(argv: Sequence[str], action: str) -> None:
+    """Refuse every flag an action cannot combine with (S6): --bind,
+    --port, and --json in either spelling; --store is the one allowed
+    companion and --verbose is permitted (stderr narration only)."""
+    clashes = []
+    for token in argv:
+        if token == "--json":
+            clashes.append("--json")
+        elif token == "--bind" or token.startswith("--bind="):
+            clashes.append("--bind")
+        elif token == "--port" or token.startswith("--port="):
+            clashes.append("--port")
+    if clashes:
+        raise UsageError(
+            f"serve: --{action} combines only with --store (and "
+            f"--verbose); refused: {', '.join(sorted(set(clashes)))}")
+
+
+def _action(config: BoundConfig, argv: Sequence[str],
+            verbose: Callable[[str], None]) -> int:
+    """Dispatch exactly one action (main calls this only when
+    ``config.stop`` or ``config.status`` is set)."""
+    if config.stop and config.status:
+        raise UsageError(
+            "serve: --stop and --status are mutually exclusive")
+    action = "stop" if config.stop else "status"
+    _action_usage_error(argv, action)
+    if config.stop:
+        return _action_stop(config, verbose)
+    return _action_status(config, verbose)
+
+
+def _action_stop(config: BoundConfig,
+                 verbose: Callable[[str], None]) -> int:
+    """Stop the serve process recorded for this store (S6).
+
+    Discovery is shared with --status and self-cleans stale files: a
+    missing file, dead pid, garbage content, or a /proc cmdline
+    mismatch is a "not running" success no-op (exit 0). A live serve
+    pid gets SIGTERM (which lands on its graceful ladder); an exit
+    within STOP_WAIT_S reports success; a survivor leaves the
+    escalation line on stderr and exits 1."""
+    pid, _bind, _port = _discover(config.store)
+    if pid is None:
+        print(f"serve: not running (store: {config.store})")
+        return 0
+    verbose(f"SIGTERM -> pid {pid}")
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        print(f"serve: stopped (pid {pid})")
+        return 0
+    deadline = time.monotonic() + STOP_WAIT_S
+    while time.monotonic() < deadline:
+        if _pid_exited(pid):
+            print(f"serve: stopped (pid {pid})")
+            return 0
+        time.sleep(_STOP_POLL_S)
+    print(f"still running (pid {pid}); escalate with kill",
+          file=sys.stderr)
+    return 1
+
+
+def _action_status(config: BoundConfig,
+                   verbose: Callable[[str], None]) -> int:
+    """Report whether serve is running for this store (S6): the
+    running line carries the pid and the address parsed from the
+    process's own cmdline; exit 0 running, 1 not running (stale
+    files self-clean via the shared discovery)."""
+    pid, bind, port = _discover(config.store)
+    if pid is None:
+        print("not running")
+        return 1
+    print(f"running pid {pid} on {bind}:{port} (store: {config.store})")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# rendering + CLI
+# ---------------------------------------------------------------------------
+
+
+def render_json(result: Result) -> str:
+    """Single-line machine Result in the golden field order."""
+    return result.to_json()
+
+
+def render_human(result: Result) -> str:
+    """Human-readable text (stdout whenever ``--json`` is absent)."""
+    data = result.data
+    lines = [
+        f"serve: stopped after {data.get('uptime_s')}s on "
+        f"{data.get('bind')}:{data.get('port')} "
+        f"(store: {data.get('store')})",
+        f"  cycles run: {data.get('tasks_executed')} "
+        f"(completed: {data.get('cycles_completed')})",
+        f"  http requests: {data.get('http_requests')}",
+        f"  children force-killed: {data.get('child_forced_kill')}",
+    ]
+    lines.extend(problem_lines(result))
+    return "\n".join(lines)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entry point; returns the process exit code.
+
+    Actions (--stop/--status) print plain text and return their own
+    exit codes. Run mode goes through the unified mapper only (a
+    clean stop is status ok -> 0). Usage/config errors print to
+    stderr and return 2 WITHOUT emitting a Result; a bind failure
+    prints one stderr line and returns 1; the second-signal
+    hard-exit (130/143) happens inside the handler.
+    """
+    args = list(sys.argv[1:]) if argv is None else list(argv)
+    try:
+        config = parser(argv=args)
+    except UsageError as exc:
+        print(str(exc), file=sys.stderr)
+        return exc.exit_code
+    if config.stop or config.status:
+        verbose = make_verbose(_MODULE, config.verbose)
+        try:
+            return _action(config, args, verbose)
+        except UsageError as exc:
+            print(str(exc), file=sys.stderr)
+            return exc.exit_code
+    try:
+        result = run(argv=args)
+    except UsageError as exc:
+        print(str(exc), file=sys.stderr)
+        return exc.exit_code
+    except _BindFailure as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    # stderr dump before rendering, every status; run() already
+    # rejects the --verbose + --json combination.
+    if "--verbose" in args and "--json" not in args:
+        dump_diagnostics(result, make_verbose(_MODULE, True))
+    if "--json" in args:
+        print(render_json(result))
+    else:
+        print(render_human(result))
+    return exit_code_for(result.status)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

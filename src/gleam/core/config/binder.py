@@ -372,7 +372,7 @@ def bind(
 ) -> BoundConfig:
     """Bind one module call's fields from args, env file, and defaults.
 
-    ``module`` is one of the eight entry names. ``argv`` holds the
+    ``module`` is one of the nine entry names. ``argv`` holds the
     module's own arguments (no subcommand name); ``env_file``
     selects an explicit env file (missing default proceeds);
     ``overrides`` are explicit function-argument values keyed by field

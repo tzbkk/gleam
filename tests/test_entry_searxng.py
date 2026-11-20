@@ -73,8 +73,8 @@ from tests.test_searxng_validate import (
     search_result,
 )
 
-EIGHT_MODULES = ("udd", "bts", "repology", "check", "investigate",
-                 "searxng", "help", "version")
+NINE_MODULES = ("udd", "bts", "repology", "check", "investigate",
+                "searxng", "serve", "help", "version")
 
 LIFECYCLE = "gleam.core.sources.searxng.lifecycle"
 VALIDATE = "gleam.core.sources.searxng.validate"
@@ -704,9 +704,9 @@ class ValidateReadOnlyDockerTests(SearxngEntryTestCase):
 
 
 class HelpListingTests(unittest.TestCase):
-    def test_overview_lists_all_eight_modules(self):
+    def test_overview_lists_all_nine_modules(self):
         text = general_help()
-        for name in EIGHT_MODULES:
+        for name in NINE_MODULES:
             self.assertIn(name, text)
         self.assertIn("manage the local SearXNG search service", text)
 
