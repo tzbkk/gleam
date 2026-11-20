@@ -1,0 +1,50 @@
+"""serve core domain: task registry, scheduler state (and, in later
+landings, the scheduler and the read-only HTTP panel).
+
+Public surface:
+
+- :func:`load_registry` / :class:`TaskSpec` — strict load-time
+  validation of the operator-authored
+  ``<store>/gleam-sigma.tasks.json`` (shape, presence, computed
+  investigate param allowlist; every failure is a ``UsageError``
+  with the ``tasks.json: task "NAME": ...`` message pattern).
+- :func:`load_state` / :class:`ServeState` / :class:`TaskState` —
+  the machine-owned ``<store>/gleam-sigma.state.json`` history:
+  atomic writes, cycle cap, orphan dropping, and immutable
+  snapshots for HTTP reader threads (single-writer contract).
+- :data:`CYCLES_CAP` / :data:`TAIL_BYTES` — the serve history
+  constants, defined once here and imported by the scheduler.
+
+The package performs no output, never terminates the process, and
+reads nothing from the process environment.
+"""
+
+from gleam.core.serve.registry import (
+    TASKS_FILENAME,
+    TaskSpec,
+    investigate_task_params,
+    load_registry,
+)
+from gleam.core.serve.state import (
+    CYCLES_CAP,
+    STATE_FILENAME,
+    STATE_VERSION,
+    TAIL_BYTES,
+    ServeState,
+    TaskState,
+    load_state,
+)
+
+__all__ = [
+    "CYCLES_CAP",
+    "ServeState",
+    "STATE_FILENAME",
+    "STATE_VERSION",
+    "TAIL_BYTES",
+    "TASKS_FILENAME",
+    "TaskSpec",
+    "TaskState",
+    "investigate_task_params",
+    "load_registry",
+    "load_state",
+]
