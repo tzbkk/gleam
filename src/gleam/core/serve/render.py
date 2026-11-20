@@ -1,4 +1,4 @@
-"""serve panel renderer: pure ZERO-CSS HTML builders (plan S5b).
+"""serve panel renderer: styled HTML builders (plan S5b, AMENDMENT U1).
 
 Every function maps data in -> HTML string out: no filesystem, no
 clock, no server. ``now`` arrives as a timezone-aware UTC
@@ -6,16 +6,22 @@ clock, no server. ``now`` arrives as a timezone-aware UTC
 ``runstore.utc_now()``, the single timestamp source), so every
 renderer is directly testable in isolation.
 
-ZERO-CSS presentation contract (S5b), test-enforced over the raw
-bytes of every page kind: no ``<style``, no ``style=``, no ``class=``,
-no ``<table``, no obsolete presentational attributes, and no meta
-refresh (no auto-refresh anywhere). Layout comes from native
-semantics only — ``section``/``h2``/``h3`` cards, ``dl`` key-value,
-``ul``/``ol`` rows, ``details`` collapse, ``hr`` separation,
-``code``/``pre`` monospace, and the ``color-scheme`` meta for
-light/dark. Status is ALWAYS an emoji dot+word pair (🟢 completed ·
-🟡 any other terminal status · 🔴 storage-error · ⚪ never-run /
-disabled): color alone never carries the meaning. ``html.escape(quote=True)``
+Presentation contract (S5b as amended by U1), test-enforced over the
+raw bytes of every page kind: exactly ONE inline ``<style`` block
+(the :data:`STYLE` constant, rendered once per page by the chrome)
+plus class hooks on the native semantic elements — no structural
+rewrite, no per-element ``style=`` attributes. Still forbidden:
+JavaScript, ``on*`` event attributes, external assets (every
+href/src is a relative route or the favicon data URI), webfonts,
+``@import``, ``url()`` references, layout tables, and meta refresh
+(no auto-refresh anywhere). Layout stays native semantics —
+``section``/``h2``/``h3`` cards, ``dl`` key-value, ``ul``/``ol``
+rows, ``details`` collapse, ``hr`` separation, ``code``/``pre``
+monospace — themed dark-first with a light scheme via
+``prefers-color-scheme`` (the ``color-scheme`` meta stays). Status is
+ALWAYS an emoji dot+word pair (🟢 completed · 🟡 any other terminal
+status · 🔴 storage-error · ⚪ never-run / disabled): color alone
+never carries the meaning. ``html.escape(quote=True)``
 is applied to EVERY interpolation (the text/plain file view is the
 one surface that never passes through here).
 
@@ -43,6 +49,7 @@ __all__ = [
     "RUN_LIST_CAP",
     "SPARKLE",
     "STATUS_DETAIL_CAP",
+    "STYLE",
     "dot_for_status",
     "humanize_interval",
     "parse_utc",
@@ -76,6 +83,317 @@ _FAVICON_SVG = (
 )
 FAVICON_HREF = "data:image/svg+xml," + urllib.parse.quote(
     _FAVICON_SVG, safe="")
+
+#: The panel stylesheet (plan S5b, AMENDMENT U1): the single inline
+#: ``<style>`` block, rendered exactly once per HTML page by the
+#: chrome. Dark-first developer panel with a light scheme via
+#: ``prefers-color-scheme``; system font stacks with a mono face for
+#: data; one restrained accent; card-like sections with subtle
+#: borders. No external references of any kind: no ``url()``, no
+#: ``@import``, no webfonts — nothing leaves the page.
+STYLE = """
+/* gleam serve panel — dark-first, light via OS preference. */
+
+:root {
+  color-scheme: dark;
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
+    "Helvetica Neue", Arial, sans-serif;
+  --mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas,
+    "Liberation Mono", monospace;
+  --bg: #0e1217;
+  --surface: #151c23;
+  --inset: #10161c;
+  --border: #242e38;
+  --text: #dce4ec;
+  --muted: #99aab8;
+  --accent: #55c8a8;
+  --accent-strong: #7ddcc0;
+  --row-hover: rgba(255, 255, 255, 0.045);
+  --code-bg: rgba(255, 255, 255, 0.07);
+  --selection: rgba(85, 200, 168, 0.3);
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    color-scheme: light;
+    --bg: #f3f5f7;
+    --surface: #ffffff;
+    --inset: #f6f8fa;
+    --border: #dce2e8;
+    --text: #222c37;
+    --muted: #4f5f6d;
+    --accent: #0c7a5f;
+    --accent-strong: #08614c;
+    --row-hover: rgba(23, 32, 43, 0.05);
+    --code-bg: rgba(23, 32, 43, 0.06);
+    --selection: rgba(12, 122, 95, 0.22);
+  }
+}
+
+* { box-sizing: border-box; }
+
+html { -webkit-text-size-adjust: 100%; }
+
+body {
+  margin: 0 auto;
+  max-width: 52rem;
+  padding-inline: clamp(1rem, 3vw, 1.5rem);
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 0.94rem;
+  line-height: 1.6;
+  font-variant-numeric: tabular-nums;
+}
+
+::selection { background: var(--selection); }
+
+/* masthead */
+
+.masthead {
+  padding: 1.5rem 0 1.2rem;
+  border-block-end: 1px solid var(--border);
+  margin-block-end: 1.9rem;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  margin: 0;
+  font-size: 1.85rem;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  line-height: 1.15;
+}
+
+.brand svg { color: var(--accent); flex: none; }
+
+.brand small {
+  font-size: 0.62em;
+  font-weight: 600;
+  letter-spacing: 0;
+  color: var(--accent);
+}
+
+.storeline {
+  margin: 0.35rem 0 0;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 0.78rem;
+}
+
+/* content column */
+
+.panel {
+  display: flex;
+  flex-direction: column;
+  gap: 0.95rem;
+}
+
+.panel > h2 { margin: 0.9rem 0 0; font-size: 1.48rem; }
+
+.panel > p { margin: 0; }
+
+.panel section {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 1.05rem 1.25rem 0.95rem;
+}
+
+.panel section h2,
+.panel section h3 { margin: 0 0 0.3rem; line-height: 1.3; }
+
+.panel section h2 { font-size: 1.48rem; letter-spacing: -0.01em; }
+
+.panel section h3 { font-size: 1.18rem; }
+
+.panel section p {
+  margin: 0.15rem 0 0;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+/* breadcrumbs */
+
+.crumbs { margin: 0; font-size: 0.85rem; }
+
+.crumbs p { margin: 0; color: var(--muted); }
+
+.crumbs a { color: var(--muted); text-decoration: none; }
+
+.crumbs a:hover {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+
+/* links */
+
+a { color: var(--accent); text-underline-offset: 0.18em; }
+
+a:hover { color: var(--accent-strong); text-decoration-thickness: 2px; }
+
+h2 a, h3 a { color: inherit; text-decoration: none; }
+
+h2 a:hover, h3 a:hover {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 0.3em;
+}
+
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* run list */
+
+.runs { margin: 0; padding-left: 1.7rem; }
+
+.runs > li {
+  padding: 0.4rem 0.6rem;
+  border-radius: 6px;
+  overflow-wrap: anywhere;
+}
+
+.runs > li + li { margin-top: 0.15rem; }
+
+.runs > li:hover { background: var(--row-hover); }
+
+.runs > li::marker { color: var(--muted); }
+
+/* run detail: run.json as a readable grid */
+
+.runmeta {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 0.4rem 1.4rem;
+  margin: 0;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 1.05rem 1.25rem;
+}
+
+.runmeta dt {
+  margin: 0;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 0.78rem;
+  line-height: 1.75;
+}
+
+.runmeta dd {
+  margin: 0;
+  font-family: var(--mono);
+  font-size: 0.84rem;
+  overflow-wrap: anywhere;
+}
+
+/* evidence file lists */
+
+.files { margin: 0.3rem 0 0; padding: 0; list-style: none; }
+
+.files > li { border-radius: 6px; }
+
+.files > li + li { margin-top: 0.1rem; }
+
+.files > li:hover { background: var(--row-hover); }
+
+.files a {
+  display: block;
+  padding: 0.3rem 0.6rem;
+  font-family: var(--mono);
+  font-size: 0.83rem;
+}
+
+/* collapsible sections */
+
+.panel > details {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0.55rem 1rem 0.7rem;
+  margin-top: 0.35rem;
+}
+
+summary {
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 0.92rem;
+  color: var(--muted);
+}
+
+summary:hover { color: var(--text); }
+
+summary::marker, summary::-webkit-details-marker { color: var(--accent); }
+
+details details {
+  border: 0;
+  background: none;
+  padding: 0;
+  margin-top: 0.25rem;
+}
+
+details details summary { font-size: 0.82rem; font-weight: 500; }
+
+.cycles { margin: 0.5rem 0 0; padding-left: 1.2rem; }
+
+.cycles li {
+  margin: 0.25rem 0;
+  font-size: 0.89rem;
+  overflow-wrap: anywhere;
+}
+
+/* code and pre */
+
+pre {
+  margin: 0.5rem 0 0;
+  padding: 0.8rem 1rem;
+  background: var(--inset);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow-x: auto;
+  font-family: var(--mono);
+  font-size: 0.83rem;
+  line-height: 1.55;
+}
+
+code {
+  font-family: var(--mono);
+  font-size: 0.88em;
+  background: var(--code-bg);
+  border-radius: 5px;
+  padding: 0.1em 0.35em;
+}
+
+/* footer */
+
+hr {
+  border: 0;
+  border-top: 1px solid var(--border);
+  margin: 2.3rem 0 0;
+}
+
+.colophon { padding: 0.8rem 0 2.2rem; }
+
+.colophon p { margin: 0; font-size: 0.8rem; color: var(--muted); }
+
+.colophon a { color: var(--muted); }
+
+.colophon a:hover { color: var(--accent); }
+
+/* narrow screens */
+
+@media (max-width: 34rem) {
+  .brand { font-size: 1.55rem; }
+  .panel section { padding: 0.9rem 1rem 0.85rem; }
+  .runmeta { grid-template-columns: 1fr; gap: 0.1rem; padding: 0.9rem 1rem; }
+  .runmeta dt { line-height: 1.5; }
+  .runmeta dt + dd { margin-top: 0.4rem; }
+  .runmeta dd:last-child { margin-bottom: 0; }
+  .runs { padding-left: 1.3rem; }
+}
+"""
 
 #: Run-list cap; older runs are summarized as omitted.
 RUN_LIST_CAP = 200
@@ -155,8 +473,9 @@ def _file_href(run_id: str, rel: str) -> str:
 
 
 def page(title: str, store: str, now: datetime, body: str) -> str:
-    """The shared ZERO-CSS chrome around every page's ``<main>``
-    body (title suffix ``· gleam serve`` included)."""
+    """The shared styled chrome around every page's ``<main>``
+    body (title suffix ``· gleam serve`` included; the STYLE block
+    is rendered exactly once, here)."""
     return (
         "<!doctype html>\n"
         '<html lang="en">\n'
@@ -166,12 +485,15 @@ def page(title: str, store: str, now: datetime, body: str) -> str:
         '<meta name="color-scheme" content="light dark">\n'
         f"<title>{esc(title)} · gleam serve</title>\n"
         f'<link rel="icon" href="{FAVICON_HREF}">\n'
+        f"<style>{STYLE}</style>\n"
         "<body>\n"
-        f"<header><h1>{SPARKLE} gleam <small>serve</small></h1>"
-        f"<p>store: {esc(store)} · {_fmt(now)}</p></header>\n"
-        f"<main>\n{body}\n</main>\n"
+        f'<header class="masthead">'
+        f'<h1 class="brand">{SPARKLE} gleam <small>serve</small></h1>'
+        f'<p class="storeline">store: {esc(store)} · {_fmt(now)}</p>'
+        "</header>\n"
+        f'<main class="panel">\n{body}\n</main>\n'
         "<hr>\n"
-        "<footer><p>read-only panel · GET only · "
+        f'<footer class="colophon"><p>read-only panel · GET only · '
         '<a href="/">dashboard</a></p></footer>\n'
         "</body>\n</html>\n"
     )
@@ -187,7 +509,7 @@ def _crumb(*pairs: tuple[str, str | None]) -> str:
             parts.append(f'<a href="{href}">{esc(text)}</a>')
         else:
             parts.append(esc(text))
-    return "<nav><p>" + " › ".join(parts) + "</p></nav>"
+    return '<nav class="crumbs"><p>' + " › ".join(parts) + "</p></nav>"
 
 
 def _next_fragment(task: TaskSpec,
@@ -239,7 +561,7 @@ def render_dashboard(tasks: Sequence[TaskSpec],
         failures = entry.get("consecutive_failures", 0) if entry else 0
         meta.append(f"fails {failures}")
         sections.append(
-            "<section>\n"
+            '<section class="task">\n'
             f'<h2><a href="{_href("tasks", task.name)}">'
             f"{esc(task.name)}</a></h2>\n"
             f"<p>{' · '.join(meta)}</p>\n"
@@ -298,7 +620,8 @@ def _cycles_details(entry: Mapping[str, Any] | None) -> str | None:
             item += ("<details><summary>output tail</summary>"
                      f"<pre>{esc(tail['text'])}</pre></details>")
         items.append(item + "</li>")
-    return ("<details>\n<summary>cycles</summary>\n<ul>\n"
+    return ('<details>\n<summary>cycles</summary>\n'
+            '<ul class="cycles">\n'
             + "\n".join(items) + "\n</ul>\n</details>")
 
 
@@ -315,7 +638,7 @@ def render_task(task: TaskSpec,
     elif packages:
         for package in packages:
             section = [
-                "<section>\n",
+                '<section class="package">\n',
                 '<h3><a href="'
                 f'{_href("tasks", task.name, package["name"])}">'
                 f'{esc(package["name"])}</a></h3>\n',
@@ -364,7 +687,7 @@ def render_run_list(task_name: str, package: str,
             f"<li>{status_pair(str(run.get('status', 'unknown')))} · "
             f"{esc(run.get('started_at', ''))} · {esc(origin)} · "
             f'<a href="{_href("runs", run["run_id"])}">open</a></li>')
-    parts.append("<ol>\n" + "\n".join(items) + "\n</ol>")
+    parts.append('<ol class="runs">\n' + "\n".join(items) + "\n</ol>")
     if len(runs) > RUN_LIST_CAP:
         parts.append("<p>older runs omitted</p>")
     return page(f"task {task_name}", store, now, "\n".join(parts))
@@ -386,7 +709,7 @@ def render_run(run_id: str, doc: Mapping[str, Any],
     keys += sorted(set(doc) - set(_KNOWN_RUN_KEYS))
     rows = [f"<dt>{esc(key)}</dt><dd>{esc(doc[key])}</dd>"
             for key in keys]
-    parts.append("<dl>\n" + "\n".join(rows) + "\n</dl>")
+    parts.append('<dl class="runmeta">\n' + "\n".join(rows) + "\n</dl>")
     origin = doc.get("origin")
     if isinstance(origin, str) and origin:
         parts.append(f"<p><code>{esc(origin)}</code></p>")
@@ -394,7 +717,9 @@ def render_run(run_id: str, doc: Mapping[str, Any],
         links = "\n".join(
             f'<li><a href="{_file_href(run_id, rel)}">{esc(rel)}</a></li>'
             for rel in files)
-        parts.append(f"<h2>{esc(dirname)}</h2>\n<ul>\n{links}\n</ul>")
+        parts.append(
+            f"<h2>{esc(dirname)}</h2>\n"
+            f'<ul class="files">\n{links}\n</ul>')
     return page(f"run {run_id}", store, now, "\n".join(parts))
 
 

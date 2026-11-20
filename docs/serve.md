@@ -64,7 +64,7 @@ The scheduler keeps its history in `<store>/gleam-sigma.state.json` (machine-own
 
 ## The HTTP panel
 
-Read-only, GET only, no JavaScript, no CSS, no cookies, no auth — bind it to loopback (the default) and keep it there. Default URL: `http://127.0.0.1:8090`.
+Read-only, GET only, no JavaScript, no cookies, no auth — bind it to loopback (the default) and keep it there. Pages are styled by a single inline stylesheet (system fonts, one accent, dark-first with a light scheme following the OS preference) and carry no external assets: no webfonts, no scripts, nothing fetched. Default URL: `http://127.0.0.1:8090`.
 
 | Route | What it shows |
 |---|---|

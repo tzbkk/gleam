@@ -16,7 +16,7 @@ Public surface:
   :class:`ChildInterrupted` — the serial most-overdue-first tick
   loop with injectable clock/runner seams.
 - :func:`make_panel_server` / :class:`PanelServer` /
-  :data:`FILE_VIEW_CAP` — the read-only zero-CSS HTTP panel
+  :data:`FILE_VIEW_CAP` — the read-only styled HTTP panel
   (HTTP/1.1, GET only, realpath-jailed file view).
 - :data:`CYCLES_CAP` / :data:`TAIL_BYTES` — the serve history
   constants, defined once here and imported by the scheduler.

@@ -7,7 +7,7 @@ runs; the client is urllib only. Covers the route happy paths,
 404/400/405 handling, the realpath jail, the 256 KiB file-view cap +
 marker, HTTP/1.1 Content-Length, URL-encoded package segments,
 escaping of <>&-carrying data, the http_requests counter, and the
-ZERO-CSS / dot+word presentation contract on every page kind.
+U1 styling / dot+word presentation contract on every page kind.
 """
 
 from __future__ import annotations
@@ -135,10 +135,12 @@ class PanelCase(unittest.TestCase):
     # -- presentation contract helpers ---------------------------------
 
     def assert_html_page(self, body: bytes, title: str) -> str:
-        """The ZERO-CSS page contract (S5b) over the raw bytes:
-        chrome, color-scheme meta, exactly one sparkle, no style /
-        class / table / meta-refresh anywhere, and every status dot
-        immediately followed by its word."""
+        """The styled page contract (S5b, AMENDMENT U1) over the raw
+        bytes: chrome, color-scheme meta, exactly one sparkle, the
+        single inline STYLE block rendered exactly once, the chrome
+        class hooks, no JavaScript / event attributes / external
+        assets / inline styles / meta refresh anywhere, and every
+        status dot immediately followed by its word."""
         text = body.decode("utf-8")
         self.assertTrue(text.startswith("<!doctype html>"), text[:80])
         self.assertIn(
@@ -148,10 +150,38 @@ class PanelCase(unittest.TestCase):
         self.assertIn(
             '<link rel="icon" href="data:image/svg+xml,', text)
         self.assertEqual(text.count(render.SPARKLE), 1)
-        for banned in ("<style", " style=", "class=", "<table",
-                       "http-equiv"):
+        # U1: the single inline stylesheet, exactly once per page,
+        # pinned by constant reference (like the sparkle).
+        self.assertEqual(text.count("<style"), 1)
+        self.assertEqual(text.count("</style>"), 1)
+        self.assertEqual(text.count(render.STYLE), 1)
+        # U1: class hooks on the chrome, present and consistent on
+        # every page kind.
+        for hook in ('class="masthead"', 'class="brand"',
+                     'class="storeline"', 'class="panel"',
+                     'class="colophon"'):
+            self.assertIn(hook, text)
+        # Still banned: per-element inline styles (CSS lives in the
+        # STYLE constant alone), layout tables, meta refresh.
+        for banned in (" style=", "<table", "http-equiv"):
             self.assertNotIn(banned, text,
-                             f"zero-CSS violation: {banned!r}")
+                             f"U1 violation: {banned!r}")
+        # Still banned: JavaScript and on* event-handler attributes.
+        self.assertNotIn("<script", text)
+        self.assertIsNone(
+            re.search(r"\son[a-z]+\s*=", text),
+            "U1 violation: on*= event attribute")
+        # Still banned: external assets. href/src values must be
+        # relative routes or the favicon data URI (quoted store DATA
+        # that contains http:// is escaped to &quot;http… and never
+        # matches an attribute position).
+        self.assertIsNone(
+            re.search(r'(?:href|src)="https?://', text),
+            "U1 violation: external href/src")
+        # Still banned: webfonts and any stylesheet fetch of an
+        # external resource.
+        self.assertNotIn("@import", text)
+        self.assertNotIn("url(", text)
         self.assertIn('<a href="/">dashboard</a>', text)
         for dot in ("🟢", "🟡", "🔴", "⚪"):
             for match in re.finditer(re.escape(dot), text):
@@ -576,7 +606,7 @@ class MethodAndProtocolTest(PanelCase):
 
 
 class DisciplineTest(PanelCase):
-    """ZERO-CSS + dot+word pairing on EVERY page kind, plus the
+    """U1 styling + dot+word pairing on EVERY page kind, plus the
     escaping probe over <>&-carrying store data."""
 
     def setUp(self) -> None:
