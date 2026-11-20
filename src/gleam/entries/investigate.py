@@ -96,6 +96,8 @@ Flags, grouped:
     --no-repology           disable the repology tool
 
   Output:
+    --origin TEXT           provenance free text recorded verbatim as
+                            the top-level origin key in run.json
     --json                  print the machine-readable Result envelope
     --verbose               narrate progress to stderr (mutually
                             exclusive with --json)
@@ -3026,6 +3028,8 @@ def _execute(config: BoundConfig, env_file: str | None) -> Result:
             "Repology requests alike; no path bypasses it",
         ],
     }
+    if config.origin is not None:
+        summary_fields["origin"] = config.origin
     try:
         store.close_run(status=terminal, **summary_fields)
     except (StorageError, OSError) as exc:

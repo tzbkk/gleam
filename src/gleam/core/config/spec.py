@@ -529,6 +529,10 @@ _INVESTIGATE_PARAMS: tuple[ParamSpec, ...] = _UDD_QUERY_PARAMS + (
     ParamSpec("max_report_repairs", "int", flag="--max-report-repairs",
               default=2, minimum=0,
               help="bounded final-report repair attempts"),
+    ParamSpec("origin", "str", flag="--origin",
+              help="provenance free text recorded verbatim as the "
+                   "top-level origin key in run.json; CLI/function-arg "
+                   "only"),
     ParamSpec("no_search_web", "bool", flag="--no-search-web",
               default=False, boolean=True,
               help="disable the search_web tool"),
