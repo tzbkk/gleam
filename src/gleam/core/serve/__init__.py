@@ -1,5 +1,5 @@
-"""serve core domain: task registry, scheduler state, scheduler (and,
-in a later landing, the read-only HTTP panel).
+"""serve core domain: task registry, scheduler state, scheduler, and
+the read-only HTTP panel.
 
 Public surface:
 
@@ -15,6 +15,9 @@ Public surface:
 - :class:`Scheduler` / :func:`build_argv` / :func:`run_child` /
   :class:`ChildInterrupted` — the serial most-overdue-first tick
   loop with injectable clock/runner seams.
+- :func:`make_panel_server` / :class:`PanelServer` /
+  :data:`FILE_VIEW_CAP` — the read-only zero-CSS HTTP panel
+  (HTTP/1.1, GET only, realpath-jailed file view).
 - :data:`CYCLES_CAP` / :data:`TAIL_BYTES` — the serve history
   constants, defined once here and imported by the scheduler.
 
@@ -27,6 +30,11 @@ from gleam.core.serve.registry import (
     TaskSpec,
     investigate_task_params,
     load_registry,
+)
+from gleam.core.serve.http import (
+    FILE_VIEW_CAP,
+    PanelServer,
+    make_panel_server,
 )
 from gleam.core.serve.scheduler import (
     KILL_GRACE_S,
@@ -51,8 +59,10 @@ from gleam.core.serve.state import (
 __all__ = [
     "CYCLES_CAP",
     "ChildInterrupted",
+    "FILE_VIEW_CAP",
     "KILL_GRACE_S",
     "MIN_INTERVAL_S",
+    "PanelServer",
     "ServeState",
     "STATE_FILENAME",
     "STATE_VERSION",
@@ -67,5 +77,6 @@ __all__ = [
     "investigate_task_params",
     "load_registry",
     "load_state",
+    "make_panel_server",
     "run_child",
 ]
