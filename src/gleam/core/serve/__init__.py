@@ -1,5 +1,5 @@
-"""serve core domain: task registry, scheduler state (and, in later
-landings, the scheduler and the read-only HTTP panel).
+"""serve core domain: task registry, scheduler state, scheduler (and,
+in a later landing, the read-only HTTP panel).
 
 Public surface:
 
@@ -12,6 +12,9 @@ Public surface:
   the machine-owned ``<store>/gleam-sigma.state.json`` history:
   atomic writes, cycle cap, orphan dropping, and immutable
   snapshots for HTTP reader threads (single-writer contract).
+- :class:`Scheduler` / :func:`build_argv` / :func:`run_child` /
+  :class:`ChildInterrupted` — the serial most-overdue-first tick
+  loop with injectable clock/runner seams.
 - :data:`CYCLES_CAP` / :data:`TAIL_BYTES` — the serve history
   constants, defined once here and imported by the scheduler.
 
@@ -25,6 +28,16 @@ from gleam.core.serve.registry import (
     investigate_task_params,
     load_registry,
 )
+from gleam.core.serve.scheduler import (
+    KILL_GRACE_S,
+    MIN_INTERVAL_S,
+    STOP_WAIT_S,
+    TICK_S,
+    ChildInterrupted,
+    Scheduler,
+    build_argv,
+    run_child,
+)
 from gleam.core.serve.state import (
     CYCLES_CAP,
     STATE_FILENAME,
@@ -37,14 +50,22 @@ from gleam.core.serve.state import (
 
 __all__ = [
     "CYCLES_CAP",
+    "ChildInterrupted",
+    "KILL_GRACE_S",
+    "MIN_INTERVAL_S",
     "ServeState",
     "STATE_FILENAME",
     "STATE_VERSION",
+    "STOP_WAIT_S",
     "TAIL_BYTES",
     "TASKS_FILENAME",
+    "TICK_S",
     "TaskSpec",
     "TaskState",
+    "Scheduler",
+    "build_argv",
     "investigate_task_params",
     "load_registry",
     "load_state",
+    "run_child",
 ]

@@ -19,11 +19,15 @@ because it is re-read at every cycle.
 
 The investigate param allowlist is COMPUTED from
 ``_INVESTIGATE_PARAMS`` (``ParamSpec.flag is not None``) minus the
-serve-owned params (``store``, ``json``, ``verbose``, ``env_file``) —
-never hand-copied — so new investigate flags become task-param-able
-automatically. ``verbose`` is refused by that minus-set (serve always
+serve-owned params (``store``, ``json``, ``verbose``, ``env_file``,
+``origin``) — never hand-copied — so new investigate flags become
+task-param-able automatically. ``verbose`` is refused by that minus-set (serve always
 injects ``--json`` and investigate rejects ``--verbose`` + ``--json``
-together); ``store`` is refused because serve passes its own.
+together); ``store`` is refused because serve passes its own;
+``origin`` because the scheduler always injects its own
+``serve/<task>/<package>`` provenance (the binder is
+last-occurrence-wins, so a task-param origin would be overwritten or
+overwrite it).
 """
 
 from __future__ import annotations
@@ -52,8 +56,14 @@ DEFAULT_TIMEOUT_S = 3600
 
 #: Params serve owns outright and therefore never accepts inside a
 #: task entry: serve passes its own --store, always injects --json,
-#: narrates --verbose itself, and reads nothing from .env.
-_SERVE_OWNED_PARAMS = frozenset({"store", "json", "verbose", "env_file"})
+#: narrates --verbose itself, and reads nothing from .env. ``origin``
+#: is refused because the scheduler ALWAYS injects
+#: ``--origin serve/<task>/<package>`` and the binder resolves
+#: duplicate value flags LAST-occurrence-wins (binder.py:295-344), so
+#: a task-param origin would silently corrupt the scheduled-run
+#: provenance — serve owns every scheduled run's origin.
+_SERVE_OWNED_PARAMS = frozenset(
+    {"store", "json", "verbose", "env_file", "origin"})
 
 #: Serve-owned scheduling params that are NOT investigate flags:
 #: the scheduler resolves the package list from one of them and

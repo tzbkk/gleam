@@ -194,14 +194,15 @@ class InvestigateParamsTest(RegistryHarness):
         flagged = {p.name for p in _INVESTIGATE_PARAMS
                    if p.flag is not None}
         expected = (flagged | {"package"}) - {
-            "store", "json", "verbose", "env_file"}
+            "store", "json", "verbose", "env_file", "origin"}
         self.assertEqual(investigate_task_params(),
                          frozenset(expected))
         # Membership probes (spec-pinned):
-        for allowed in ("package", "model", "model_base", "origin",
+        for allowed in ("package", "model", "model_base",
                         "no_search_web", "max_rounds"):
             self.assertIn(allowed, investigate_task_params())
         for refused in ("store", "json", "verbose", "env_file",
+                        "origin",  # serve injects serve/<task>/<pkg>
                         "temperature"):  # env-only: no flag, not task-able
             self.assertNotIn(refused, investigate_task_params())
 
@@ -219,6 +220,17 @@ class InvestigateParamsTest(RegistryHarness):
             task["params"][key] = "x"
             self.write_tasks({"tasks": [task]})
             self.refuse(TASK_PREFIX)
+
+    def test_origin_param_refused(self):
+        """origin is serve-owned: the scheduler always injects
+        ``--origin serve/<task>/<package>`` and the binder resolves
+        duplicate value flags last-occurrence-wins, so a task-param
+        origin would silently corrupt the provenance."""
+        task = investigate_task()
+        task["params"]["origin"] = "manual"
+        self.write_tasks({"tasks": [task]})
+        with self.assertRaisesRegex(UsageError, r'"origin"'):
+            self.load()
 
     def test_both_package_and_packages_file_refused(self):
         task = investigate_task()
