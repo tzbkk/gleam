@@ -1,4 +1,4 @@
-"""serve panel renderer: styled HTML builders (plan S5b, AMENDMENT U1).
+"""serve panel renderer: styled HTML builders (plan S5b, U1 + U2).
 
 Every function maps data in -> HTML string out: no filesystem, no
 clock, no server. ``now`` arrives as a timezone-aware UTC
@@ -6,15 +6,15 @@ clock, no server. ``now`` arrives as a timezone-aware UTC
 ``runstore.utc_now()``, the single timestamp source), so every
 renderer is directly testable in isolation.
 
-Presentation contract (S5b as amended by U1), test-enforced over the
-raw bytes of every page kind: exactly ONE inline ``<style`` block
-(the :data:`STYLE` constant, rendered once per page by the chrome)
-plus class hooks on the native semantic elements — no structural
-rewrite, no per-element ``style=`` attributes. Still forbidden:
-JavaScript, ``on*`` event attributes, external assets (every
-href/src is a relative route or the favicon data URI), webfonts,
-``@import``, ``url()`` references, layout tables, and meta refresh
-(no auto-refresh anywhere). Layout stays native semantics —
+Presentation contract (S5b as amended by U1 and U2), test-enforced
+over the raw bytes of every page kind: exactly ONE inline ``<style``
+block (the :data:`STYLE` constant, rendered once per page by the
+chrome) plus class hooks on the native semantic elements — no
+structural rewrite, no per-element ``style=`` attributes. Still
+forbidden: JavaScript, ``on*`` event attributes, external assets
+(every href/src is a relative route or the favicon data URI),
+webfonts, ``@import``, ``url()`` references, layout tables, and meta
+refresh (no auto-refresh anywhere). Layout stays native semantics —
 ``section``/``h2``/``h3`` cards, ``dl`` key-value, ``ul``/``ol``
 rows, ``details`` collapse, ``hr`` separation, ``code``/``pre``
 monospace — themed dark-first with a light scheme via
@@ -25,13 +25,19 @@ never carries the meaning. ``html.escape(quote=True)``
 is applied to EVERY interpolation (the text/plain file view is the
 one surface that never passes through here).
 
+U2 chrome: the panel brand is gleam sigma (masthead wordmark + every
+page title suffix ``· gleam sigma``; the CLI command stays
+``gleam serve``). The masthead carries NO icon — only the wordmark —
+and a three-tab section nav (Tasks ``/`` · Packages ``/packages`` ·
+Runs ``/runs``) whose active link carries ``aria-current="page"``.
+The favicon stays as an invisible data-URI ``<link>``.
+
 Rendering notes the plan leaves open, settled here: a never-run
 enabled task's next fragment is ``due now`` (its due instant is the
 scheduler start, which the panel does not know); a task with no
 cycles renders no ``cycles`` <details> at all instead of an invented
 empty-state sentence; the task page title covers both the task and
-its package run-list page (the plan's title vocabulary has exactly
-four kinds).
+its package run-list page.
 """
 
 from __future__ import annotations
@@ -47,7 +53,6 @@ from gleam.core.serve.registry import TaskSpec
 __all__ = [
     "FAVICON_HREF",
     "RUN_LIST_CAP",
-    "SPARKLE",
     "STATUS_DETAIL_CAP",
     "STYLE",
     "dot_for_status",
@@ -55,26 +60,20 @@ __all__ = [
     "parse_utc",
     "render_dashboard",
     "render_error",
+    "render_package",
+    "render_packages",
     "render_run",
     "render_run_list",
+    "render_runs",
     "render_task",
     "status_pair",
 ]
 
-#: The four-pointed sparkle mark. Its attributes are exactly
-#: viewBox/width/height/aria-hidden plus the path fill — never a class
-#: attribute. The width/height pin the intrinsic size: a viewBox-only
-#: inline SVG otherwise sizes to 100% of its block in Chromium
-#: (found by live QA, plan F3-D1).
-SPARKLE = (
-    '<svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true">'
-    '<path fill="currentColor" d="M12 1C13.2 7.2 16.8 10.8 23 12 '
-    '16.8 13.2 13.2 16.8 12 23 10.8 16.8 7.2 13.2 1 12 7.2 10.8 '
-    '10.8 7.2 12 1Z"/></svg>'
-)
-
-#: Favicon: the same sparkle as a standalone document (the data URI
-#: needs its own xmlns), ink #303030 percent-encoded for the URI.
+#: Favicon: a four-pointed sparkle mark as a standalone document (the
+#: data URI needs its own xmlns), ink #303030 percent-encoded for the
+#: URI. U2 removed the masthead icon; this data-URI <link> stays as
+#: invisible browser chrome that also prevents /favicon.ico 404
+#: probes. Its constant is separate from the (deleted) masthead mark.
 _FAVICON_SVG = (
     "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'>"
     "<path fill='#303030' d='M12 1C13.2 7.2 16.8 10.8 23 12 "
@@ -92,7 +91,7 @@ FAVICON_HREF = "data:image/svg+xml," + urllib.parse.quote(
 #: borders. No external references of any kind: no ``url()``, no
 #: ``@import``, no webfonts — nothing leaves the page.
 STYLE = """
-/* gleam serve panel — dark-first, light via OS preference. */
+/* gleam sigma panel — dark-first, light via OS preference. */
 
 :root {
   color-scheme: dark;
@@ -151,23 +150,18 @@ body {
 /* masthead */
 
 .masthead {
-  padding: 1.5rem 0 1.2rem;
+  padding: 1.35rem 0 0.95rem;
   border-block-end: 1px solid var(--border);
-  margin-block-end: 1.9rem;
+  margin-block-end: 1.7rem;
 }
 
 .brand {
-  display: flex;
-  align-items: center;
-  gap: 0.55rem;
   margin: 0;
   font-size: 1.85rem;
   font-weight: 700;
   letter-spacing: -0.015em;
   line-height: 1.15;
 }
-
-.brand svg { color: var(--accent); flex: none; }
 
 .brand small {
   font-size: 0.62em;
@@ -181,6 +175,38 @@ body {
   color: var(--muted);
   font-family: var(--mono);
   font-size: 0.78rem;
+}
+
+/* section tabs */
+
+.tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin: 1.05rem 0 0;
+}
+
+.tabs a {
+  padding: 0.28rem 0.85rem;
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 0.9rem;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.tabs a:hover {
+  color: var(--text);
+  background: var(--row-hover);
+}
+
+.tabs a[aria-current="page"] {
+  color: var(--accent);
+  background: var(--code-bg);
+}
+
+.tabs a[aria-current="page"]:hover {
+  color: var(--accent-strong);
 }
 
 /* content column */
@@ -260,6 +286,43 @@ h2 a:hover, h3 a:hover {
 .runs > li:hover { background: var(--row-hover); }
 
 .runs > li::marker { color: var(--muted); }
+
+/* packages index */
+
+.pkgs { margin: 0; padding: 0; list-style: none; }
+
+.pkgs > li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.3rem 0.9rem;
+  padding: 0.45rem 0.6rem;
+  border-radius: 6px;
+  overflow-wrap: anywhere;
+}
+
+.pkgs > li + li { margin-top: 0.15rem; }
+
+.pkgs > li:hover { background: var(--row-hover); }
+
+.pkgs a {
+  color: var(--text);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.pkgs a:hover {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+
+.pkgmeta {
+  margin-left: auto;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 0.82rem;
+}
 
 /* run detail: run.json as a readable grid */
 
@@ -472,10 +535,31 @@ def _file_href(run_id: str, rel: str) -> str:
         {"path": rel}, quote_via=urllib.parse.quote)
 
 
-def page(title: str, store: str, now: datetime, body: str) -> str:
-    """The shared styled chrome around every page's ``<main>``
-    body (title suffix ``· gleam serve`` included; the STYLE block
-    is rendered exactly once, here)."""
+#: The masthead's section tabs: (key, href, label). The key is the
+#: ``tab`` argument every renderer passes to :func:`page`.
+_TABS = (("tasks", "/", "Tasks"),
+         ("packages", "/packages", "Packages"),
+         ("runs", "/runs", "Runs"))
+
+
+def _tabs(active: str) -> str:
+    """The section nav; the active tab carries ``aria-current="page"``
+    (the one visibly-active state; every other tab stays muted)."""
+    links = []
+    for tab, href, label in _TABS:
+        current = ' aria-current="page"' if tab == active else ""
+        links.append(f'<a href="{href}"{current}>{label}</a>')
+    return ('<nav class="tabs" aria-label="panel sections">\n'
+            + "\n".join(links) + "\n</nav>")
+
+
+def page(title: str, store: str, now: datetime, body: str,
+         tab: str = "tasks") -> str:
+    """The shared styled chrome around every page's ``<main>`` body
+    (title suffix ``· gleam sigma`` included; the STYLE block is
+    rendered exactly once, here). ``tab`` selects the masthead's
+    active section — ``tasks`` (the default, and the error pages'
+    choice), ``packages``, or ``runs``."""
     return (
         "<!doctype html>\n"
         '<html lang="en">\n'
@@ -483,18 +567,19 @@ def page(title: str, store: str, now: datetime, body: str) -> str:
         '<meta name="viewport" '
         'content="width=device-width, initial-scale=1">\n'
         '<meta name="color-scheme" content="light dark">\n'
-        f"<title>{esc(title)} · gleam serve</title>\n"
+        f"<title>{esc(title)} · gleam sigma</title>\n"
         f'<link rel="icon" href="{FAVICON_HREF}">\n'
         f"<style>{STYLE}</style>\n"
         "<body>\n"
-        f'<header class="masthead">'
-        f'<h1 class="brand">{SPARKLE} gleam <small>serve</small></h1>'
+        '<header class="masthead">'
+        '<h1 class="brand">gleam <small>sigma</small></h1>'
         f'<p class="storeline">store: {esc(store)} · {_fmt(now)}</p>'
+        f"{_tabs(tab)}"
         "</header>\n"
         f'<main class="panel">\n{body}\n</main>\n'
         "<hr>\n"
-        f'<footer class="colophon"><p>read-only panel · GET only · '
-        '<a href="/">dashboard</a></p></footer>\n'
+        '<footer class="colophon"><p>read-only panel · GET only'
+        "</p></footer>\n"
         "</body>\n</html>\n"
     )
 
@@ -546,7 +631,7 @@ def render_dashboard(tasks: Sequence[TaskSpec],
     if not tasks:
         body = ("<p>no tasks — author " + esc("<store>")
                 + "/gleam-sigma.tasks.json (see docs/serve.md)</p>")
-        return page("dashboard", store, now, body)
+        return page("tasks", store, now, body)
     state_tasks = snapshot.get("tasks", {})
     sections = []
     for task in tasks:
@@ -566,7 +651,7 @@ def render_dashboard(tasks: Sequence[TaskSpec],
             f"{esc(task.name)}</a></h2>\n"
             f"<p>{' · '.join(meta)}</p>\n"
             "</section>")
-    return page("dashboard", store, now, "\n".join(sections))
+    return page("tasks", store, now, "\n".join(sections))
 
 
 def _task_entry_json(task: TaskSpec) -> str:
@@ -632,7 +717,7 @@ def render_task(task: TaskSpec,
     """``GET /tasks/{name}``: breadcrumb, a package section per
     discovered package (store scan UNION the task's current
     resolution), the definition <details>, the cycles <details>."""
-    parts = [_crumb(("dashboard", "/"), (task.name, None))]
+    parts = [_crumb(("tasks", "/"), (task.name, None))]
     if task.type == "check":
         parts.append("<p>check runs write no evidence — see cycles</p>")
     elif packages:
@@ -668,29 +753,97 @@ def render_task(task: TaskSpec,
     return page(f"task {task.name}", store, now, "\n".join(parts))
 
 
+def _run_row(run: Mapping[str, Any], *, package: bool = False) -> str:
+    """One run-list row: dot+word · [package] · timestamp · origin ·
+    open link (the store-wide runs page adds the package cell)."""
+    origin = run.get("origin") or "manual"
+    cells = [status_pair(str(run.get("status", "unknown")))]
+    if package:
+        cells.append(esc(run.get("package") or "-"))
+    cells.append(esc(run.get("started_at", "")))
+    cells.append(esc(origin))
+    return ("<li>" + " · ".join(cells)
+            + f' · <a href="{_href("runs", run["run_id"])}">open</a></li>')
+
+
+def _runs_ol(runs: Sequence[Mapping[str, Any]], *,
+             package: bool = False) -> list[str]:
+    """The run list shared by every run-listing page: newest-first
+    rows capped at :data:`RUN_LIST_CAP`, with the omission note
+    beyond the cap."""
+    items = "\n".join(_run_row(run, package=package)
+                      for run in runs[:RUN_LIST_CAP])
+    parts = [f'<ol class="runs">\n{items}\n</ol>']
+    if len(runs) > RUN_LIST_CAP:
+        parts.append("<p>older runs omitted</p>")
+    return parts
+
+
 def render_run_list(task_name: str, package: str,
                     runs: Sequence[Mapping[str, Any]],
                     store: str, now: datetime) -> str:
     """``GET /tasks/{name}/{package}``: ALL runs of that package in
     the store (any origin — manual runs included, the origin text
     distinguishes), newest-first, capped at :data:`RUN_LIST_CAP`."""
-    parts = [_crumb(("dashboard", "/"),
+    parts = [_crumb(("tasks", "/"),
                     (task_name, _href("tasks", task_name)),
                     (package, None))]
     if not runs:
         parts.append(f"<p>no runs for {esc(package)} yet</p>")
         return page(f"task {task_name}", store, now, "\n".join(parts))
-    items = []
-    for run in runs[:RUN_LIST_CAP]:
-        origin = run.get("origin") or "manual"
-        items.append(
-            f"<li>{status_pair(str(run.get('status', 'unknown')))} · "
-            f"{esc(run.get('started_at', ''))} · {esc(origin)} · "
-            f'<a href="{_href("runs", run["run_id"])}">open</a></li>')
-    parts.append('<ol class="runs">\n' + "\n".join(items) + "\n</ol>")
-    if len(runs) > RUN_LIST_CAP:
-        parts.append("<p>older runs omitted</p>")
+    parts.extend(_runs_ol(runs))
     return page(f"task {task_name}", store, now, "\n".join(parts))
+
+
+def render_packages(packages: Sequence[Mapping[str, Any]],
+                    store: str, now: datetime) -> str:
+    """``GET /packages``: every package found in the store scan,
+    name-sorted; each row links to the package page and carries the
+    run count plus the last run's time and status dot+word."""
+    if not packages:
+        return page("packages", store, now, "<p>no packages yet</p>",
+                    tab="packages")
+    items = []
+    for row in packages:
+        count = row["runs"]
+        noun = "run" if count == 1 else "runs"
+        meta = (f"{count} {noun}"
+                f" · {esc(row.get('last_started_at') or '-')}"
+                f" · {status_pair(str(row.get('last_status') or 'unknown'))}")
+        items.append(
+            f'<li><a href="{_href("packages", row["name"])}">'
+            f'{esc(row["name"])}</a>'
+            f'<span class="pkgmeta">{meta}</span></li>')
+    body = ('<section>\n<ul class="pkgs">\n' + "\n".join(items)
+            + "\n</ul>\n</section>")
+    return page("packages", store, now, body, tab="packages")
+
+
+def render_package(package: str,
+                   runs: Sequence[Mapping[str, Any]],
+                   store: str, now: datetime) -> str:
+    """``GET /packages/{package}``: one package's runs across ALL
+    origins (manual + serve/{task}/{package} mixed), newest-first in
+    the shared run-list row shape, capped at :data:`RUN_LIST_CAP`."""
+    count = len(runs)
+    parts = [_crumb(("packages", "/packages"), (package, None)),
+             f"<h2>{esc(package)}</h2>",
+             f"<p>{count} {'run' if count == 1 else 'runs'}</p>"]
+    parts.extend(_runs_ol(runs))
+    return page(f"package {package}", store, now, "\n".join(parts),
+                tab="packages")
+
+
+def render_runs(runs: Sequence[Mapping[str, Any]],
+                store: str, now: datetime) -> str:
+    """``GET /runs``: every run in the store, newest-first, the
+    shared run-list row shape plus the package name per row, capped
+    at :data:`RUN_LIST_CAP`."""
+    if not runs:
+        return page("runs", store, now, "<p>no runs yet</p>",
+                    tab="runs")
+    return page("runs", store, now,
+                "\n".join(_runs_ol(runs, package=True)), tab="runs")
 
 
 def render_run(run_id: str, doc: Mapping[str, Any],
@@ -700,7 +853,7 @@ def render_run(run_id: str, doc: Mapping[str, Any],
     rest alphabetical), the origin line when present, then one
     heading + sorted file links per present evidence group."""
     package = doc.get("package")
-    crumb_pairs: list[tuple[str, str | None]] = [("dashboard", "/")]
+    crumb_pairs: list[tuple[str, str | None]] = [("tasks", "/")]
     if isinstance(package, str) and package:
         crumb_pairs.append((package, None))
     crumb_pairs.append((f"run {run_id}", None))
@@ -720,11 +873,12 @@ def render_run(run_id: str, doc: Mapping[str, Any],
         parts.append(
             f"<h2>{esc(dirname)}</h2>\n"
             f'<ul class="files">\n{links}\n</ul>')
-    return page(f"run {run_id}", store, now, "\n".join(parts))
+    return page(f"run {run_id}", store, now, "\n".join(parts), tab="runs")
 
 
 def render_error(code: str, message: str,
                  store: str, now: datetime) -> str:
     """The minimal error page (chrome + one message <p>) shared by
-    the 404/400/405/500 answers; title ``{code} · gleam serve``."""
+    the 404/400/405/500 answers; title ``{code} · gleam sigma``. The
+    error chrome keeps the Tasks tab active (the panel root)."""
     return page(code, store, now, f"<p>{esc(message)}</p>")

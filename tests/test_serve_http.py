@@ -1,4 +1,4 @@
-"""serve HTTP panel: five GET routes over a real server + urllib.
+"""serve HTTP panel: eight GET routes over a real server + urllib.
 
 S7-T4 matrix: a real :class:`PanelServer` on an ephemeral port
 (``port=0``; the socket is bound synchronously at construction, so
@@ -7,7 +7,8 @@ runs; the client is urllib only. Covers the route happy paths,
 404/400/405 handling, the realpath jail, the 256 KiB file-view cap +
 marker, HTTP/1.1 Content-Length, URL-encoded package segments,
 escaping of <>&-carrying data, the http_requests counter, and the
-U1 styling / dot+word presentation contract on every page kind.
+U1 styling / U2 chrome / dot+word presentation contract on every
+page kind.
 """
 
 from __future__ import annotations
@@ -134,24 +135,44 @@ class PanelCase(unittest.TestCase):
 
     # -- presentation contract helpers ---------------------------------
 
-    def assert_html_page(self, body: bytes, title: str) -> str:
-        """The styled page contract (S5b, AMENDMENT U1) over the raw
-        bytes: chrome, color-scheme meta, exactly one sparkle, the
-        single inline STYLE block rendered exactly once, the chrome
-        class hooks, no JavaScript / event attributes / external
-        assets / inline styles / meta refresh anywhere, and every
-        status dot immediately followed by its word."""
+    def assert_html_page(self, body: bytes, title: str,
+                         tab: str = "tasks") -> str:
+        """The styled page contract (S5b, amendments U1 + U2) over the
+        raw bytes: chrome, color-scheme meta, the gleam sigma brand
+        wordmark with NO icon anywhere, the three-tab nav with
+        aria-current exactly on the page kind's tab, the single
+        inline STYLE block rendered exactly once, the chrome class
+        hooks, no JavaScript / event attributes / external assets /
+        inline styles / meta refresh anywhere, the linkless footer,
+        and every status dot immediately followed by its word."""
         text = body.decode("utf-8")
         self.assertTrue(text.startswith("<!doctype html>"), text[:80])
         self.assertIn(
-            f"<title>{title} · gleam serve</title>", text)
+            f"<title>{title} · gleam sigma</title>", text)
         self.assertIn(
             '<meta name="color-scheme" content="light dark">', text)
         self.assertIn(
             '<link rel="icon" href="data:image/svg+xml,', text)
-        self.assertEqual(text.count(render.SPARKLE), 1)
+        # U2: the brand wordmark carries no icon (the favicon data
+        # URI is percent-encoded, so no literal <svg can appear).
+        self.assertIn(
+            '<h1 class="brand">gleam <small>sigma</small></h1>', text)
+        self.assertNotIn("<svg", text)
+        # U2: the three section tabs; aria-current exactly once, on
+        # the tab this page kind belongs to.
+        self.assertIn('<nav class="tabs"', text)
+        for href, label, active in (("/", "Tasks", tab == "tasks"),
+                                    ("/packages", "Packages",
+                                     tab == "packages"),
+                                    ("/runs", "Runs", tab == "runs")):
+            current = ' aria-current="page"' if active else ""
+            self.assertIn(f'<a href="{href}"{current}>{label}</a>',
+                          text)
+        # (the leading space matches only attribute positions — the
+        # STYLE block's [aria-current="page"] selectors use brackets)
+        self.assertEqual(text.count(' aria-current="page"'), 1)
         # U1: the single inline stylesheet, exactly once per page,
-        # pinned by constant reference (like the sparkle).
+        # pinned by constant reference.
         self.assertEqual(text.count("<style"), 1)
         self.assertEqual(text.count("</style>"), 1)
         self.assertEqual(text.count(render.STYLE), 1)
@@ -182,7 +203,9 @@ class PanelCase(unittest.TestCase):
         # external resource.
         self.assertNotIn("@import", text)
         self.assertNotIn("url(", text)
-        self.assertIn('<a href="/">dashboard</a>', text)
+        # U2: the footer is linkless (the tabs replace the old
+        # dashboard link).
+        self.assertIn("<p>read-only panel · GET only</p>", text)
         for dot in ("🟢", "🟡", "🔴", "⚪"):
             for match in re.finditer(re.escape(dot), text):
                 self.assertRegex(
@@ -196,7 +219,7 @@ class DashboardTest(PanelCase):
         self.start_panel(tasks=())
         code, _, body, _ = self.fetch("/")
         self.assertEqual(code, 200)
-        text = self.assert_html_page(body, "dashboard")
+        text = self.assert_html_page(body, "tasks")
         self.assertIn(
             "<p>no tasks — author &lt;store&gt;/gleam-sigma.tasks.json "
             "(see docs/serve.md)</p>", text)
@@ -219,7 +242,7 @@ class DashboardTest(PanelCase):
         self.start_panel(tasks=(overdue, future, minute, disabled))
         code, _, body, _ = self.fetch("/")
         self.assertEqual(code, 200)
-        text = self.assert_html_page(body, "dashboard")
+        text = self.assert_html_page(body, "tasks")
         self.assertIn("🟡 failed · on · every 1h · overdue ", text)
         self.assertIn("fails 2", text)
         self.assertIn("🟢 completed · on · every 1d · "
@@ -233,7 +256,7 @@ class DashboardTest(PanelCase):
     def test_never_run_task(self):
         self.start_panel(tasks=(make_task("fresh"),))
         _, _, body, _ = self.fetch("/")
-        text = self.assert_html_page(body, "dashboard")
+        text = self.assert_html_page(body, "tasks")
         self.assertIn("⚪ never-run · on · every 1h · due now · "
                       "fails 0", text)
 
@@ -256,7 +279,7 @@ class TaskPageTest(PanelCase):
         self.assertEqual(code, 200)
         text = self.assert_html_page(body, "task daily")
         self.assertIn(
-            '<a href="/">dashboard</a> › daily', text)
+            '<a href="/">tasks</a> › daily', text)
         self.assertIn("<h3><a href=\"/tasks/daily/wizznic\">wizznic"
                       "</a></h3>", text)
         self.assertIn("2 runs · last 2026-01-03T03:04:05Z", text)
@@ -353,7 +376,7 @@ class RunListTest(PanelCase):
         code, _, body, _ = self.fetch("/tasks/daily/wizznic")
         self.assertEqual(code, 200)
         text = self.assert_html_page(body, "task daily")
-        self.assertIn('<a href="/">dashboard</a> › '
+        self.assertIn('<a href="/">tasks</a> › '
                       '<a href="/tasks/daily">daily</a> › wizznic', text)
         first = text.index('<li>🟢 completed')
         second = text.index("<li>🟡 model-error")
@@ -411,6 +434,161 @@ class RunListTest(PanelCase):
         self.assertIn("<p>older runs omitted</p>", text)
 
 
+class PackagesIndexTest(PanelCase):
+    def setUp(self) -> None:
+        super().setUp()
+        make_run(self.store, "r1", package="wizznic",
+                 started_at="2026-01-02T03:04:05Z",
+                 origin="serve/daily/wizznic")
+        make_run(self.store, "r2", package="wizznic",
+                 started_at="2026-01-03T03:04:05Z", status="model-error")
+        make_run(self.store, "r3", package="g++",
+                 started_at="2026-01-04T03:04:05Z",
+                 status="storage-error")
+        self.panel = self.start_panel(tasks=(make_task("daily"),))
+
+    def test_packages_sorted_by_name_with_counts(self):
+        code, _, body, _ = self.fetch("/packages")
+        self.assertEqual(code, 200)
+        text = self.assert_html_page(body, "packages", tab="packages")
+        self.assertLess(text.index('href="/packages/g%2B%2B"'),
+                        text.index('href="/packages/wizznic"'))
+        self.assertIn('<li><a href="/packages/wizznic">wizznic</a>'
+                      '<span class="pkgmeta">', text)
+        self.assertIn("2 runs · 2026-01-03T03:04:05Z · 🟡 model-error",
+                      text)
+        self.assertIn("1 run · 2026-01-04T03:04:05Z · 🔴 storage-error",
+                      text)
+
+    def test_packages_empty_store(self):
+        empty = PanelCase()
+        empty.setUp()
+        self.addCleanup(empty.doCleanups)
+        empty.start_panel(tasks=())
+        code, _, body, _ = empty.fetch("/packages")
+        self.assertEqual(code, 200)
+        text = empty.assert_html_page(body, "packages", tab="packages")
+        self.assertIn("<p>no packages yet</p>", text)
+
+
+class PackageDetailTest(PanelCase):
+    def setUp(self) -> None:
+        super().setUp()
+        make_run(self.store, "r1", package="wizznic",
+                 started_at="2026-01-02T03:04:05Z",
+                 origin="serve/daily/wizznic")
+        make_run(self.store, "r2", package="wizznic",
+                 started_at="2026-01-03T03:04:05Z", status="model-error")
+        make_run(self.store, "r3", package="g++",
+                 started_at="2026-01-04T03:04:05Z",
+                 status="storage-error")
+        self.panel = self.start_panel(tasks=(make_task("daily"),))
+
+    def test_package_detail_mixed_origins_newest_first(self):
+        code, _, body, _ = self.fetch("/packages/wizznic")
+        self.assertEqual(code, 200)
+        text = self.assert_html_page(body, "package wizznic",
+                                     tab="packages")
+        self.assertIn('<a href="/packages">packages</a> › wizznic',
+                      text)
+        self.assertIn("<h2>wizznic</h2>", text)
+        self.assertIn("<p>2 runs</p>", text)
+        first = text.index("<li>🟡 model-error")
+        second = text.index("<li>🟢 completed")
+        self.assertLess(first, second)  # newest (r2) first
+        self.assertIn("🟡 model-error · 2026-01-03T03:04:05Z · manual"
+                      " ·", text)
+        self.assertIn("🟢 completed · 2026-01-02T03:04:05Z · "
+                      "serve/daily/wizznic ·", text)
+        self.assertIn('<a href="/runs/r2">open</a>', text)
+        self.assertIn('<a href="/runs/r1">open</a>', text)
+
+    def test_package_detail_plus_encoded_segment(self):
+        code, _, body, _ = self.fetch("/packages/g%2B%2B")
+        self.assertEqual(code, 200)
+        text = self.assert_html_page(body, "package g++",
+                                     tab="packages")
+        self.assertIn("<h2>g++</h2>", text)
+        self.assertIn("<p>1 run</p>", text)
+        self.assertIn("🔴 storage-error", text)
+
+    def test_package_detail_unknown_404(self):
+        code, _, body, _ = self.fetch("/packages/neverheardof")
+        self.assertEqual(code, 404)
+        self.assert_html_page(body, "404")
+        self.assertIn("not found: package neverheardof",
+                      body.decode("utf-8"))
+
+    def test_package_detail_extra_segments_404(self):
+        code, _, _, _ = self.fetch("/packages/wizznic/extra")
+        self.assertEqual(code, 404)
+
+    def test_package_detail_cap_200(self):
+        for index in range(205):
+            make_run(self.store, f"bulk{index:03d}", package="bulk",
+                     started_at=f"2026-01-01T00:{index // 60:02d}:"
+                                f"{index % 60:02d}Z")
+        self.start_panel(tasks=(make_task("daily"),))
+        _, _, body, _ = self.fetch("/packages/bulk")
+        text = self.assert_html_page(body, "package bulk",
+                                     tab="packages")
+        self.assertEqual(text.count("<li>🟢 completed"), 200)
+        self.assertIn("<p>older runs omitted</p>", text)
+        self.assertIn("<p>205 runs</p>", text)
+
+
+class RunsIndexTest(PanelCase):
+    def setUp(self) -> None:
+        super().setUp()
+        make_run(self.store, "r1", package="wizznic",
+                 started_at="2026-01-02T03:04:05Z",
+                 origin="serve/daily/wizznic")
+        make_run(self.store, "r2", package="wizznic",
+                 started_at="2026-01-03T03:04:05Z", status="model-error")
+        make_run(self.store, "r3", package="g++",
+                 started_at="2026-01-04T03:04:05Z",
+                 status="storage-error")
+        self.panel = self.start_panel(tasks=(make_task("daily"),))
+
+    def test_runs_all_newest_first_with_package_cell(self):
+        code, _, body, _ = self.fetch("/runs")
+        self.assertEqual(code, 200)
+        text = self.assert_html_page(body, "runs", tab="runs")
+        order = [text.index("<li>🔴 storage-error"),
+                 text.index("<li>🟡 model-error"),
+                 text.index("<li>🟢 completed")]
+        self.assertEqual(order, sorted(order))
+        self.assertIn("🔴 storage-error · g++ · 2026-01-04T03:04:05Z · "
+                      "manual ·", text)
+        self.assertIn("🟢 completed · wizznic · 2026-01-02T03:04:05Z · "
+                      "serve/daily/wizznic ·", text)
+        self.assertIn('<a href="/runs/r3">open</a>', text)
+
+    def test_runs_empty_store(self):
+        empty = PanelCase()
+        empty.setUp()
+        self.addCleanup(empty.doCleanups)
+        empty.start_panel(tasks=())
+        code, _, body, _ = empty.fetch("/runs")
+        self.assertEqual(code, 200)
+        text = empty.assert_html_page(body, "runs", tab="runs")
+        self.assertIn("<p>no runs yet</p>", text)
+
+    def test_runs_cap_200(self):
+        for index in range(205):
+            make_run(self.store, f"bulk{index:03d}", package="bulk",
+                     started_at=f"2026-01-01T00:{index // 60:02d}:"
+                                f"{index % 60:02d}Z")
+        self.start_panel(tasks=(make_task("daily"),))
+        _, _, body, _ = self.fetch("/runs")
+        text = self.assert_html_page(body, "runs", tab="runs")
+        # the cap is store-wide: the 3 seeded newer runs (g++ + 2
+        # wizznic) take slots too, so bulk lands at 197 of 200 rows
+        self.assertEqual(text.count("<li>"), 200)
+        self.assertEqual(text.count("🟢 completed · bulk ·"), 197)
+        self.assertIn("<p>older runs omitted</p>", text)
+
+
 class RunPageTest(PanelCase):
     def setUp(self) -> None:
         super().setUp()
@@ -429,8 +607,8 @@ class RunPageTest(PanelCase):
     def test_run_page_dl_order_origin_line_and_groups(self):
         code, _, body, _ = self.fetch("/runs/r1")
         self.assertEqual(code, 200)
-        text = self.assert_html_page(body, "run r1")
-        self.assertIn('<a href="/">dashboard</a> › wizznic › run r1',
+        text = self.assert_html_page(body, "run r1", tab="runs")
+        self.assertIn('<a href="/">tasks</a> › wizznic › run r1',
                       text)
         # known keys first, rest alphabetical
         positions = {key: text.index(f"<dt>{key}</dt>")
@@ -461,8 +639,8 @@ class RunPageTest(PanelCase):
     def test_run_without_package_breadcrumb(self):
         make_run(self.store, "nopkg", package="")
         _, _, body, _ = self.fetch("/runs/nopkg")
-        text = self.assert_html_page(body, "run nopkg")
-        self.assertIn('<a href="/">dashboard</a> › run nopkg', text)
+        text = self.assert_html_page(body, "run nopkg", tab="runs")
+        self.assertIn('<a href="/">tasks</a> › run nopkg', text)
 
     def test_unknown_run_404(self):
         code, _, body, _ = self.fetch("/runs/ghostrun")
@@ -561,7 +739,8 @@ class MethodAndProtocolTest(PanelCase):
         self.panel = self.start_panel(tasks=(make_task("daily"),))
 
     def test_post_405_with_allow_header(self):
-        for path in ("/", "/runs/r1/file?path=rounds%2F0001.json"):
+        for path in ("/", "/packages", "/packages/wizznic", "/runs",
+                     "/runs/r1/file?path=rounds%2F0001.json"):
             code, headers, body, _ = self.fetch(path, method="POST")
             self.assertEqual(code, 405, path)
             self.assertEqual(headers["Allow"], "GET")
@@ -569,12 +748,14 @@ class MethodAndProtocolTest(PanelCase):
 
     def test_put_delete_patch_405(self):
         for method in ("PUT", "DELETE", "PATCH"):
-            code, headers, _, _ = self.fetch("/", method=method)
-            self.assertEqual(code, 405, method)
-            self.assertEqual(headers["Allow"], "GET")
+            for path in ("/", "/packages", "/runs"):
+                code, headers, _, _ = self.fetch(path, method=method)
+                self.assertEqual(code, 405, f"{method} {path}")
+                self.assertEqual(headers["Allow"], "GET")
 
     def test_http11_content_length_always_set(self):
         for path in ("/", "/tasks/daily", "/tasks/daily/wizznic",
+                     "/packages", "/packages/wizznic", "/runs",
                      "/runs/r1",
                      "/runs/r1/file?path=rounds%2F0001.json",
                      "/nope"):
@@ -624,17 +805,20 @@ class DisciplineTest(PanelCase):
 
     def test_every_html_page_kind_passes_the_contract(self):
         pages = [
-            ("/", 200, "dashboard"),
-            ("/tasks/daily", 200, "task daily"),
-            ("/tasks/daily/wizznic", 200, "task daily"),
-            ("/runs/r1", 200, "run r1"),
-            ("/nope", 404, "404"),
-            ("/runs/r1/file", 400, "400"),
+            ("/", 200, "tasks", "tasks"),
+            ("/tasks/daily", 200, "task daily", "tasks"),
+            ("/tasks/daily/wizznic", 200, "task daily", "tasks"),
+            ("/packages", 200, "packages", "packages"),
+            ("/packages/wizznic", 200, "package wizznic", "packages"),
+            ("/runs", 200, "runs", "runs"),
+            ("/runs/r1", 200, "run r1", "runs"),
+            ("/nope", 404, "404", "tasks"),
+            ("/runs/r1/file", 400, "400", "tasks"),
         ]
-        for path, want_code, title in pages:
+        for path, want_code, title, tab in pages:
             code, _, body, _ = self.fetch(path)
             self.assertEqual(code, want_code, path)
-            self.assert_html_page(body, title)
+            self.assert_html_page(body, title, tab=tab)
         code, _, body, _ = self.fetch("/", method="POST")
         self.assertEqual(code, 405)
         self.assert_html_page(body, "405")
@@ -652,12 +836,22 @@ class DisciplineTest(PanelCase):
         self.assertIn("o&lt;&amp;&gt;", text)
         # run page: dl values (including nested JSON) escaped
         _, _, body, _ = self.fetch("/runs/esc1")
-        text = self.assert_html_page(body, "run esc1")
+        text = self.assert_html_page(body, "run esc1", tab="runs")
         self.assertIn("<dd>pkg&lt;&amp;&gt;x</dd>", text)
         self.assertIn("<dd>o&lt;&amp;&gt;</dd>", text)
         self.assertIn("&quot;note&lt;&quot;: &quot;v&amp;&gt;&quot;",
                       text)
         self.assertIn("<p><code>o&lt;&amp;&gt;</code></p>", text)
+        # packages index: name link text + encoded href
+        _, _, body, _ = self.fetch("/packages")
+        text = self.assert_html_page(body, "packages", tab="packages")
+        self.assertIn("pkg&lt;&amp;&gt;x", text)
+        self.assertIn('href="/packages/pkg%3C%26%3Ex"', text)
+        # runs page: package cell and origin escaped in the row
+        _, _, body, _ = self.fetch("/runs")
+        text = self.assert_html_page(body, "runs", tab="runs")
+        self.assertIn("🟢 completed · pkg&lt;&amp;&gt;x · "
+                      "2026-01-02T03:04:05Z · o&lt;&amp;&gt; ·", text)
 
     def test_task_for_unrun_package_renders_empty_state(self):
         # the task's own resolved package has no store runs

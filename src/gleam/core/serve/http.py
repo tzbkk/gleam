@@ -16,8 +16,9 @@ broader than needed): :func:`scan_runs` walks the flat store for run
 summaries (only direct child directories carrying a ``run.json`` —
 a cheap mirror of ``is_run_dir``; a run without a readable run.json
 has no status to render and is skipped: ``gleam check`` reports it),
-:func:`run_file_groups` gathers a run page's evidence groups, and
-:func:`resolved_packages` re-reads a task's current package list.
+:func:`run_file_groups` gathers a run page's evidence groups,
+:func:`resolved_packages` re-reads a task's current package list,
+and :func:`store_packages` groups the scan into the /packages rows.
 
 :data:`FILE_VIEW_CAP` is defined HERE as the single source: the plan
 parked it among the scheduler.py constants, but the scheduler has no
@@ -28,7 +29,9 @@ when hrefs are built and unquoted per segment here BEFORE any
 matching (Debian names may carry ``+`` or ``.``); a run-list route
 for a package that is neither in the store scan nor in the task's
 current resolution is a 404, while a resolved package with zero
-store runs renders the "no runs yet" empty state.
+store runs renders the "no runs yet" empty state; a /packages/
+``{package}`` page for a package absent from the store scan is a 404
+(store-wide views see only what the store holds).
 """
 
 from __future__ import annotations
@@ -46,8 +49,11 @@ from gleam.core.serve.registry import TaskSpec
 from gleam.core.serve.render import (
     render_dashboard,
     render_error,
+    render_package,
+    render_packages,
     render_run,
     render_run_list,
+    render_runs,
     render_task,
 )
 from gleam.core.serve.state import ServeState
@@ -62,6 +68,7 @@ __all__ = [
     "resolved_packages",
     "run_file_groups",
     "scan_runs",
+    "store_packages",
 ]
 
 #: File-view byte cap; beyond it the body is cut and the truncation
@@ -187,6 +194,31 @@ def task_packages(store: str, task: TaskSpec) -> list[dict]:
     return sections
 
 
+def store_packages(store: str) -> list[dict]:
+    """Package rows for ``GET /packages``: every package found in the
+    store scan (the same discovery the task pages use), name-sorted;
+    each row carries the run count plus the last run's ``started_at``
+    and ``status`` (the scan is newest-first, so the last run is the
+    first seen). An empty-string package is not a package row."""
+    runs = scan_runs(store)
+    by_package: dict[str, list[dict]] = {}
+    for run in runs:
+        package = run.get("package")
+        if package:
+            by_package.setdefault(package, []).append(run)
+    rows = []
+    for name in sorted(by_package):
+        package_runs = by_package[name]
+        last = package_runs[0]
+        rows.append({
+            "name": name,
+            "runs": len(package_runs),
+            "last_started_at": last.get("started_at"),
+            "last_status": last.get("status"),
+        })
+    return rows
+
+
 # ---------------------------------------------------------------------------
 # server
 # ---------------------------------------------------------------------------
@@ -286,7 +318,14 @@ class PanelHandler(BaseHTTPRequestHandler):
                 return self._task_page(rest[0])
             if len(rest) == 2:
                 return self._run_list(rest[0], rest[1])
+        elif head == "packages":
+            if not rest:
+                return self._packages_page()
+            if len(rest) == 1:
+                return self._package_page(rest[0])
         elif head == "runs":
+            if not rest:
+                return self._runs_page()
             if len(rest) == 1:
                 return self._run_page(rest[0])
             if len(rest) == 2 and rest[1] == "file":
@@ -329,6 +368,26 @@ class PanelHandler(BaseHTTPRequestHandler):
                 if record.get("package") == package]
         self._send_html(200, render_run_list(
             name, package, runs, self.server.store, _now()))
+
+    def _packages_page(self) -> None:
+        self._send_html(200, render_packages(
+            store_packages(self.server.store),
+            self.server.store, _now()))
+
+    def _package_page(self, package: str) -> None:
+        records = scan_runs(self.server.store)
+        known = {record["package"] for record in records
+                 if "package" in record}
+        if package not in known:
+            return self._not_found(f"not found: package {package}")
+        runs = [record for record in records
+                if record.get("package") == package]
+        self._send_html(200, render_package(
+            package, runs, self.server.store, _now()))
+
+    def _runs_page(self) -> None:
+        self._send_html(200, render_runs(
+            scan_runs(self.server.store), self.server.store, _now()))
 
     def _run_page(self, run_id: str) -> None:
         run_real = self._validated_run_dir(run_id)

@@ -1,6 +1,6 @@
 # Serve: declarative scheduler + read-only panel
 
-`gleam serve` is a single-process, pure-standard-library daemon that (1) reads an operator-authored task registry, (2) runs `investigate`/`check` tasks on fixed intervals via child processes (`python -m gleam ...`), one at a time, most-overdue-first, and (3) serves a read-only HTTP panel of the evidence store. It stays in the foreground; lifecycle is signals plus `--stop`/`--status` action flags backed by a pid file.
+`gleam serve` is a single-process, pure-standard-library daemon that (1) reads an operator-authored task registry, (2) runs `investigate`/`check` tasks on fixed intervals via child processes (`python -m gleam ...`), one at a time, most-overdue-first, and (3) serves `gleam sigma`, a read-only HTTP panel of the evidence store. It stays in the foreground; lifecycle is signals plus `--stop`/`--status` action flags backed by a pid file.
 
 ## The task registry: `<store>/gleam-sigma.tasks.json`
 
@@ -64,13 +64,16 @@ The scheduler keeps its history in `<store>/gleam-sigma.state.json` (machine-own
 
 ## The HTTP panel
 
-Read-only, GET only, no JavaScript, no cookies, no auth — bind it to loopback (the default) and keep it there. Pages are styled by a single inline stylesheet (system fonts, one accent, dark-first with a light scheme following the OS preference) and carry no external assets: no webfonts, no scripts, nothing fetched. Default URL: `http://127.0.0.1:8090`.
+The panel (`gleam sigma`; the command that serves it stays `gleam serve`) is read-only, GET only, no JavaScript, no cookies, no auth — bind it to loopback (the default) and keep it there. Pages are styled by a single inline stylesheet (system fonts, one accent, dark-first with a light scheme following the OS preference) and carry no external assets: no webfonts, no scripts, nothing fetched. Every page's chrome carries a three-tab section nav — Tasks (`/`) · Packages (`/packages`) · Runs (`/runs`) — with the active tab marked. Default URL: `http://127.0.0.1:8090`.
 
 | Route | What it shows |
 |---|---|
-| `GET /` | Dashboard: one section per task (status, on/off, interval, next due / overdue, consecutive failures). |
+| `GET /` | Tasks: one section per task (status, on/off, interval, next due / overdue, consecutive failures). |
 | `GET /tasks/{name}` | The task's packages with run counts, its registry entry, and its cycle history (failed cycles nest the captured output tail). |
 | `GET /tasks/{name}/{package}` | All runs of that package in the store — manual runs included; the `origin` line distinguishes scheduled (`serve/<task>/<package>`) from manual. |
+| `GET /packages` | Packages: every package found in the store, sorted by name, each with its run count and last run (time + status). |
+| `GET /packages/{package}` | All runs of one package across every origin (manual + scheduled mixed), newest first, capped at 200. |
+| `GET /runs` | Runs: every run in the store, newest first, with the package name per row, capped at 200. |
 | `GET /runs/{run_id}` | The run's `run.json` (origin included) and its evidence groups. |
 | `GET /runs/{run_id}/file?path=REL` | A file inside that run, as plain text (jailed to the run directory; capped at 256 KB with a truncation marker). |
 
