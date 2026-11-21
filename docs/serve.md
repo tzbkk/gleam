@@ -64,20 +64,28 @@ The scheduler keeps its history in `<store>/gleam-sigma.state.json` (machine-own
 
 ## The HTTP panel
 
-The panel (`gleam sigma`; the command that serves it stays `gleam serve`) is read-only, GET only, no JavaScript, no cookies, no auth — bind it to loopback (the default) and keep it there. Pages are styled by a single inline stylesheet (system fonts, one accent, dark-first with a light scheme following the OS preference) and carry no external assets: no webfonts, no scripts, nothing fetched. Every page's chrome carries a three-tab section nav — Tasks (`/`) · Packages (`/packages`) · Runs (`/runs`) — with the active tab marked. Default URL: `http://127.0.0.1:8090`.
+The panel (`gleam sigma`; the command that serves it stays `gleam serve`) is read-only, GET only, no cookies, no auth — bind it to loopback (the default) and keep it there. Pages are styled by a single inline stylesheet (system fonts, one accent, dark-first with a light scheme following the OS preference) and carry no external assets: no webfonts, nothing fetched beyond the panel's own routes. The one script is a single inline block per page (the SSE live client — vanilla, no external src): the panel updates in place instead of auto-refreshing. Every page's chrome carries the andon status strip — big tabular-nums counts `N running · M failed-today · K queued` plus a `changed Ns ago` freshness stamp, quiet accent while nominal, red on failures, amber on a stuck run — above the three-tab section nav — Runs (`/`) · Tasks (`/tasks`) · Packages (`/packages`) — with live counts in every label (`Runs · 12↑`; the arrow marks in-flight runs) and the active tab marked. Default URL: `http://127.0.0.1:8090`.
 
 | Route | What it shows |
 |---|---|
-| `GET /` | Tasks: one section per task (status, on/off, interval, next due / overdue, consecutive failures). |
+| `GET /` | Runs landing: a pinned `running now` section for in-flight runs (live), then every run in the store, newest first, with the package name per row, capped at 200. |
+| `GET /tasks` | Tasks: one section per task (status, on/off, interval, next due / overdue, consecutive failures). |
 | `GET /tasks/{name}` | The task's packages with run counts, its registry entry, and its cycle history (failed cycles nest the captured output tail). |
 | `GET /tasks/{name}/{package}` | All runs of that package in the store — manual runs included; the `origin` line distinguishes scheduled (`serve/<task>/<package>`) from manual. |
 | `GET /packages` | Packages: every package found in the store, sorted by name, each with its run count and last run (time + status). |
 | `GET /packages/{package}` | All runs of one package across every origin (manual + scheduled mixed), newest first, capped at 200. |
-| `GET /runs` | Runs: every run in the store, newest first, with the package name per row, capped at 200. |
-| `GET /runs/{run_id}` | The run's `run.json` (origin included) and its evidence groups. |
+| `GET /runs` | 301 redirect to `/` (the Runs index moved up to the panel root). |
+| `GET /runs/{run_id}` | The run page — a GitHub-Actions job page: status banner (duration included), the run's `run.json` as a definition list, the rounds list (done rounds collapse to a glyph + meta/duration line, failed rounds auto-expand with error tinting, the in-progress round streams its live log), then the remaining evidence groups as file lists. In-flight runs (no `run.json` yet) render too. |
 | `GET /runs/{run_id}/file?path=REL` | A file inside that run, as plain text (jailed to the run directory; capped at 256 KB with a truncation marker). |
+| `GET /events` | The SSE live stream (`text/event-stream`): see below. |
 
-POST/PUT/DELETE/PATCH answer `405`. There is no refresh, no trigger button, and no toggle: manual runs come from the CLI (`gleam investigate ...`), enable/disable comes from editing the registry file.
+POST/PUT/DELETE/PATCH answer `405` (including on `/events`). There is no refresh button, no trigger button, and no toggle: manual runs come from the CLI (`gleam investigate ...`), enable/disable comes from editing the registry file.
+
+### The live stream (`GET /events`)
+
+The panel watches the store server-side (a cheap stat-based poll on a 1s tick; the store is local and read-only) and pushes deltas as named Server-Sent Events: `hello` on connect (the full status snapshot), `status` whenever the andon payload changes, `run` on any run-row state transition (new run, status flip, terminal close-out with duration), and `log` with appended derived lines for an active run's evidence landings and round completions. The stream sends a `retry:` hint and periodic `: keepalive` comments; reconnections resynchronize through the hello/status/run payloads (full state), not event replay — log history is never re-sent, so a page's server-rendered log can never duplicate. In-flight runs are detected structurally: a run directory with evidence layout and no `run.json` yet (it lands once, at close).
+
+Motion discipline: the only animation is a single pulse rhythm on non-terminal states; `prefers-reduced-motion: reduce` swaps it for a static outline; the run page's follow button (WCAG 2.2.2) pauses both the auto-scrolling log and the pulse; nothing scrolls unless the log is already at its bottom, and a resume affordance appears at the log's bottom edge when following is off.
 
 ## Lifecycle, exit codes
 

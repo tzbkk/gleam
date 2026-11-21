@@ -18,6 +18,10 @@ Public surface:
 - :func:`make_panel_server` / :class:`PanelServer` /
   :data:`FILE_VIEW_CAP` — the read-only styled HTTP panel
   (HTTP/1.1, GET only, realpath-jailed file view).
+- :mod:`gleam.core.serve.live` — the U5 live layer: store scans
+  (terminal + in-flight), the andon strip payload, the run-page job
+  derivation, and :class:`StoreWatch` (the SSE delta engine behind
+  ``GET /events``).
 - :data:`CYCLES_CAP` / :data:`TAIL_BYTES` — the serve history
   constants, defined once here and imported by the scheduler.
 

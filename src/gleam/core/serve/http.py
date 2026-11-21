@@ -1,24 +1,27 @@
-"""serve HTTP panel: the read-only GET server (plan S5).
+"""serve HTTP panel: the read-only GET server + live SSE stream
+(plan S5, amendments U5).
 
 :func:`make_panel_server` builds a :class:`PanelServer` — a
-``ThreadingHTTPServer`` with daemon threads speaking HTTP/1.1, a
-``Content-Length`` on EVERY response, bound to loopback (default
-``127.0.0.1:8090``; tests pass ``port=0`` for an ephemeral port).
-The handler implements ``do_GET`` only; POST/PUT/DELETE/PATCH answer
-405 with ``Allow: GET``. Reader threads never take scheduler locks:
-the registry is immutable and state is read through
+:class:`ThreadingHTTPServer` with daemon threads speaking HTTP/1.1,
+a ``Content-Length`` on every FINITE response, bound to loopback
+(default ``127.0.0.1:8090``; tests pass ``port=0`` for an ephemeral
+port). The handler implements ``do_GET`` only; POST/PUT/DELETE/PATCH
+answer 405 with ``Allow: GET``. Reader threads never take scheduler
+locks: the registry is immutable and state is read through
 ``ServeState.snapshot()`` generations (the T2 single-writer
-contract).
+contract). The one Content-Length exception is ``GET /events`` —
+the U5 SSE stream (``text/event-stream``) is unbounded and
+deliberately header-only-close; every other response keeps the
+length always-set invariant.
 
-This module also owns the panel's read model (stdlib-only, kept
-local because the storage domain's equivalents are private or
-broader than needed): :func:`scan_runs` walks the flat store for run
-summaries (only direct child directories carrying a ``run.json`` —
-a cheap mirror of ``is_run_dir``; a run without a readable run.json
-has no status to render and is skipped: ``gleam check`` reports it),
-:func:`run_file_groups` gathers a run page's evidence groups,
-:func:`resolved_packages` re-reads a task's current package list,
-and :func:`store_packages` groups the scan into the /packages rows.
+This module also owns part of the panel's read model (stdlib-only,
+kept local because the storage domain's equivalents are private or
+broader than needed): :func:`run_file_groups` gathers a run page's
+evidence groups, :func:`resolved_packages` re-reads a task's
+current package list, and :func:`store_packages` groups the scan
+into the /packages rows. The store scans themselves (terminal +
+in-flight) and the live watcher live in :mod:`gleam.core.serve.live`
+(U5); ``scan_runs`` remains importable from here for compatibility.
 
 :data:`FILE_VIEW_CAP` is defined HERE as the single source: the plan
 parked it among the scheduler.py constants, but the scheduler has no
@@ -31,7 +34,12 @@ for a package that is neither in the store scan nor in the task's
 current resolution is a 404, while a resolved package with zero
 store runs renders the "no runs yet" empty state; a /packages/
 ``{package}`` page for a package absent from the store scan is a 404
-(store-wide views see only what the store holds).
+(store-wide views see only what the store holds). U5 IA: ``/`` is
+the Runs landing, ``/tasks`` the task index, ``/packages`` the
+packages index; the legacy ``/runs`` index answers 301 to ``/``
+(every drill-down route is unchanged). A run page renders IN-FLIGHT
+runs too (a run directory whose run.json has not landed yet). GET
+``/events`` is the SSE stream.
 """
 
 from __future__ import annotations
@@ -40,11 +48,13 @@ import json
 import os
 import re
 import threading
+import time
 import urllib.parse
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Iterable
 
+from gleam.core.serve import live
 from gleam.core.serve.registry import TaskSpec
 from gleam.core.serve.render import (
     render_dashboard,
@@ -85,48 +95,8 @@ _RUN_ID = re.compile(r"^[A-Za-z0-9._-]+$")
 
 _UTC_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
-#: run.json fields the panel renders from store scans (string values
-#: only; anything else is left to the run page's full <dl>).
-_READ_FIELDS = ("package", "started_at", "status", "status_detail",
-                "origin")
-
-
-# ---------------------------------------------------------------------------
-# read model
-# ---------------------------------------------------------------------------
-
-def scan_runs(store: str) -> list[dict]:
-    """All run summaries under ``store``, newest-first by
-    ``started_at`` (lexically sortable format; missing sorts last).
-
-    Only direct child directories carrying a readable ``run.json``
-    count as runs (flat-layout mirror of ``is_run_dir`` semantics,
-    kept cheap and local). Each record carries the directory name as
-    ``run_id`` (the URL key) plus the string fields the panel
-    renders, when present in the doc.
-    """
-    if not os.path.isdir(store):
-        return []
-    records: list[dict] = []
-    for name in os.listdir(store):
-        run_json = os.path.join(store, name, "run.json")
-        if not os.path.isfile(run_json):
-            continue
-        try:
-            with open(run_json, encoding="utf-8") as fh:
-                doc = json.load(fh)
-        except (OSError, ValueError):
-            continue
-        if not isinstance(doc, dict):
-            continue
-        record = {"run_id": name}
-        for field in _READ_FIELDS:
-            value = doc.get(field)
-            if isinstance(value, str):
-                record[field] = value
-        records.append(record)
-    records.sort(key=lambda r: r.get("started_at", ""), reverse=True)
-    return records
+#: Compat re-export: the terminal-run scan lives in serve.live now.
+scan_runs = live.scan_runs
 
 
 def run_file_groups(run_dir: str) -> list[tuple[str, list[str]]]:
@@ -226,7 +196,10 @@ def store_packages(store: str) -> list[dict]:
 class PanelServer(ThreadingHTTPServer):
     """Threading HTTP/1.1 server carrying the panel context (store,
     immutable registry, live state) plus the thread-safe request
-    counter that feeds the entry's Result data."""
+    counter that feeds the entry's Result data. ``alive`` clears on
+    shutdown()/server_close() so SSE stream threads exit their tick
+    loops promptly; ``sse_tick`` is the per-connection watcher tick
+    (tests shrink it)."""
 
     daemon_threads = True
 
@@ -235,6 +208,8 @@ class PanelServer(ThreadingHTTPServer):
         self.store = store
         self.tasks = tuple(tasks)
         self.state = state
+        self.alive = True
+        self.sse_tick = live.SSE_TICK_S
         self._requests_lock = threading.Lock()
         self.http_requests = 0
         super().__init__(address, PanelHandler)
@@ -243,6 +218,16 @@ class PanelServer(ThreadingHTTPServer):
         """Count one handled request (thread-safe)."""
         with self._requests_lock:
             self.http_requests += 1
+
+    def shutdown(self) -> None:
+        """Stop the accept loop AND signal SSE threads to wind
+        down."""
+        self.alive = False
+        super().shutdown()
+
+    def server_close(self) -> None:
+        self.alive = False
+        super().server_close()
 
 
 def make_panel_server(store: str,
@@ -283,10 +268,12 @@ class PanelHandler(BaseHTTPRequestHandler):
         try:
             self._route()
         except Exception as exc:
+            if getattr(self, "_streaming", False):
+                return  # headers already sent mid-stream; just hang up
             # A rendering bug must not drop the HTTP/1.1 connection;
             # the error text stays visible in the 500 body.
             self._send_html(500, render_error(
-                "500", f"internal error: {exc}",
+                "500", f"internal error: {exc}", self._live(),
                 self.server.store, _now()))
 
     def do_POST(self) -> None:  # noqa: N802
@@ -299,7 +286,7 @@ class PanelHandler(BaseHTTPRequestHandler):
     def _method_not_allowed(self) -> None:
         self.server.note_request()
         self._send_html(405, render_error(
-            "405", "method not allowed — GET only",
+            "405", "method not allowed — GET only", self._live(),
             self.server.store, _now()), {"Allow": "GET"})
 
     # -- routing ---------------------------------------------------------
@@ -311,9 +298,13 @@ class PanelHandler(BaseHTTPRequestHandler):
         segments = [urllib.parse.unquote(part)
                     for part in split.path.split("/") if part]
         if not segments:
-            return self._dashboard()
+            return self._runs_landing()
         head, rest = segments[0], segments[1:]
+        if head == "events" and not rest:
+            return self._events()
         if head == "tasks":
+            if not rest:
+                return self._dashboard()
             if len(rest) == 1:
                 return self._task_page(rest[0])
             if len(rest) == 2:
@@ -325,7 +316,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                 return self._package_page(rest[0])
         elif head == "runs":
             if not rest:
-                return self._runs_page()
+                return self._redirect("/", "runs moved to the panel root")
             if len(rest) == 1:
                 return self._run_page(rest[0])
             if len(rest) == 2 and rest[1] == "file":
@@ -338,12 +329,29 @@ class PanelHandler(BaseHTTPRequestHandler):
                 return task
         return None
 
+    def _live(self) -> dict:
+        """The andon strip payload for this request's page render."""
+        return live.status_payload(
+            self.server.store, self.server.tasks, self.server.state,
+            _now())
+
     # -- routes ----------------------------------------------------------
+
+    def _runs_landing(self) -> None:
+        self._send_html(200, render_runs(
+            live.scan_runs(self.server.store),
+            live.scan_running(self.server.store),
+            self._live(), self.server.store, _now()))
 
     def _dashboard(self) -> None:
         self._send_html(200, render_dashboard(
             self.server.tasks, self.server.state.snapshot(),
-            self.server.store, _now()))
+            self._live(), self.server.store, _now()))
+
+    def _redirect(self, target: str, message: str) -> None:
+        self._send_html(301, render_error(
+            "301", f"moved: {message} — {target}", self._live(),
+            self.server.store, _now()), {"Location": target})
 
     def _task_page(self, name: str) -> None:
         task = self._task(name)
@@ -352,13 +360,13 @@ class PanelHandler(BaseHTTPRequestHandler):
         entry = self.server.state.snapshot()["tasks"].get(name)
         self._send_html(200, render_task(
             task, entry, task_packages(self.server.store, task),
-            self.server.store, _now()))
+            self._live(), self.server.store, _now()))
 
     def _run_list(self, name: str, package: str) -> None:
         task = self._task(name)
         if task is None:
             return self._not_found(f"not found: task {name}")
-        records = scan_runs(self.server.store)
+        records = live.scan_runs(self.server.store)
         known = ({record["package"] for record in records
                   if "package" in record}
                  | resolved_packages(task))
@@ -367,15 +375,16 @@ class PanelHandler(BaseHTTPRequestHandler):
         runs = [record for record in records
                 if record.get("package") == package]
         self._send_html(200, render_run_list(
-            name, package, runs, self.server.store, _now()))
+            name, package, runs, self._live(), self.server.store,
+            _now()))
 
     def _packages_page(self) -> None:
         self._send_html(200, render_packages(
             store_packages(self.server.store),
-            self.server.store, _now()))
+            self._live(), self.server.store, _now()))
 
     def _package_page(self, package: str) -> None:
-        records = scan_runs(self.server.store)
+        records = live.scan_runs(self.server.store)
         known = {record["package"] for record in records
                  if "package" in record}
         if package not in known:
@@ -383,27 +392,33 @@ class PanelHandler(BaseHTTPRequestHandler):
         runs = [record for record in records
                 if record.get("package") == package]
         self._send_html(200, render_package(
-            package, runs, self.server.store, _now()))
-
-    def _runs_page(self) -> None:
-        self._send_html(200, render_runs(
-            scan_runs(self.server.store), self.server.store, _now()))
+            package, runs, self._live(), self.server.store, _now()))
 
     def _run_page(self, run_id: str) -> None:
         run_real = self._validated_run_dir(run_id)
         if run_real is None:
             return
+        doc = None
         try:
             with open(os.path.join(run_real, "run.json"),
                       encoding="utf-8") as fh:
                 doc = json.load(fh)
         except (OSError, ValueError):
-            return self._not_found(f"not found: run {run_id}")
-        if not isinstance(doc, dict):
-            return self._not_found(f"not found: run {run_id}")
+            doc = None
+        if doc is not None and not isinstance(doc, dict):
+            doc = None
+        if doc is None:
+            # In-flight run: run.json lands only at close; the page
+            # renders the honest synthesized shape instead of 404.
+            package, started = live.parse_run_id(run_id)
+            doc = {"run_id": run_id, "package": package,
+                   "started_at": started or "", "status":
+                   live.RUNNING_STATUS}
+        groups = [group for group in run_file_groups(run_real)
+                  if group[0] != "rounds"]
         self._send_html(200, render_run(
-            run_id, doc, run_file_groups(run_real),
-            self.server.store, _now()))
+            run_id, doc, groups, live.run_job(run_real),
+            self._live(), self.server.store, _now()))
 
     def _file_view(self, run_id: str, query: str) -> None:
         params = urllib.parse.parse_qs(query, keep_blank_values=True)
@@ -433,6 +448,60 @@ class PanelHandler(BaseHTTPRequestHandler):
             text += TRUNCATION_MARKER
         self._send_bytes(200, "text/plain; charset=utf-8",
                          text.encode("utf-8"))
+
+    def _events(self) -> None:
+        """``GET /events``: the U5 SSE stream. Header-only start
+        (no Content-Length — the documented exception), then named
+        event frames from a per-connection :class:`StoreWatch` on the
+        server tick, with periodic ``: keepalive`` comments. Any
+        socket error (client disconnect) ends the handler thread
+        quietly; the loop also exits once the server stops being
+        alive."""
+        self._streaming = True
+        self.send_response(200)
+        self.send_header("Content-Type",
+                         "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        try:
+            self.connection.settimeout(30)
+        except OSError:
+            pass
+
+        def frame(name: str, payload: dict) -> None:
+            data = json.dumps(payload, separators=(",", ":"),
+                              ensure_ascii=True)
+            self.wfile.write(f"event: {name}\ndata: {data}\n\n"
+                             .encode("utf-8"))
+            self.wfile.flush()
+
+        try:
+            self.wfile.write(f"retry: {live.SSE_RETRY_MS}\n\n"
+                             .encode("utf-8"))
+            self.wfile.flush()
+            watch = live.StoreWatch(self.server.store,
+                                    self.server.tasks,
+                                    self.server.state)
+            next_tick = time.monotonic()
+            next_keepalive = time.monotonic() + live.SSE_KEEPALIVE_S
+            while self.server.alive:
+                for name, payload in watch.poll(_now()):
+                    frame(name, payload)
+                now_mono = time.monotonic()
+                if now_mono >= next_keepalive:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+                    next_keepalive += live.SSE_KEEPALIVE_S
+                next_tick += self.server.sse_tick
+                delay = next_tick - time.monotonic()
+                if delay > 0:
+                    time.sleep(delay)
+                else:
+                    next_tick = time.monotonic()
+        except OSError:
+            return  # the client went away: die cleanly, no 500
 
     # -- helpers ---------------------------------------------------------
 
@@ -472,8 +541,8 @@ class PanelHandler(BaseHTTPRequestHandler):
 
     def _not_found(self, message: str) -> None:
         self._send_html(404, render_error(
-            "404", message, self.server.store, _now()))
+            "404", message, self._live(), self.server.store, _now()))
 
     def _bad_request(self, message: str) -> None:
         self._send_html(400, render_error(
-            "400", message, self.server.store, _now()))
+            "400", message, self._live(), self.server.store, _now()))

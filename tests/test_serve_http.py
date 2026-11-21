@@ -1,34 +1,45 @@
-"""serve HTTP panel: eight GET routes over a real server + urllib.
+"""serve HTTP panel: GET routes over a real server + urllib + SSE.
 
-S7-T4 matrix: a real :class:`PanelServer` on an ephemeral port
+S7-T4/U5 matrix: a real :class:`PanelServer` on an ephemeral port
 (``port=0``; the socket is bound synchronously at construction, so
 no readiness polling is needed) against a tmp store of synthetic
-runs; the client is urllib only. Covers the route happy paths,
-404/400/405 handling, the realpath jail, the 256 KiB file-view cap +
-marker, HTTP/1.1 Content-Length, URL-encoded package segments,
-escaping of <>&-carrying data, the http_requests counter, and the
-U1 styling / U2 chrome / dot+word presentation contract on every
-page kind.
+runs; the client is urllib (plus http.client where redirect/SSE
+semantics need raw access). Covers the route happy paths, the U5
+IA (Runs landing at ``/``, tasks at ``/tasks``, the legacy ``/runs``
+301), the andon strip on every page kind, the SSE stream
+(content-type, hello/status/run/log frames, disconnect), the run
+page's rounds job (both round layouts, failed auto-expand,
+in-flight rendering), 404/400/405 handling, the realpath jail, the
+256 KiB file-view cap + marker, HTTP/1.1 Content-Length,
+URL-encoded package segments, escaping of <>&-carrying data, the
+http_requests counter, and the U1 styling / U2 chrome / U5 live
+presentation contract on every page kind.
 """
 
 from __future__ import annotations
 
+import http.client as http_client
 import json
 import os
 import re
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
+from datetime import datetime, timedelta, timezone
 
-from gleam.core.serve import http, render
+from gleam.core.serve import http, live, render
 from gleam.core.serve.registry import TaskSpec
 from gleam.core.serve.state import ServeState
 
 #: Run-id values the route contract must refuse (sent percent-encoded
 #: so no intermediary normalizes them away).
 BAD_RUN_IDS = ("%2e%2e", "%2e", "%2ehidden")
+
+#: A run-id shape fixture writer (stamp-package-uuid).
+UUID_A = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 
 
 def make_task(name: str = "daily", task_type: str = "investigate",
@@ -77,6 +88,35 @@ def make_run(store: str, run_id: str, package: str = "wizznic",
             fh.write(payload)
 
 
+def make_running_dir(store: str, stamp: str = "20260102T030405Z",
+                     package: str = "wizznic",
+                     uuid: str = UUID_A,
+                     rounds: int = 0,
+                     files: list[tuple[str, bytes | str]] = ()) -> str:
+    """Seed one IN-FLIGHT run dir (evidence layout, no run.json) and
+    return its run id."""
+    run_id = f"{stamp}-{package}-{uuid}"
+    run_dir = os.path.join(store, run_id)
+    os.makedirs(os.path.join(run_dir, "rounds"), exist_ok=True)
+    for index in range(1, rounds + 1):
+        doc = {"round": index, "model": "m",
+               "finish_reason": "tool_calls", "error": None,
+               "tool_calls": [
+                   {"name": "fetch_udd", "arguments_raw": "{}",
+                    "executed": True, "error": None}]}
+        with open(os.path.join(run_dir, "rounds",
+                               f"{index:04d}.json"), "w",
+                  encoding="utf-8") as fh:
+            json.dump(doc, fh)
+    for rel, payload in files:
+        path = os.path.join(run_dir, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        mode = "wb" if isinstance(payload, bytes) else "w"
+        with open(path, mode) as fh:
+            fh.write(payload)
+    return run_id
+
+
 def cycle(status: str = "completed",
           started: str = "2026-01-02T03:00:00Z",
           finished: str = "2026-01-02T03:01:00Z",
@@ -101,9 +141,12 @@ class PanelCase(unittest.TestCase):
         self.state = ServeState(self.store)
         self.base: str | None = None
 
-    def start_panel(self, tasks=(), state: ServeState | None = None):
+    def start_panel(self, tasks=(), state: ServeState | None = None,
+                    sse_tick: float | None = None):
         server = http.make_panel_server(
             self.store, tasks, state or self.state, port=0)
+        if sse_tick is not None:
+            server.sse_tick = sse_tick
         self.base = f"http://127.0.0.1:{server.server_address[1]}"
         thread = threading.Thread(
             target=server.serve_forever, kwargs={"poll_interval": 0.05},
@@ -133,17 +176,35 @@ class PanelCase(unittest.TestCase):
             version = getattr(response, "version", None)
         return code, headers, body, version
 
+    def raw(self, path: str, timeout: float = 5.0):
+        """``(status, headers-dict, HTTPResponse)`` over a raw
+        http.client connection that does NOT follow redirects —
+        the 301/SSE probe shape."""
+        conn = http_client.HTTPConnection(
+            "127.0.0.1", int(self.base.rsplit(":", 1)[1]),
+            timeout=timeout)
+        conn.request("GET", path)
+        response = conn.getresponse()
+        self.addCleanup(conn.close)
+        headers = {key.lower(): value for key, value in
+                   response.getheaders()}
+        return response.status, headers, response
+
     # -- presentation contract helpers ---------------------------------
 
     def assert_html_page(self, body: bytes, title: str,
-                         tab: str = "tasks") -> str:
-        """The styled page contract (S5b, amendments U1 + U2) over the
-        raw bytes: chrome, color-scheme meta, the gleam sigma brand
-        wordmark with NO icon anywhere, the three-tab nav with
-        aria-current exactly on the page kind's tab, the single
-        inline STYLE block rendered exactly once, the chrome class
-        hooks, no JavaScript / event attributes / external assets /
-        inline styles / meta refresh anywhere, the linkless footer,
+                         tab: str = "runs") -> str:
+        """The styled page contract (S5b, amendments U1 + U2 + U5)
+        over the raw bytes: chrome, color-scheme meta, the gleam
+        sigma brand wordmark with NO icon anywhere, the U5 andon
+        strip (counts + freshness hook) above the three-tab nav
+        (Runs ``/`` · Tasks ``/tasks`` · Packages ``/packages``, live
+        counts in every label, ``aria-current`` exactly on the page
+        kind's tab), the single inline STYLE block rendered exactly
+        once, the single inline SCRIPT block rendered exactly once
+        (no attributes, no external src), the chrome class hooks, no
+        ``on*`` event attributes / external assets / inline styles /
+        layout tables / meta refresh anywhere, the linkless footer,
         and every status dot immediately followed by its word."""
         text = body.decode("utf-8")
         self.assertTrue(text.startswith("<!doctype html>"), text[:80])
@@ -158,24 +219,41 @@ class PanelCase(unittest.TestCase):
         self.assertIn(
             '<h1 class="brand">gleam <small>sigma</small></h1>', text)
         self.assertNotIn("<svg", text)
-        # U2: the three section tabs; aria-current exactly once, on
-        # the tab this page kind belongs to.
+        # U5: the andon strip — three count cells + freshness hook.
+        self.assertIn('<p class="andon" id="andon">', text)
+        for cell in ('id="a-running"', 'id="a-failed"',
+                     'id="a-queued"'):
+            self.assertIn(cell, text)
+        self.assertRegex(
+            text, r'id="fresh" data-changed="\d+">changed '
+            r"[0-9]+[smhd] ago</span>")
+        # U5: the three section tabs, Runs-first, count labels;
+        # aria-current exactly once, on this page kind's tab.
         self.assertIn('<nav class="tabs"', text)
-        for href, label, active in (("/", "Tasks", tab == "tasks"),
-                                    ("/packages", "Packages",
-                                     tab == "packages"),
-                                    ("/runs", "Runs", tab == "runs")):
-            current = ' aria-current="page"' if active else ""
-            self.assertIn(f'<a href="{href}"{current}>{label}</a>',
-                          text)
-        # (the leading space matches only attribute positions — the
-        # STYLE block's [aria-current="page"] selectors use brackets)
+        active = {"runs": "Runs", "tasks": "Tasks",
+                  "packages": "Packages"}
+        for href, label, key in (("/", "Runs", "runs"),
+                                 ("/tasks", "Tasks", "tasks"),
+                                 ("/packages", "Packages",
+                                  "packages")):
+            self.assertRegex(
+                text,
+                rf'<a href="{re.escape(href)}"'
+                rf'{" aria-current=\"page\"" if key == tab else ""}>'
+                rf"{label} · \d+↑?</a>")
+        # only the pinned attribute positions count (the STYLE
+        # block's [aria-current="page"] selectors use brackets)
         self.assertEqual(text.count(' aria-current="page"'), 1)
         # U1: the single inline stylesheet, exactly once per page,
         # pinned by constant reference.
         self.assertEqual(text.count("<style"), 1)
         self.assertEqual(text.count("</style>"), 1)
         self.assertEqual(text.count(render.STYLE), 1)
+        # U5: the single inline script, exactly once per page,
+        # attribute-free (no src), pinned by constant reference.
+        self.assertEqual(text.count("<script"), 1)
+        self.assertEqual(text.count("</script>"), 1)
+        self.assertIn(f"<script>{render.SCRIPT}</script>", text)
         # U1: class hooks on the chrome, present and consistent on
         # every page kind.
         for hook in ('class="masthead"', 'class="brand"',
@@ -187,8 +265,8 @@ class PanelCase(unittest.TestCase):
         for banned in (" style=", "<table", "http-equiv"):
             self.assertNotIn(banned, text,
                              f"U1 violation: {banned!r}")
-        # Still banned: JavaScript and on* event-handler attributes.
-        self.assertNotIn("<script", text)
+        # Still banned: on* event-handler attributes (the SCRIPT
+        # block attaches with addEventListener, never attributes).
         self.assertIsNone(
             re.search(r"\son[a-z]+\s*=", text),
             "U1 violation: on*= event attribute")
@@ -200,9 +278,17 @@ class PanelCase(unittest.TestCase):
             re.search(r'(?:href|src)="https?://', text),
             "U1 violation: external href/src")
         # Still banned: webfonts and any stylesheet fetch of an
-        # external resource.
+        # external resource. The url( ban is scoped to CSS-reference
+        # positions — honest tool names in log lines (fetch_url(…))
+        # may legitimately contain the substring, so the constant
+        # blocks are pinned directly and the page regex requires a
+        # property-value shape.
         self.assertNotIn("@import", text)
-        self.assertNotIn("url(", text)
+        self.assertNotIn("url(", render.STYLE)
+        self.assertNotIn("url(", render.SCRIPT)
+        self.assertIsNone(
+            re.search(r"[:\s]url\(", text),
+            "U1 violation: CSS url() reference")
         # U2: the footer is linkless (the tabs replace the old
         # dashboard link).
         self.assertIn("<p>read-only panel · GET only</p>", text)
@@ -217,9 +303,9 @@ class PanelCase(unittest.TestCase):
 class DashboardTest(PanelCase):
     def test_no_tasks_empty_state(self):
         self.start_panel(tasks=())
-        code, _, body, _ = self.fetch("/")
+        code, _, body, _ = self.fetch("/tasks")
         self.assertEqual(code, 200)
-        text = self.assert_html_page(body, "tasks")
+        text = self.assert_html_page(body, "tasks", tab="tasks")
         self.assertIn(
             "<p>no tasks — author &lt;store&gt;/gleam-sigma.tasks.json "
             "(see docs/serve.md)</p>", text)
@@ -240,9 +326,9 @@ class DashboardTest(PanelCase):
         self.state.record_cycle("minute", cycle(
             finished="2020-01-01T00:00:00Z", status="completed"))
         self.start_panel(tasks=(overdue, future, minute, disabled))
-        code, _, body, _ = self.fetch("/")
+        code, _, body, _ = self.fetch("/tasks")
         self.assertEqual(code, 200)
-        text = self.assert_html_page(body, "tasks")
+        text = self.assert_html_page(body, "tasks", tab="tasks")
         self.assertIn("🟡 failed · on · every 1h · overdue ", text)
         self.assertIn("fails 2", text)
         self.assertIn("🟢 completed · on · every 1d · "
@@ -255,8 +341,8 @@ class DashboardTest(PanelCase):
 
     def test_never_run_task(self):
         self.start_panel(tasks=(make_task("fresh"),))
-        _, _, body, _ = self.fetch("/")
-        text = self.assert_html_page(body, "tasks")
+        _, _, body, _ = self.fetch("/tasks")
+        text = self.assert_html_page(body, "tasks", tab="tasks")
         self.assertIn("⚪ never-run · on · every 1h · due now · "
                       "fails 0", text)
 
@@ -277,9 +363,9 @@ class TaskPageTest(PanelCase):
     def test_task_page_happy(self):
         code, _, body, _ = self.fetch("/tasks/daily")
         self.assertEqual(code, 200)
-        text = self.assert_html_page(body, "task daily")
+        text = self.assert_html_page(body, "task daily", tab="tasks")
         self.assertIn(
-            '<a href="/">tasks</a> › daily', text)
+            '<a href="/tasks">tasks</a> › daily', text)
         self.assertIn("<h3><a href=\"/tasks/daily/wizznic\">wizznic"
                       "</a></h3>", text)
         self.assertIn("2 runs · last 2026-01-03T03:04:05Z", text)
@@ -307,7 +393,7 @@ class TaskPageTest(PanelCase):
             ],
             tail={"package": "wizznic", "text": "ERR <boom> & out"}))
         _, _, body, _ = self.fetch("/tasks/daily")
-        text = self.assert_html_page(body, "task daily")
+        text = self.assert_html_page(body, "task daily", tab="tasks")
         self.assertIn('<a href="/runs/r1">wizznic (model-error)</a>',
                       text)
         self.assertIn("wizznic (crashed)", text)
@@ -322,7 +408,7 @@ class TaskPageTest(PanelCase):
         self.start_panel(tasks=(task,))
         code, _, body, _ = self.fetch("/tasks/listed")
         self.assertEqual(code, 200)
-        text = self.assert_html_page(body, "task listed")
+        text = self.assert_html_page(body, "task listed", tab="tasks")
         self.assertIn("<h3><a href=\"/tasks/listed/alpha\">alpha</a>"
                       "</h3>", text)
         self.assertIn("<p>no runs yet</p>", text)
@@ -338,7 +424,7 @@ class TaskPageTest(PanelCase):
         empty.start_panel(tasks=(task,))
         code, _, body, _ = empty.fetch("/tasks/idle")
         self.assertEqual(code, 200)
-        text = empty.assert_html_page(body, "task idle")
+        text = empty.assert_html_page(body, "task idle", tab="tasks")
         self.assertIn("<p>no packages — next attempt due now</p>",
                       text)
 
@@ -346,7 +432,7 @@ class TaskPageTest(PanelCase):
         self.start_panel(tasks=(make_task("auditor", task_type="check",
                                           params={}),))
         _, _, body, _ = self.fetch("/tasks/auditor")
-        text = self.assert_html_page(body, "task auditor")
+        text = self.assert_html_page(body, "task auditor", tab="tasks")
         self.assertIn(
             "<p>check runs write no evidence — see cycles</p>", text)
         self.assertNotIn("<h3>", text)
@@ -354,7 +440,7 @@ class TaskPageTest(PanelCase):
     def test_unknown_task_404(self):
         code, headers, body, _ = self.fetch("/tasks/ghost")
         self.assertEqual(code, 404)
-        self.assert_html_page(body, "404")
+        self.assert_html_page(body, "404", tab="runs")
         self.assertIn("not found: task ghost", body.decode("utf-8"))
         self.assertTrue(headers["Content-Length"])
 
@@ -375,11 +461,11 @@ class RunListTest(PanelCase):
     def test_run_list_newest_first_with_manual_origin(self):
         code, _, body, _ = self.fetch("/tasks/daily/wizznic")
         self.assertEqual(code, 200)
-        text = self.assert_html_page(body, "task daily")
-        self.assertIn('<a href="/">tasks</a> › '
+        text = self.assert_html_page(body, "task daily", tab="tasks")
+        self.assertIn('<a href="/tasks">tasks</a> › '
                       '<a href="/tasks/daily">daily</a> › wizznic', text)
-        first = text.index('<li>🟢 completed')
-        second = text.index("<li>🟡 model-error")
+        first = text.index('<li data-run="r1">🟢 completed')
+        second = text.index('<li data-run="r2">🟡 model-error')
         self.assertLess(second, first)  # newest (r2) first
         # r2 has no origin -> rendered as manual
         self.assertIn("🟡 model-error · 2026-01-03T03:04:05Z · manual"
@@ -391,7 +477,7 @@ class RunListTest(PanelCase):
     def test_plus_in_package_name_url_encoded(self):
         code, _, body, _ = self.fetch("/tasks/daily/g%2B%2B")
         self.assertEqual(code, 200)
-        text = self.assert_html_page(body, "task daily")
+        text = self.assert_html_page(body, "task daily", tab="tasks")
         self.assertIn("🔴 storage-error", text)
         self.assertIn('<a href="/tasks/daily">daily</a> › g++', text)
         # the package's hrefs (task page h3) encode the plus signs
@@ -408,13 +494,13 @@ class RunListTest(PanelCase):
                 "listed", packages_file=list_path),))
         code, _, body, _ = self.fetch("/tasks/listed/alpha")
         self.assertEqual(code, 200)
-        text = self.assert_html_page(body, "task listed")
+        text = self.assert_html_page(body, "task listed", tab="tasks")
         self.assertIn("<p>no runs for alpha yet</p>", text)
 
     def test_unknown_package_404(self):
         code, _, body, _ = self.fetch("/tasks/daily/neverheardof")
         self.assertEqual(code, 404)
-        self.assert_html_page(body, "404")
+        self.assert_html_page(body, "404", tab="runs")
         self.assertIn("not found: package neverheardof",
                       body.decode("utf-8"))
 
@@ -429,8 +515,8 @@ class RunListTest(PanelCase):
                                 f"{index % 60:02d}Z")
         self.start_panel(tasks=(make_task("daily"),))
         _, _, body, _ = self.fetch("/tasks/daily/bulk")
-        text = self.assert_html_page(body, "task daily")
-        self.assertEqual(text.count("<li>🟢 completed"), 200)
+        text = self.assert_html_page(body, "task daily", tab="tasks")
+        self.assertEqual(text.count('<li data-run="bulk'), 200)
         self.assertIn("<p>older runs omitted</p>", text)
 
 
@@ -493,8 +579,8 @@ class PackageDetailTest(PanelCase):
                       text)
         self.assertIn("<h2>wizznic</h2>", text)
         self.assertIn("<p>2 runs</p>", text)
-        first = text.index("<li>🟡 model-error")
-        second = text.index("<li>🟢 completed")
+        first = text.index('<li data-run="r2">🟡 model-error')
+        second = text.index('<li data-run="r1">🟢 completed')
         self.assertLess(first, second)  # newest (r2) first
         self.assertIn("🟡 model-error · 2026-01-03T03:04:05Z · manual"
                       " ·", text)
@@ -515,7 +601,7 @@ class PackageDetailTest(PanelCase):
     def test_package_detail_unknown_404(self):
         code, _, body, _ = self.fetch("/packages/neverheardof")
         self.assertEqual(code, 404)
-        self.assert_html_page(body, "404")
+        self.assert_html_page(body, "404", tab="runs")
         self.assertIn("not found: package neverheardof",
                       body.decode("utf-8"))
 
@@ -532,12 +618,15 @@ class PackageDetailTest(PanelCase):
         _, _, body, _ = self.fetch("/packages/bulk")
         text = self.assert_html_page(body, "package bulk",
                                      tab="packages")
-        self.assertEqual(text.count("<li>🟢 completed"), 200)
+        self.assertEqual(text.count('<li data-run="bulk'), 200)
         self.assertIn("<p>older runs omitted</p>", text)
         self.assertIn("<p>205 runs</p>", text)
 
 
-class RunsIndexTest(PanelCase):
+class RunsLandingTest(PanelCase):
+    """U5: ``/`` is the Runs landing (pinned running-now section +
+    the newest-first all-runs feed); the legacy ``/runs`` 301s."""
+
     def setUp(self) -> None:
         super().setUp()
         make_run(self.store, "r1", package="wizznic",
@@ -550,43 +639,70 @@ class RunsIndexTest(PanelCase):
                  status="storage-error")
         self.panel = self.start_panel(tasks=(make_task("daily"),))
 
-    def test_runs_all_newest_first_with_package_cell(self):
-        code, _, body, _ = self.fetch("/runs")
+    def test_landing_all_newest_first_with_package_cell(self):
+        code, _, body, _ = self.fetch("/")
         self.assertEqual(code, 200)
         text = self.assert_html_page(body, "runs", tab="runs")
-        order = [text.index("<li>🔴 storage-error"),
-                 text.index("<li>🟡 model-error"),
-                 text.index("<li>🟢 completed")]
+        order = [text.index('<li data-run="r3">🔴 storage-error'),
+                 text.index('<li data-run="r2">🟡 model-error'),
+                 text.index('<li data-run="r1">🟢 completed')]
         self.assertEqual(order, sorted(order))
         self.assertIn("🔴 storage-error · g++ · 2026-01-04T03:04:05Z · "
                       "manual ·", text)
         self.assertIn("🟢 completed · wizznic · 2026-01-02T03:04:05Z · "
                       "serve/daily/wizznic ·", text)
         self.assertIn('<a href="/runs/r3">open</a>', text)
+        self.assertNotIn('id="running-now"', text)
 
-    def test_runs_empty_store(self):
+    def test_landing_running_now_pinned_section(self):
+        run_id = make_running_dir(self.store)
+        code, _, body, _ = self.fetch("/")
+        self.assertEqual(code, 200)
+        text = self.assert_html_page(body, "runs", tab="runs")
+        self.assertIn('<section class="running-now" id="running-now">',
+                      text)
+        self.assertLess(text.index('id="running-now"'),
+                        text.index('<li data-run="r3">'))
+        self.assertIn(f'<li data-run="{run_id}">', text)
+        self.assertIn('class="glyph pulse">●</span> running · wizznic'
+                      " · 2026-01-02T03:04:05Z · live", text)
+        # the Runs tab carries the in-flight arrow
+        self.assertRegex(text, r'aria-current="page">Runs · 4↑</a>')
+        # strip counts the in-flight run
+        self.assertIn('<strong class="n" id="a-running">1</strong>',
+                      text)
+
+    def test_landing_empty_store(self):
         empty = PanelCase()
         empty.setUp()
         self.addCleanup(empty.doCleanups)
         empty.start_panel(tasks=())
-        code, _, body, _ = empty.fetch("/runs")
+        code, _, body, _ = empty.fetch("/")
         self.assertEqual(code, 200)
         text = empty.assert_html_page(body, "runs", tab="runs")
         self.assertIn("<p>no runs yet</p>", text)
 
-    def test_runs_cap_200(self):
+    def test_landing_cap_200(self):
         for index in range(205):
             make_run(self.store, f"bulk{index:03d}", package="bulk",
                      started_at=f"2026-01-01T00:{index // 60:02d}:"
                                 f"{index % 60:02d}Z")
         self.start_panel(tasks=(make_task("daily"),))
-        _, _, body, _ = self.fetch("/runs")
+        _, _, body, _ = self.fetch("/")
         text = self.assert_html_page(body, "runs", tab="runs")
         # the cap is store-wide: the 3 seeded newer runs (g++ + 2
         # wizznic) take slots too, so bulk lands at 197 of 200 rows
-        self.assertEqual(text.count("<li>"), 200)
+        self.assertEqual(text.count('<li data-run='), 200)
         self.assertEqual(text.count("🟢 completed · bulk ·"), 197)
         self.assertIn("<p>older runs omitted</p>", text)
+
+    def test_legacy_runs_url_301_to_root(self):
+        status, headers, _ = self.raw("/runs")
+        self.assertEqual(status, 301)
+        self.assertEqual(headers["location"], "/")
+        # trailing extra segments are NOT redirected (run routes)
+        code, _, _, _ = self.fetch("/runs/r1")
+        self.assertEqual(code, 200)
 
 
 class RunPageTest(PanelCase):
@@ -608,7 +724,7 @@ class RunPageTest(PanelCase):
         code, _, body, _ = self.fetch("/runs/r1")
         self.assertEqual(code, 200)
         text = self.assert_html_page(body, "run r1", tab="runs")
-        self.assertIn('<a href="/">tasks</a> › wizznic › run r1',
+        self.assertIn('<a href="/">runs</a> › wizznic › run r1',
                       text)
         # known keys first, rest alphabetical
         positions = {key: text.index(f"<dt>{key}</dt>")
@@ -625,32 +741,147 @@ class RunPageTest(PanelCase):
                         positions["status_detail"])
         # origin line
         self.assertIn("<p><code>serve/daily/wizznic</code></p>", text)
-        # evidence groups in layout order, files sorted, strays absent
-        self.assertIn("<h2>rounds</h2>", text)
-        self.assertLess(text.index("<h2>rounds</h2>"),
-                        text.index("<h2>observations</h2>"))
+        # the banner carries the terminal dot+word pair
+        self.assertIn('<p class="runban" id="runban">🟢 completed · '
+                      "wizznic · 0s</p>", text)
+        # evidence groups in layout order, files sorted, strays
+        # absent; rounds is consumed by the job list, so the
+        # remaining file groups are observations + fetch_url only
         self.assertLess(text.index("<h2>observations</h2>"),
                         text.index("<h2>fetch_url</h2>"))
         self.assertIn(
-            '<li><a href="/runs/r1/file?path=rounds%2F0001.json">'
-            "rounds/0001.json</a></li>", text)
+            '<li><a href="/runs/r1/file?path=observations%2Fobs-1'
+            '.json">observations/obs-1.json</a></li>', text)
         self.assertNotIn("notes.txt", text)
+        self.assertNotIn("<h2>rounds</h2>\n<ul", text)
 
     def test_run_without_package_breadcrumb(self):
         make_run(self.store, "nopkg", package="")
         _, _, body, _ = self.fetch("/runs/nopkg")
         text = self.assert_html_page(body, "run nopkg", tab="runs")
-        self.assertIn('<a href="/">tasks</a> › run nopkg', text)
+        self.assertIn('<a href="/">runs</a> › run nopkg', text)
 
     def test_unknown_run_404(self):
         code, _, body, _ = self.fetch("/runs/ghostrun")
         self.assertEqual(code, 404)
-        self.assert_html_page(body, "404")
+        self.assert_html_page(body, "404", tab="runs")
 
     def test_bad_run_ids_404(self):
         for encoded in BAD_RUN_IDS:
             code, _, _, _ = self.fetch(f"/runs/{encoded}")
             self.assertEqual(code, 404, encoded)
+
+
+class RunJobTest(PanelCase):
+    """U5: the run page's GitHub-Actions rounds list — both round
+    layouts, glyph+duration lines, failed auto-expand, and the
+    in-flight page with the live tail."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.panel = self.start_panel(tasks=(make_task("daily"),))
+
+    def seed_round(self, run_id: str, rel: str, doc: dict) -> None:
+        path = os.path.join(self.store, run_id, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh)
+
+    def test_rounds_layout_done_and_failed(self):
+        make_run(self.store, "job1", package="ncdu",
+                 started_at="2026-01-02T03:00:00Z",
+                 extra={"finished_at": "2026-01-02T03:01:30Z"},
+                 files=[])
+        self.seed_round("job1", "rounds/0001.json", {
+            "round": 1, "model": "deepseek-flash",
+            "finish_reason": "tool_calls", "error": None,
+            "tool_calls": [
+                {"name": "fetch_udd", "arguments_raw":
+                 '{"action": "list"}', "executed": True, "error": None},
+                {"name": "fetch_url", "arguments_raw":
+                 '{"url": "https://example.com/x"}', "executed": True,
+                 "error": None}]})
+        self.seed_round("job1", "rounds/0002.json", {
+            "round": 2, "model": "deepseek-flash",
+            "finish_reason": "error",
+            "error": {"kind": "connection-error",
+                      "message": "Connection refused"},
+            "tool_calls": []})
+        _, _, body, _ = self.fetch("/runs/job1")
+        text = self.assert_html_page(body, "run job1", tab="runs")
+        # banner duration from finished - started
+        self.assertIn("🟢 completed · ncdu · 90s", text)
+        # done round: collapsed details, glyph + meta + tool count
+        self.assertIn('<li class="round r-done" data-round="1">', text)
+        self.assertIn("<span class=\"glyph\">✓</span> round 1 · "
+                      "deepseek-flash · tool_calls · 2 tools", text)
+        self.assertIn(
+            '<a class="rfile" href="/runs/job1/file?path=rounds'
+            '%2F0001.json">json</a>', text)
+        # derived log lines inside the collapsed details
+        self.assertIn("→ fetch_udd(", text)
+        self.assertIn("→ fetch_url(", text)
+        # failed round: auto-expanded with error tinting
+        self.assertIn('<li class="round r-fail" data-round="2">', text)
+        self.assertIn("<details open>", text)
+        self.assertIn('<pre class="rerr">connection-error: '
+                      "Connection refused</pre>", text)
+        # no live controls on a terminal run
+        self.assertNotIn('id="follow"', text)
+        self.assertNotIn('id="tail"', text)
+        # the terminal log renders collapsed
+        self.assertIn("<summary>log</summary>", text)
+
+    def test_models_layout_rounds(self):
+        make_run(self.store, "job2", package="wizznic", files=[])
+        self.seed_round("job2", "models/inv-r001.json", {
+            "call_id": "inv-r001", "model": "m",
+            "finish_reason": "stop", "error": None,
+            "duration_s": 12, "tool_calls": [
+                {"name": "fetch_udd", "arguments_raw": "{}",
+                 "executed": True, "error": None}]})
+        _, _, body, _ = self.fetch("/runs/job2")
+        text = self.assert_html_page(body, "run job2", tab="runs")
+        self.assertIn('<li class="round r-done" data-round="1">', text)
+        self.assertIn("<span class=\"glyph\">✓</span> round 1 · m · "
+                      "stop · 1 tools · 12s", text)
+        self.assertIn(
+            '<a class="rfile" href="/runs/job2/file?path=models'
+            '%2Finv-r001.json">json</a>', text)
+
+    def test_in_flight_run_page(self):
+        run_id = make_running_dir(
+            self.store, rounds=1,
+            files=[("fetch_url/abc.json", '{"body": "x"}')])
+        _, _, body, _ = self.fetch(f"/runs/{run_id}")
+        text = self.assert_html_page(body, f"run {run_id}", tab="runs")
+        # synthesized doc: running banner with pulse, dl keys
+        self.assertIn('class="runban is-running" id="runban">', text)
+        self.assertIn('<span class="glyph pulse">●</span> running · '
+                      "wizznic", text)
+        self.assertIn("<dt>status</dt><dd>running</dd>", text)
+        self.assertIn("<dt>package</dt><dd>wizznic</dd>", text)
+        # done round 1 + in-progress round 2
+        self.assertIn('<li class="round r-done" data-round="1">', text)
+        self.assertIn('<li class="round r-run" data-round="2">', text)
+        self.assertIn("round 2 · in progress", text)
+        # the live controls: follow button, tail, resume affordance
+        self.assertIn('<button id="follow" type="button" '
+                      'aria-pressed="true">following live log'
+                      "</button>", text)
+        self.assertIn('<div class="tail" id="tail" role="log"', text)
+        self.assertIn('<button class="resume" id="resume" type="button" '
+                      "hidden>↓ resume following</button>", text)
+        # tail carries the evidence landing + round lines
+        self.assertIn("+ fetch_url/abc.json", text)
+        self.assertIn("→ fetch_udd(", text)
+
+    def test_run_without_rounds_renders_no_job(self):
+        make_run(self.store, "bare", files=[("notes.txt", "x")])
+        _, _, body, _ = self.fetch("/runs/bare")
+        text = self.assert_html_page(body, "run bare", tab="runs")
+        self.assertNotIn('class="job"', text)
+        self.assertNotIn("<h2>rounds</h2>", text)
 
 
 class FileViewTest(PanelCase):
@@ -698,20 +929,20 @@ class FileViewTest(PanelCase):
         for query in ("", "?path=", "?other=1"):
             code, _, body, _ = self.fetch(f"/runs/r1/file{query}")
             self.assertEqual(code, 400, query)
-            self.assert_html_page(body, "400")
+            self.assert_html_page(body, "400", tab="runs")
 
     def test_missing_file_404(self):
         code, _, body, _ = self.fetch(
             self.path_qs("rounds/missing.json"))
         self.assertEqual(code, 404)
-        self.assert_html_page(body, "404")
+        self.assert_html_page(body, "404", tab="runs")
 
     def test_jail_escape_sibling_run(self):
         # ../ from r1 resolves to the sibling r2's REAL path: the
         # prefix check must refuse even though the file exists.
         code, _, body, _ = self.fetch(self.path_qs("../r2/rounds/0002.json"))
         self.assertEqual(code, 404)
-        self.assert_html_page(body, "404")
+        self.assert_html_page(body, "404", tab="runs")
 
     def test_jail_absolute_path(self):
         code, _, _, _ = self.fetch(self.path_qs("/etc/passwd"))
@@ -739,23 +970,27 @@ class MethodAndProtocolTest(PanelCase):
         self.panel = self.start_panel(tasks=(make_task("daily"),))
 
     def test_post_405_with_allow_header(self):
-        for path in ("/", "/packages", "/packages/wizznic", "/runs",
+        for path in ("/", "/tasks", "/packages", "/packages/wizznic",
+                     "/runs/r1",
                      "/runs/r1/file?path=rounds%2F0001.json"):
             code, headers, body, _ = self.fetch(path, method="POST")
             self.assertEqual(code, 405, path)
             self.assertEqual(headers["Allow"], "GET")
-            self.assert_html_page(body, "405")
+            self.assert_html_page(body, "405", tab="runs")
 
     def test_put_delete_patch_405(self):
         for method in ("PUT", "DELETE", "PATCH"):
-            for path in ("/", "/packages", "/runs"):
+            for path in ("/", "/packages", "/events"):
                 code, headers, _, _ = self.fetch(path, method=method)
                 self.assertEqual(code, 405, f"{method} {path}")
                 self.assertEqual(headers["Allow"], "GET")
 
     def test_http11_content_length_always_set(self):
-        for path in ("/", "/tasks/daily", "/tasks/daily/wizznic",
-                     "/packages", "/packages/wizznic", "/runs",
+        # every FINITE response; /events (the SSE stream) is the
+        # documented exception and has its own test
+        for path in ("/", "/tasks", "/tasks/daily",
+                     "/tasks/daily/wizznic",
+                     "/packages", "/packages/wizznic",
                      "/runs/r1",
                      "/runs/r1/file?path=rounds%2F0001.json",
                      "/nope"):
@@ -805,15 +1040,15 @@ class DisciplineTest(PanelCase):
 
     def test_every_html_page_kind_passes_the_contract(self):
         pages = [
-            ("/", 200, "tasks", "tasks"),
+            ("/", 200, "runs", "runs"),
+            ("/tasks", 200, "tasks", "tasks"),
             ("/tasks/daily", 200, "task daily", "tasks"),
             ("/tasks/daily/wizznic", 200, "task daily", "tasks"),
             ("/packages", 200, "packages", "packages"),
             ("/packages/wizznic", 200, "package wizznic", "packages"),
-            ("/runs", 200, "runs", "runs"),
             ("/runs/r1", 200, "run r1", "runs"),
-            ("/nope", 404, "404", "tasks"),
-            ("/runs/r1/file", 400, "400", "tasks"),
+            ("/nope", 404, "404", "runs"),
+            ("/runs/r1/file", 400, "400", "runs"),
         ]
         for path, want_code, title, tab in pages:
             code, _, body, _ = self.fetch(path)
@@ -821,18 +1056,18 @@ class DisciplineTest(PanelCase):
             self.assert_html_page(body, title, tab=tab)
         code, _, body, _ = self.fetch("/", method="POST")
         self.assertEqual(code, 405)
-        self.assert_html_page(body, "405")
+        self.assert_html_page(body, "405", tab="runs")
 
     def test_escaping_probe_on_all_interpolations(self):
         # task page: package section heading + href
         _, _, body, _ = self.fetch("/tasks/daily")
-        text = self.assert_html_page(body, "task daily")
+        text = self.assert_html_page(body, "task daily", tab="tasks")
         self.assertIn("pkg&lt;&amp;&gt;x", text)
         self.assertIn('href="/tasks/daily/pkg%3C%26%3Ex"', text)
         self.assertIn("detail &lt;b&gt;&amp;&lt;/b&gt; tail", text)
         # run list: origin escaped
         _, _, body, _ = self.fetch("/tasks/daily/pkg%3C%26%3Ex")
-        text = self.assert_html_page(body, "task daily")
+        text = self.assert_html_page(body, "task daily", tab="tasks")
         self.assertIn("o&lt;&amp;&gt;", text)
         # run page: dl values (including nested JSON) escaped
         _, _, body, _ = self.fetch("/runs/esc1")
@@ -847,8 +1082,8 @@ class DisciplineTest(PanelCase):
         text = self.assert_html_page(body, "packages", tab="packages")
         self.assertIn("pkg&lt;&amp;&gt;x", text)
         self.assertIn('href="/packages/pkg%3C%26%3Ex"', text)
-        # runs page: package cell and origin escaped in the row
-        _, _, body, _ = self.fetch("/runs")
+        # runs landing: package cell and origin escaped in the row
+        _, _, body, _ = self.fetch("/")
         text = self.assert_html_page(body, "runs", tab="runs")
         self.assertIn("🟢 completed · pkg&lt;&amp;&gt;x · "
                       "2026-01-02T03:04:05Z · o&lt;&amp;&gt; ·", text)
@@ -861,8 +1096,245 @@ class DisciplineTest(PanelCase):
         self.start_panel(tasks=(make_task("daily"), fresh))
         code, _, body, _ = self.fetch("/tasks/fresh")
         self.assertEqual(code, 200)
-        text = self.assert_html_page(body, "task fresh")
+        text = self.assert_html_page(body, "task fresh", tab="tasks")
         self.assertIn("<p>no runs yet</p>", text)
+
+    def test_andon_strip_server_rendered_values(self):
+        today = datetime.now(timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ")
+        make_run(self.store, "f1", package="ncdu",
+                 started_at=today, status="model-error")
+        run_id = make_running_dir(self.store)
+        _, _, body, _ = self.fetch("/")
+        text = self.assert_html_page(body, "runs", tab="runs")
+        self.assertIn('<strong class="n" id="a-running">1</strong>',
+                      text)
+        self.assertIn('<strong class="n" id="a-failed">1</strong>',
+                      text)
+        self.assertIn('<span class="cell bad">', text)
+        # the never-run enabled task is due but its slot is taken
+        # by the in-flight run: queued = due - running = 0
+        self.assertIn('<strong class="n" id="a-queued">0</strong>',
+                      text)
+        self.assertIn(f"Runs · 4↑", text)
+        self.assertIn("Tasks · 1", text)
+        # setUp's esc1 (pkg<&>x) joins wizznic + ncdu
+        self.assertIn("Packages · 3", text)
+
+
+class SSEStreamTest(PanelCase):
+    """U5: ``GET /events`` — content-type, the retry hint, the hello
+    snapshot, delta frames on store change, and clean disconnect."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        make_run(self.store, "r1", package="wizznic",
+                 started_at="2026-01-02T03:04:05Z")
+        self.panel = self.start_panel(tasks=(make_task("daily"),),
+                                      sse_tick=0.05)
+
+    def read_frame(self, response, timeout: float = 5.0):
+        """One SSE frame as ``(event, payload-dict | None)``; the
+        retry preamble and keepalive comments return ``(None,
+        line-text)``. Raises socket.timeout if nothing arrives in
+        time (the connection timeout in :meth:`raw` bounds it)."""
+        deadline = time.monotonic() + timeout
+        event = None
+        data = None
+        while time.monotonic() < deadline:
+            line = response.fp.readline().decode("utf-8")
+            if not line:
+                raise AssertionError("stream ended unexpectedly")
+            line = line.rstrip("\r\n")
+            if line == "":
+                if event is not None or data is not None:
+                    return event, (json.loads(data) if data else None)
+                continue  # padding blank line (retry/comment block)
+            if line.startswith("event: "):
+                event = line[len("event: "):]
+            elif line.startswith("data: "):
+                data = line[len("data: "):]
+            elif line.startswith(":") or line.startswith("retry: "):
+                return None, line
+        raise AssertionError("no SSE frame within timeout")
+
+    def wait_for(self, response, name: str, timeout: float = 5.0):
+        """Read frames until one named ``name`` arrives (bounded)."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            event, payload = self.read_frame(response, timeout)
+            if event == name:
+                return payload
+        raise AssertionError(f"no event: {name} within timeout")
+
+    def test_headers_retry_and_hello(self):
+        status, headers, response = self.raw("/events")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["content-type"],
+                         "text/event-stream; charset=utf-8")
+        self.assertEqual(headers["cache-control"], "no-cache")
+        self.assertIsNone(headers.get("content-length"))
+        retry_event, retry_line = self.read_frame(response)
+        self.assertIsNone(retry_event)
+        self.assertEqual(retry_line, "retry: 2000")
+        event, payload = self.read_frame(response)
+        self.assertEqual(event, "hello")
+        status_payload = payload["status"]
+        self.assertEqual(status_payload["running"], 0)
+        self.assertEqual(status_payload["runs"], 1)
+        self.assertEqual(status_payload["packages"], 1)
+        self.assertEqual(status_payload["tasks"], 1)
+        self.assertGreater(status_payload["changed"], 0)
+        self.assertIsInstance(payload["now"], float)
+        response.close()
+
+    def test_run_and_status_events_on_store_change(self):
+        _, _, response = self.raw("/events")
+        self.assertEqual(self.wait_for(response, "hello")["status"]
+                         ["runs"], 1)
+        make_run(self.store, "r2", package="ncdu",
+                 started_at="2026-01-03T03:04:05Z",
+                 status="model-error")
+        # _rescan emits status before the per-run frames
+        status = self.wait_for(response, "status")
+        self.assertEqual(status["runs"], 2)
+        run = self.wait_for(response, "run")
+        self.assertEqual(run["run_id"], "r2")
+        self.assertFalse(run["running"])
+        self.assertEqual(run["status"], "model-error")
+        self.assertEqual(run["package"], "ncdu")
+        response.close()
+
+    def test_log_and_terminal_transition_for_active_run(self):
+        run_id = make_running_dir(self.store)
+        _, _, response = self.raw("/events")
+        hello = self.wait_for(response, "hello")
+        self.assertEqual(hello["status"]["running"], 1)
+        run = self.wait_for(response, "run")
+        self.assertEqual(run["run_id"], run_id)
+        self.assertTrue(run["running"])
+        # an evidence file lands -> log frame with derived lines
+        landing = os.path.join(self.store, run_id, "fetch_url",
+                               "new.json")
+        os.makedirs(os.path.dirname(landing), exist_ok=True)
+        with open(landing, "w", encoding="utf-8") as fh:
+            fh.write('{"body": "x"}')
+        log = self.wait_for(response, "log")
+        self.assertEqual(log["run_id"], run_id)
+        self.assertEqual(log["lines"][-1]["text"], "+ fetch_url/new.json")
+        # run.json lands -> terminal transition with duration
+        make_run(self.store, run_id, package="wizznic",
+                 started_at="2026-01-02T03:04:05Z",
+                 extra={"finished_at": "2026-01-02T03:05:05Z"})
+        terminal = self.wait_for(response, "run")
+        self.assertEqual(terminal["run_id"], run_id)
+        self.assertFalse(terminal["running"])
+        self.assertEqual(terminal["duration_s"], 60)
+        response.close()
+
+    def test_disconnect_does_not_break_the_server(self):
+        _, _, response = self.raw("/events")
+        self.wait_for(response, "hello")
+        response.close()  # abrupt client disconnect
+        # the panel keeps serving; the SSE thread dies quietly
+        code, _, body, _ = self.fetch("/")
+        self.assertEqual(code, 200)
+        self.assertIn(b"Runs ", body)
+        self.assertIn(b'a-running', body)
+
+    def test_events_post_405(self):
+        code, headers, body, _ = self.fetch("/events", method="POST")
+        self.assertEqual(code, 405)
+        self.assertEqual(headers["Allow"], "GET")
+        self.assert_html_page(body, "405", tab="runs")
+
+
+class StoreWatchTest(unittest.TestCase):
+    """The SSE delta engine, synchronously (no sockets, no sleeps)."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.store = tmp.name
+        self.state = ServeState(self.store)
+        self.now = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+
+    def poll(self, watch, seconds: float = 1.0):
+        self.now += timedelta(seconds=seconds)
+        return watch.poll(self.now)
+
+    def test_first_poll_hello_then_deltas_only(self):
+        make_run(self.store, "r1")
+        watch = live.StoreWatch(self.store, (), self.state)
+        events = self.poll(watch)
+        self.assertEqual([name for name, _ in events], ["hello"])
+        # nothing changed -> no frames at all
+        self.assertEqual(self.poll(watch), [])
+
+    def test_new_run_emits_run_and_status(self):
+        watch = live.StoreWatch(self.store, (), self.state)
+        self.poll(watch)
+        make_run(self.store, "r1")
+        events = self.poll(watch)
+        names = [name for name, _ in events]
+        self.assertIn("run", names)
+        self.assertIn("status", names)
+        payload = dict(events).get("run") if len(events) == 2 else \
+            next(p for n, p in events if n == "run")
+        self.assertEqual(payload["run_id"], "r1")
+
+    def test_active_run_log_lines_then_terminal(self):
+        run_id = make_running_dir(self.store)
+        watch = live.StoreWatch(self.store, (), self.state)
+        first = self.poll(watch)
+        self.assertEqual(first[0][0], "hello")
+        # seeding happened silently: no log frame for existing files
+        self.assertEqual(self.poll(watch), [])
+        # a new round lands -> log frame (round lines), no replay
+        round_path = os.path.join(self.store, run_id, "rounds",
+                                  "0001.json")
+        with open(round_path, "w", encoding="utf-8") as fh:
+            json.dump({"round": 1, "model": "m",
+                       "finish_reason": "stop", "error": None,
+                       "tool_calls": []}, fh)
+        events = self.poll(watch)
+        names = [name for name, _ in events]
+        self.assertIn("log", names)
+        self.assertIn("run", names)  # rounds summary refreshed
+        log = next(p for n, p in events if n == "log")
+        texts = [line["text"] for line in log["lines"]]
+        self.assertTrue(any(t.startswith("round 1 · m · stop")
+                            for t in texts), texts)
+        # run.json lands -> terminal row payload with duration
+        make_run(self.store, run_id, started_at="2026-01-02T03:00:00Z",
+                 extra={"finished_at": "2026-01-02T03:00:30Z"})
+        events = self.poll(watch)
+        terminal = next(p for n, p in events if n == "run")
+        self.assertFalse(terminal["running"])
+        self.assertEqual(terminal["status"], "completed")
+        self.assertEqual(terminal["duration_s"], 30)
+
+    def test_status_payload_failed_today_and_queued(self):
+        today = self.now.strftime("%Y-%m-%dT%H:%M:%SZ")
+        make_run(self.store, "f1", started_at=today,
+                 status="model-error")
+        make_run(self.store, "old", started_at="2020-01-01T00:00:00Z",
+                 status="model-error")
+        payload = live.status_payload(
+            self.store, (make_task("daily"),), self.state, self.now)
+        self.assertEqual(payload["failed_today"], 1)
+        self.assertEqual(payload["queued"], 1)  # never-run task due
+        self.assertEqual(payload["runs"], 2)
+        self.assertEqual(payload["running"], 0)
+
+    def test_parse_run_id_shape(self):
+        self.assertEqual(
+            live.parse_run_id(f"20260102T030405Z-wizznic-{UUID_A}"),
+            ("wizznic", "2026-01-02T03:04:05Z"))
+        self.assertEqual(
+            live.parse_run_id(f"20260102T030405Z-libfoo-bar-{UUID_A}"),
+            ("libfoo-bar", "2026-01-02T03:04:05Z"))
+        self.assertEqual(live.parse_run_id("not-a-run-id"), ("-", None))
 
 
 if __name__ == "__main__":  # pragma: no cover
