@@ -6,8 +6,9 @@ subprocess`` with a scripted FakeDocker (which also asserts the
 wrapper contract -- no shell, captured output, bounded positive
 timeout -- on every single call); ``shutil``/``socket``/``time``
 module attributes are faked the same way for discovery, the bind
-probe, and the readiness clock. The one real-OS test holds a real
-listening socket to prove the bind probe refuses a live listener.
+probe, and the readiness clock. The two real-OS tests hold a real
+listening socket (the bind probe must refuse it) and a real TIME_WAIT
+connection left by an earlier client (the probe must not).
 """
 
 from __future__ import annotations
@@ -136,6 +137,9 @@ class FakeSocket:
             errno_val, message = self.module.bind_error
             raise OSError(errno_val, message)
 
+    def setsockopt(self, level, option, value):
+        pass
+
     def close(self):
         self.module.closed += 1
 
@@ -145,6 +149,8 @@ class FakeSocketModule:
 
     AF_INET = socket.AF_INET
     SOCK_STREAM = socket.SOCK_STREAM
+    SOL_SOCKET = socket.SOL_SOCKET
+    SO_REUSEADDR = socket.SO_REUSEADDR
     gaierror = socket.gaierror
 
     def __init__(self, bind_error=None, resolve_error=None):
@@ -598,6 +604,33 @@ class PortGuardTests(unittest.TestCase):
         port = listener.getsockname()[1]
         failure = port_is_free("127.0.0.1", port)
         self.assertEqual(failure.code, CODE_PORT_IN_USE)
+
+    def test_time_wait_left_by_earlier_clients_is_not_a_holder(self):
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        # A real server (docker-proxy included) listens with
+        # SO_REUSEADDR; only its TIME_WAIT sockets let a later
+        # SO_REUSEADDR bind through.
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.addCleanup(listener.close)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.addCleanup(client.close)
+        client.connect(("127.0.0.1", port))
+        server, _ = listener.accept()
+        self.addCleanup(server.close)
+        listener.close()
+        server.close()
+        self.assertEqual(client.recv(1), b"")
+        # The client's FIN carries the ACK that moves the server
+        # side into TIME_WAIT, so the state is reached without waiting.
+        client.close()
+        bare = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.addCleanup(bare.close)
+        with self.assertRaises(OSError):
+            bare.bind(("127.0.0.1", port))
+        self.assertIsNone(port_is_free("127.0.0.1", port))
 
 
 class BringUpArgvTests(unittest.TestCase):

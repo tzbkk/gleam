@@ -48,7 +48,10 @@ Guard chain, in order -- every step refuses before the next runs:
    by ``socket.bind((bind, port))`` then close -- never listened, so
    no TIME_WAIT is left; equivalent-or-stricter than the shell's
    ``/dev/tcp`` connect probe on every OS (any holder of the port
-   blocks the bind, even one that refuses connections).
+   blocks the bind, even one that refuses connections). On POSIX the
+   probe socket sets ``SO_REUSEADDR`` as a real server does, so
+   TIME_WAIT connections left by clients of the previous instance
+   do not read as a holder.
 8. **Bring-up**: ``docker run -d`` with the script's exact argv
    shape -- name, ``--publish bind:port:8080``, ``FORCE_OWNERSHIP=
    false``, the read-only settings.yml mount when a path is given,
@@ -578,7 +581,10 @@ def port_is_free(bind: str, port: int) -> GuardFailure | None:
     """Guard 7: bind the target then close (never listened, so no
     TIME_WAIT is left). Any holder of the port -- even one refusing
     connections -- blocks the bind, which is equivalent-or-stricter
-    than the shell's connect probe on every OS."""
+    than the shell's connect probe on every OS. On POSIX the probe
+    binds with ``SO_REUSEADDR`` like any real server: connections
+    the previous instance served sit in TIME_WAIT for a minute after
+    ``--stop`` and are not a holder."""
     infos = None
     try:
         infos = socket.getaddrinfo(bind, port, type=socket.SOCK_STREAM)
@@ -596,6 +602,10 @@ def port_is_free(bind: str, port: int) -> GuardFailure | None:
     sock = None
     try:
         sock = socket.socket(family, socket.SOCK_STREAM)
+        if os.name != "nt":
+            # Windows gives SO_REUSEADDR a different meaning (two
+            # listeners may share a port), which would blind the probe.
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind((bind, port))
     except OSError as exc:
         if exc.errno == errno.EADDRINUSE:
