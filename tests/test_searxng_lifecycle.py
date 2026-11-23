@@ -245,7 +245,7 @@ def default_script(docker, *, markers_map=None, digest=REPODIGEST.encode(),
     docker.on("logs", "--tail", str(LOG_TAIL_LINES),
               out=b"[uwsgi] worker 1 ready")
     docker.on("stop", name)
-    docker.on("rm", name)
+    docker.on("rm", "-v", name)
     docker.on("pull", image, rc=pull_rc)
 
 
@@ -761,9 +761,10 @@ class TearDownTests(unittest.TestCase):
             outcome = tear_down(NAME)
         self.assertEqual(outcome.action, "stopped-and-removed")
         self.assertEqual(docker.called("stop"), [[DOCKER, "stop", NAME]])
-        self.assertEqual(docker.called("rm"), [[DOCKER, "rm", NAME]])
+        self.assertEqual(docker.called("rm"),
+                         [[DOCKER, "rm", "-v", NAME]])
         stop_at = docker.calls.index((DOCKER, "stop", NAME))
-        rm_at = docker.calls.index((DOCKER, "rm", NAME))
+        rm_at = docker.calls.index((DOCKER, "rm", "-v", NAME))
         self.assertLess(stop_at, rm_at)
 
     def test_stopped_container_removed_without_stop(self):
@@ -773,7 +774,8 @@ class TearDownTests(unittest.TestCase):
             outcome = tear_down(NAME)
         self.assertEqual(outcome.action, "stopped-and-removed")
         self.assertEqual(docker.called("stop"), [])
-        self.assertEqual(docker.called("rm"), [[DOCKER, "rm", NAME]])
+        self.assertEqual(docker.called("rm"),
+                         [[DOCKER, "rm", "-v", NAME]])
 
     def test_foreign_container_never_touched(self):
         docker = FakeDocker()
@@ -797,7 +799,7 @@ class TearDownTests(unittest.TestCase):
     def test_rm_failure_surfaced(self):
         docker = FakeDocker()
         default_script(docker, ps_out=NAME.encode(), state=b"exited")
-        docker.on("rm", NAME, rc=1, err=b"cannot remove")
+        docker.on("rm", "-v", NAME, rc=1, err=b"cannot remove")
         with lifecycle_env(docker):
             failure = tear_down(NAME)
         self.assertEqual(failure.code, CODE_DOCKER_COMMAND_FAILED)

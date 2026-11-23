@@ -62,8 +62,8 @@ Guard chain, in order -- every step refuses before the next runs:
 
 ``tear_down`` ports stop.sh: absent -> idempotent no-op; a foreign
 same-named container is refused untouched; otherwise a graceful
-``docker stop`` (only when running) then ``docker rm`` -- never
-``docker rm -f``.
+``docker stop`` (only when running) then ``docker rm -v`` -- the
+container's anonymous volumes go with it -- never ``docker rm -f``.
 
 Offline test seams (module attributes, like the pgdriver pattern):
 ``shutil`` (which), ``subprocess`` (run), ``socket`` (bind probe),
@@ -788,8 +788,9 @@ def tear_down(name: str, policy: LifecyclePolicy | None = None,
               ) -> TearDownOutcome | GuardFailure:
     """stop.sh port: absent -> idempotent no-op; foreign same-named
     container -> refusal, untouched; else graceful stop (only when
-    running) then rm -- never ``docker rm -f``. ``verbose`` (default
-    quiet) narrates the docker calls and the no-op outcome."""
+    running) then ``docker rm -v`` (anonymous volumes go with the
+    container) -- never ``docker rm -f``. ``verbose`` (default quiet)
+    narrates the docker calls and the no-op outcome."""
     if not isinstance(name, str) or not name.strip():
         raise UsageError(f"name must be a non-empty string; got {name!r}")
     policy = policy or LifecyclePolicy()
@@ -827,7 +828,7 @@ def tear_down(name: str, policy: LifecyclePolicy | None = None,
             return res
         if res.exit_code != 0:
             return _command_failed("stop", res, name)
-    res = _run(docker, ("rm", name), policy.stop_timeout_s, verbose)
+    res = _run(docker, ("rm", "-v", name), policy.stop_timeout_s, verbose)
     if isinstance(res, GuardFailure):
         return res
     if res.exit_code != 0:

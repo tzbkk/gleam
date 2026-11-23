@@ -436,8 +436,9 @@ class StopEntryTests(SearxngEntryTestCase):
                          "stopped-and-removed")
         human_code, human, _ = run_main(["--stop"])
         self.assertEqual(human_code, 0)
-        self.assertIn(f"stopped and removed container '{NAME}'; "
-                      f"unrelated containers untouched", human)
+        self.assertIn(f"stopped and removed container '{NAME}' with "
+                      f"its anonymous volumes; unrelated containers "
+                      f"untouched", human)
 
     def test_name_flag_flows_into_the_probe(self):
         probe = self.wire(absent_noop())
@@ -468,15 +469,15 @@ class StopRealLifecycleTests(SearxngEntryTestCase):
         self.assertEqual(payload["data"]["outcome"],
                          "stopped-and-removed")
         (stop_call,) = docker.called("stop", NAME)
-        (rm_call,) = docker.called("rm", NAME)
+        (rm_call,) = docker.called("rm", "-v", NAME)
         self.assertEqual(stop_call, [DOCKER, "stop", NAME])
-        self.assertEqual(rm_call, [DOCKER, "rm", NAME])
+        self.assertEqual(rm_call, [DOCKER, "rm", "-v", NAME])
         self.assertLess(docker.calls.index(tuple(stop_call)),
                         docker.calls.index(tuple(rm_call)))
         for argv in docker.calls:
             if argv[1] == "rm":
                 self.assertEqual(
-                    list(argv), [DOCKER, "rm", NAME],
+                    list(argv), [DOCKER, "rm", "-v", NAME],
                     f"graceful contract broken: {list(argv)}")
 
     def test_absent_container_issues_no_mutating_docker_call(self):

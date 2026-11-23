@@ -26,8 +26,9 @@ Actions:
   --stop      stop and remove only the gleam-named container: an
               absent container is a success no-op; an unreachable
               Docker daemon is a failure (never a silent no-op); a
-              present container is stopped gracefully then removed,
-              never force-removed. Unrelated containers are untouched.
+              present container is stopped gracefully then removed
+              together with its anonymous volumes, never
+              force-removed. Unrelated containers are untouched.
 
 Flags:
   --image REF         Docker image reference (default
@@ -255,8 +256,9 @@ def _stop(config: BoundConfig,
     lifecycle layer's guarded tear-down: an absent container is an
     idempotent no-op (ok, exit 0); an unreachable docker daemon is a
     failed Result, never a silent no-op; a present container is
-    stopped gracefully then removed (never ``docker rm -f``); a
-    foreign same-named container is refused untouched."""
+    stopped gracefully then removed together with its anonymous
+    volumes (``docker rm -v``, never ``docker rm -f``); a foreign
+    same-named container is refused untouched."""
     outcome = tear_down(config.name, verbose=verbose)
     if isinstance(outcome, GuardFailure):
         return finalize(Result(
@@ -338,8 +340,8 @@ def render_human(result: Result) -> str:
                         f"'{data.get('container')}'; nothing to do")
         elif outcome == "stopped-and-removed":
             headline = (f"stopped and removed container "
-                        f"'{data.get('container')}'; unrelated "
-                        f"containers untouched")
+                        f"'{data.get('container')}' with its anonymous "
+                        f"volumes; unrelated containers untouched")
         else:
             headline = result.status
         lines = [f"searxng stop: {headline}"]
