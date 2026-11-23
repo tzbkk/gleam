@@ -38,11 +38,12 @@ Guard chain, in order -- every step refuses before the next runs:
    name=^/<name>$`` (plus an exact-name line comparison, because the
    filter is a regex); an existing container under the requested
    name must run a verified SearXNG image or nothing is touched.
-6. **Existing-container reuse**: a verified container whose host
-   binding (``docker port <name> 8080``, first line) matches the
-   configured bind/port is reused -- ``docker start``ed when
-   stopped, left alone when running; any binding mismatch (including
-   no binding) is refused.
+6. **Existing-container reuse**: a verified container whose
+   configured host binding (``HostConfig.PortBindings``, read with
+   ``docker container inspect``; ``docker port`` reports nothing for
+   a stopped container) matches the configured bind/port is reused
+   -- ``docker start``ed when stopped, left alone when running; any
+   binding mismatch (including no binding) is refused.
 7. **Port pre-check**: with the name free, the bind target is probed
    by ``socket.bind((bind, port))`` then close -- never listened, so
    no TIME_WAIT is left; equivalent-or-stricter than the shell's
@@ -77,6 +78,7 @@ from __future__ import annotations
 
 import errno
 import fnmatch
+import json
 import os
 import shutil
 import socket
@@ -84,7 +86,7 @@ import subprocess
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Final
 
 from gleam.core.result import DiagnosticItem, UsageError
 from gleam.core.verbose import _quiet
@@ -100,6 +102,7 @@ __all__ = [
     "CODE_PORT_IN_USE",
     "CODE_PORT_UNBINDABLE",
     "CODE_READINESS_TIMEOUT",
+    "BINDINGS_TEMPLATE",
     "BringUpSuccess",
     "ContainerState",
     "CONTAINER_PORT",
@@ -151,6 +154,10 @@ MARKERS_TEMPLATE = (
     '{{index .Config.Labels "org.opencontainers.image.description"}}\t'
     '{{join .Config.Env " "}}\t'
     '{{join .Config.Entrypoint " "}}')
+
+#: ``docker container inspect`` template for guard 6: the configured
+#: host bindings, present whether the container is running or stopped.
+BINDINGS_TEMPLATE: Final = "{{json .HostConfig.PortBindings}}"
 
 SEARXNG_SOURCE_LABEL = "https://github.com/searxng/searxng"
 SEARXNG_TITLE_LABEL = "SearXNG"
@@ -502,17 +509,29 @@ def _container_bindings(docker_path: str, name: str,
                         verbose: Callable[[str], None] = _quiet
                         ) -> tuple[tuple[str, ...] | None,
                                    GuardFailure | None]:
-    """All host bindings for the fixed container port (``docker port``
-    ``name`` 8080); the script reads the first line and tolerates
-    failure as no-binding."""
-    res = _run(docker_path, ("port", name, str(CONTAINER_PORT)),
+    """Host bindings for the fixed container port as ``host:port``
+    strings, from the configured ``HostConfig.PortBindings``: the
+    configuration is there while the container is stopped, where
+    ``docker port`` has nothing to report. An unset host address (all
+    interfaces) is spelled ``0.0.0.0`` as ``docker port`` spells it."""
+    res = _run(docker_path, ("container", "inspect", "-f",
+                             BINDINGS_TEMPLATE, name),
                 policy.probe_timeout_s, verbose)
     if isinstance(res, GuardFailure):
         return None, res
     if res.exit_code != 0:
-        return (), None
-    lines = tuple(ln.strip() for ln in res.stdout.splitlines() if ln.strip())
-    return lines, None
+        return None, _command_failed("container inspect", res, name)
+    try:
+        ports = json.loads(res.stdout) or {}
+    except ValueError as exc:
+        return None, GuardFailure(
+            CODE_DOCKER_COMMAND_FAILED,
+            f"docker container inspect returned malformed port "
+            f"bindings for {name}: {exc}",
+            details={"container": name})
+    return tuple(
+        f"{binding['HostIp'] or '0.0.0.0'}:{binding['HostPort']}"
+        for binding in ports.get(f"{CONTAINER_PORT}/tcp", ())), None
 
 
 def probe_container(name: str, policy: LifecyclePolicy | None = None,

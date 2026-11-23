@@ -31,6 +31,7 @@ from gleam.core.sources.searxng.lifecycle import (
     CODE_DAEMON_UNREACHABLE,
     CODE_IMAGE_NOT_SEARXNG,
     CODE_PORT_IN_USE,
+    BINDINGS_TEMPLATE,
     BringUpSuccess,
     GuardFailure,
     SearxngTarget,
@@ -679,11 +680,13 @@ class ValidateReadOnlyDockerTests(SearxngEntryTestCase):
         def container_inspect(argv):
             if argv[4] == "{{.Image}}":
                 return (0, IMG_ID.encode(), b"")
+            if argv[4] == BINDINGS_TEMPLATE:
+                return (0, b'{"8080/tcp":[{"HostIp":"127.0.0.1",'
+                          b'"HostPort":"8888"}]}', b"")
             return (0, b"running", b"")
 
         docker.on("container", "inspect", "-f",
                   responder=container_inspect)
-        docker.on("port", "gleam-searxng", out=b"127.0.0.1:8888")
         docker.on("image", "inspect", "--format", out=SEARXNG_LABELS)
         FakeSearxngClient.reset(search_result())
         with patch(f"{LIFECYCLE}.subprocess",

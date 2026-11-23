@@ -34,6 +34,7 @@ from gleam.core.sources.searxng.lifecycle import (
     CODE_PORT_IN_USE,
     CODE_PORT_UNBINDABLE,
     CODE_READINESS_TIMEOUT,
+    BINDINGS_TEMPLATE,
     BringUpSuccess,
     ContainerState,
     LOG_TAIL_LINES,
@@ -194,7 +195,9 @@ def lifecycle_env(docker=None, which=lambda command: DOCKER,
 
 def default_script(docker, *, markers_map=None, digest=REPODIGEST.encode(),
                    image=IMAGE, name=NAME, ps_out=b"",
-                   port_out=b"127.0.0.1:8888", state=b"running",
+                   bindings_out=b'{"8080/tcp":[{"HostIp":"127.0.0.1",'
+                                  b'"HostPort":"8888"}]}',
+                   state=b"running",
                    exec_rc=0, pull_rc=0):
     """Install the happy-path handlers; individual tests tighten or
     break one step via earlier, more specific registrations."""
@@ -223,10 +226,19 @@ def default_script(docker, *, markers_map=None, digest=REPODIGEST.encode(),
     def container_inspect(argv):
         if argv[4] == "{{.Image}}":
             return (0, IMG_ID.encode(), b"")
+        if argv[4] == BINDINGS_TEMPLATE:
+            return (0, bindings_out, b"")
         return (0, state, b"")
 
     docker.on("container", "inspect", "-f", responder=container_inspect)
-    docker.on("port", name, out=port_out)
+
+    def docker_port(argv):
+        # Docker answers ``docker port`` only for a running container.
+        if state != b"running":
+            return (1, b"", b"Error: No public port '8080' published")
+        return (0, b"127.0.0.1:8888", b"")
+
+    docker.on("port", name, responder=docker_port)
     docker.on("run", "-d")
     docker.on("exec", name, rc=exec_rc)
     docker.on("start", name)
@@ -498,7 +510,8 @@ class ContainerGuardTests(unittest.TestCase):
     def test_binding_mismatch_refused(self):
         docker = FakeDocker()
         default_script(docker, ps_out=NAME.encode(),
-                       port_out=b"0.0.0.0:8080")
+                       bindings_out=b'{"8080/tcp":[{"HostIp":"",'
+                                     b'"HostPort":"8080"}]}')
         result, _, _ = run_bring_up(docker)
         self.assertEqual(result.code, CODE_BINDING_MISMATCH)
         self.assertIn("0.0.0.0:8080 -> 8080", result.message)
@@ -506,10 +519,20 @@ class ContainerGuardTests(unittest.TestCase):
 
     def test_missing_binding_refused(self):
         docker = FakeDocker()
-        default_script(docker, ps_out=NAME.encode(), port_out=b"")
+        default_script(docker, ps_out=NAME.encode(), bindings_out=b"{}")
         result, _, _ = run_bring_up(docker)
         self.assertEqual(result.code, CODE_BINDING_MISMATCH)
         self.assertIn("none -> 8080", result.message)
+
+    def test_malformed_bindings_output_is_a_typed_failure(self):
+        docker = FakeDocker()
+        default_script(docker, ps_out=NAME.encode(),
+                       bindings_out=b"not json")
+        result, _, _ = run_bring_up(docker)
+        self.assertEqual(result.code, CODE_DOCKER_COMMAND_FAILED)
+        self.assertIn("malformed port bindings", result.message)
+        self.assertEqual(docker.called("start"), [])
+        self.assertEqual(docker.called("run"), [])
 
     def test_container_filter_is_exact_name_anchored(self):
         docker = FakeDocker()
