@@ -74,7 +74,7 @@ Flags, grouped:
                             one request per second)
     --repology-timeout SECONDS   Repology request timeout (default 15)
     --max-report-repairs N  repair attempts for a rejected final
-                            report (default 2)
+                            report (default 4)
 
   Fetch policy:
     --fetch-max-bytes N     per-fetch byte cap (default 300000)

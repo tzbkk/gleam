@@ -466,7 +466,7 @@ class InvestigateTerminals(unittest.TestCase):
             self.assertEqual(result.data["status_detail"], "model-error")
             self.assertEqual(result.errors[0].code, "model-error")
 
-    def test_invalid_report_two_repairs_then_terminal(self):
+    def test_invalid_report_four_repairs_then_terminal(self):
         with tempfile.TemporaryDirectory() as store:
             with udd_patch() as udd_cls:
                 udd_cls.return_value.query.return_value = make_udd_result()
@@ -477,6 +477,8 @@ class InvestigateTerminals(unittest.TestCase):
                     forged_finish_turn("c-2"),
                     forged_finish_turn("c-3"),
                     forged_finish_turn("c-4"),
+                    forged_finish_turn("c-5"),
+                    forged_finish_turn("c-6"),
                 ])
                 with model_patch(script):
                     result = inv.run(**run_kwargs(store))
@@ -488,17 +490,17 @@ class InvestigateTerminals(unittest.TestCase):
                                   list)
             summary = read_run_json(only_run_dir(store))
             self.assertEqual(summary["status"], "invalid-report")
-            self.assertEqual(summary["counts"]["rounds"], 4)
+            self.assertEqual(summary["counts"]["rounds"], 6)
             finish_rounds = [r for r in summary["rounds"]
                              if any(tc["name"] == "finish_investigation"
                                     for tc in r["tool_calls"])]
-            self.assertEqual(len(finish_rounds), 3)
-            # the first two rejections were fed back as tool results
+            self.assertEqual(len(finish_rounds), 5)
+            # the default budget's four rejections were fed back
             tool_contents = [m["content"] for m in script.seen_messages[-1]
                              if m.get("role") == "tool"]
             self.assertEqual(
                 sum('"accepted": false' in content
-                    for content in tool_contents), 2)
+                    for content in tool_contents), 4)
             self.assertFalse(any('"accepted": true' in content
                                  for content in tool_contents))
 
