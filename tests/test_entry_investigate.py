@@ -2070,6 +2070,64 @@ class DiscoverySurfaceGate(unittest.TestCase):
         self.assertFalse(inv._is_github_site_path("yorhel/ncdu"))
 
 
+class FetchErrorStatus(unittest.TestCase):
+    """A 4xx page is an unknown, not a finding: the payload says so and
+    the run records the call as an error."""
+
+    def test_404_payload_carries_the_error(self):
+        page = b"<html><body><p>Not Found</p></body></html>"
+        fetcher = FakeFetcher(page, url="https://github.com/yorhel/ncdu",
+                              content_type="text/html", status=404)
+        with gate_ctx(fetcher=fetcher) as ctx:
+            payload = ctx.tool_fetch_url(
+                {"url": "https://github.com/yorhel/ncdu"})
+        self.assertEqual(payload["status"], 404)
+        self.assertEqual(payload["error"]["kind"], "http-404")
+        self.assertIn("unknown", payload["note"])
+        self.assertIn("Not Found", payload["body_text"])
+
+    def test_404_call_is_recorded_as_an_error_in_the_run(self):
+        page = b"<html><body><p>Not Found</p></body></html>"
+        fetcher = FakeFetcher(page, url="https://github.com/yorhel/ncdu",
+                              content_type="text/html", status=404)
+
+        def finish(messages):
+            for message in reversed(messages):
+                if message.get("role") != "tool":
+                    continue
+                payload = json.loads(message["content"])
+                if payload.get("requested_url"):
+                    return tool_call_turn(
+                        "f-2", "finish_investigation",
+                        report_citing_search(
+                            payload,
+                            url="https://github.com/yorhel/ncdu",
+                            quote="Not Found"))
+            raise AssertionError("no fetch result in messages")
+
+        with tempfile.TemporaryDirectory() as store:
+            script = ScriptedModel([
+                tool_call_turn("f-1", "fetch_url",
+                               {"url": "https://github.com/yorhel/ncdu"}),
+                finish,
+            ])
+            with patch("gleam.entries.investigate.Fetcher",
+                       return_value=fetcher), model_patch(script):
+                result = inv.run(**run_kwargs(store))
+            self.assertEqual(result.status, "ok", result.data["detail"])
+            run_dir = only_run_dir(store)
+            summary = read_run_json(run_dir)
+            with open(os.path.join(run_dir, "rounds", "0001.json"),
+                      encoding="utf-8") as fh:
+                round_doc = json.load(fh)
+        self.assertEqual(round_doc["tool_calls"][0]["result_kind"], "error")
+        self.assertEqual(round_doc["tool_calls"][0]["error"]["kind"],
+                         "http-404")
+        self.assertTrue(summary["errors"][0].startswith(
+            "round 1/fetch_url: http-404:"))
+        self.assertEqual(summary["counts"]["tool_calls"], 1)
+
+
 class UncoveredRepoGateRepairLoop(unittest.TestCase):
     def test_rejection_reaches_repair_loop_then_fixed_report_passes(self):
         """End to end: the gate rejection is fed back as a repair tool

@@ -1222,6 +1222,13 @@ class InvestigationContext:
                 payload["links_note"] = f"{hidden} more links not shown"
         if result.error:
             payload["error"] = result.error
+        elif result.ok and isinstance(result.status, int) \
+                and 400 <= result.status < 500:
+            payload["error"] = {
+                "kind": f"http-{result.status}",
+                "message": (f"the server answered status {result.status}: "
+                            f"an error page, not the resource")}
+        if payload.get("error"):
             payload["note"] = ("error means unknown, never proof of "
                                "absence or death")
         # Full text kept for read_evidence paging; the exposed segment is
