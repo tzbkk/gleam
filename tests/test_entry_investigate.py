@@ -1897,6 +1897,38 @@ class DismissedLinksGate(unittest.TestCase):
                             for p in problems))
 
 
+class UrlGateNormalization(unittest.TestCase):
+    """The URL gate compares spelling-insensitively for a trailing
+    slash and scheme/host case, and a rejection names the spellings the
+    cited observations actually exposed."""
+
+    OBSERVED = "https://example.org/Path/"
+
+    def _problems(self, candidate, quote=None):
+        with gate_ctx(search_client=FakeSearchClient(
+                search_result_with_github(self.OBSERVED))) as ctx:
+            payload = ctx.tool_search_web({"query": "ncdu"})
+            report = report_citing_search(
+                payload, url=candidate, quote=quote or candidate)
+            return inv.validate_report(report, ctx)
+
+    def test_trailing_slash_and_host_case_accepted(self):
+        for candidate in ("https://example.org/Path",
+                          "https://EXAMPLE.org/Path",
+                          "HTTPS://Example.org/Path/"):
+            with self.subTest(candidate=candidate):
+                self.assertEqual(
+                    self._problems(candidate, quote=self.OBSERVED), [])
+
+    def test_different_path_still_rejected_and_hint_names_observed(self):
+        problems = self._problems("https://example.org/Other",
+                                  quote=self.OBSERVED)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("not among the URLs observed", problems[0])
+        self.assertIn("observed spellings there:", problems[0])
+        self.assertIn("https://example.org/Path", problems[0])
+
+
 class QuoteVerbatimValidation(unittest.TestCase):
     PAGE = ("<html><body><p>Ncdu is a disk usage analyzer with a "
             "text-mode user interface. It is designed to find space hogs "
@@ -2048,6 +2080,60 @@ class UncoveredRepoGateRepairLoop(unittest.TestCase):
             self.assertEqual(
                 summary["final_report"]["candidates"][0]["url"],
                 "https://github.com/BratishkaErik/ncdu")
+
+    def test_rejection_ledger_applies_the_drafts_own_dismissals(self):
+        """A rejected draft's ledger subtracts its valid dismissals, so
+        problems and ledger.uncovered_repositories agree (the round-30
+        contradiction: 19 problems against 28 ledger entries)."""
+
+        dismissed_url = "https://github.com/some/fork"
+        remaining_url = "https://github.com/other/project"
+
+        def finish(call_id):
+            def build(messages):
+                for message in reversed(messages):
+                    if message.get("role") != "tool":
+                        continue
+                    payload = json.loads(message["content"])
+                    if payload.get("engine") == inv.SEARCH_ENGINE:
+                        report = report_citing_search(
+                            payload, url=dismissed_url,
+                            quote=dismissed_url)
+                        report["dismissed_links"] = [{
+                            "url": dismissed_url,
+                            "reason": "unrelated project named on the "
+                                      "same search result page"}]
+                        return tool_call_turn(
+                            call_id, "finish_investigation", report)
+                raise AssertionError("no search tool result in messages")
+            return build
+
+        with tempfile.TemporaryDirectory() as store:
+            search = FakeSearchClient(search_result_with_github(
+                dismissed_url, remaining_url))
+            script = ScriptedModel([
+                tool_call_turn("f-1", "search_web", {"query": "ncdu"}),
+                finish("f-2"),
+                tool_call_turn("f-3", "github",
+                               {"action": "repo", "owner": "other",
+                                "repo": "project"}),
+                finish("f-4"),
+            ])
+            with patch("gleam.entries.investigate.SearxngClient",
+                       return_value=search), \
+                    patch("gleam.entries.investigate.GithubClient",
+                          return_value=FakeGithubClient(
+                              github_ok_result())), \
+                    model_patch(script):
+                result = inv.run(**run_kwargs(store))
+            self.assertEqual(result.status, "ok", result.data["detail"])
+            feedback = json.loads(script.seen_messages[2][-1]["content"])
+        self.assertEqual(len(feedback["problems"]), 1)
+        self.assertIn("github.com/other/project", feedback["problems"][0])
+        self.assertEqual(feedback["ledger"]["uncovered_repositories"],
+                         ["github.com/other/project"])
+        self.assertEqual(feedback["ledger"]["dismissed_repositories"],
+                         ["some/fork"])
 
     def test_dismissal_after_rejection_is_accepted(self):
         """The run9 shape: a topic URL the model cannot engage is
