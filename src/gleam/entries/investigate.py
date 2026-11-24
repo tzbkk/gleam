@@ -475,6 +475,27 @@ def _norm_url(url: str) -> str:
 #: (kept simple by design: no length bounds, no single-dot exclusions).
 _GITHUB_REPO_SEGMENT = re.compile(r"^[A-Za-z0-9_.-]+$")
 
+#: GitHub first-path segments that are site pages, never repository
+#: owners. Deliberately conservative: real organisations such as
+#: ``github`` stay out. Discovery still records these links (a dismissal
+#: keeps working); only the uncovered-repository gate skips them.
+_GITHUB_SITE_OWNERS = frozenset({
+    "about", "apps", "blog", "changelog", "codespaces", "collections",
+    "contact", "customer-stories", "education", "enterprise", "events",
+    "features", "join", "login", "marketplace", "mobile", "new",
+    "notifications", "open-source", "orgs", "organizations", "pricing",
+    "pro", "readme", "resources", "security", "settings", "signup",
+    "site", "solutions", "sponsors", "topics", "users",
+})
+
+
+def _is_github_site_path(key: str) -> bool:
+    return key.split("/", 1)[0].lower() in _GITHUB_SITE_OWNERS
+
+
+def _is_2xx(status: object) -> bool:
+    return isinstance(status, int) and 200 <= status < 300
+
 
 def github_repo_of_url(url: object) -> tuple[str, str] | None:
     """Uncovered-repository gate parser: an absolute
@@ -511,10 +532,14 @@ def github_repo_of_url(url: object) -> tuple[str, str] | None:
 def uncovered_github_repos(discovered: dict[str, str],
                            covered: set[str]) -> list[str]:
     """Display forms (in discovery order) of GitHub repositories
-    observed on the discovery surfaces but never engaged this run."""
+    observed on the discovery surfaces but never engaged this run.
+
+    GitHub site pages (``topics/...``, ``features/...``) parse like a
+    repository, so they stay in ``discovered`` for dismissing, but they
+    are nobody's duty in this report and never gate it."""
 
     return [display for key, display in discovered.items()
-            if key not in covered]
+            if key not in covered and not _is_github_site_path(key)]
 
 
 def _error_dict(item: DiagnosticItem) -> dict:
@@ -1163,9 +1188,13 @@ class InvestigationContext:
             shown, hidden = links[:link_cap], len(links) - link_cap
             # Discovery surface: the links slice actually shown
             # (hidden overflow links were never exposed; the anchors
-            # array carries the same absolute URLs, no separate pass).
-            for link in shown:
-                self._discover_github_repo(link)
+            # array carries the same absolute URLs, no separate pass),
+            # and only from a 2xx page: an error page's navigation says
+            # nothing about this project (a 404 used to inject a whole
+            # site menu into the repository gate).
+            if _is_2xx(result.status):
+                for link in shown:
+                    self._discover_github_repo(link)
             payload.update({
                 "links": shown,
                 "content_type": content_type,

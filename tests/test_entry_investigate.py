@@ -207,7 +207,7 @@ class FakeFetcher:
     """Deterministic fetcher double (no network, fixed outcome)."""
 
     def __init__(self, body: bytes, url="http://example.org/x",
-                 content_type="text/plain"):
+                 content_type="text/plain", status=200):
         self.policy = {"max_bytes": 262144, "timeout_s": 15.0,
                        "max_redirects": 3, "max_requests": 12,
                        "min_interval_s": 1.0, "user_agent": "test"}
@@ -216,13 +216,14 @@ class FakeFetcher:
         self._url = url
         self._body = body
         self._content_type = content_type
+        self._status = status
 
     def fetch(self, url, headers=None):
         self.request_count += 1
-        hop = HopResult(url=self._url, status=200,
+        hop = HopResult(url=self._url, status=self._status,
                         headers={"content-type": [self._content_type]},
                         body=self._body)
-        return FetchOutcome(ok=True, status=200, final_url=self._url,
+        return FetchOutcome(ok=True, status=self._status, final_url=self._url,
                             redirect_chain=[], body=self._body,
                             hops=[hop])
 
@@ -1817,11 +1818,13 @@ class DismissedLinksGate(unittest.TestCase):
                                      "repository"}]), ctx), [])
 
     def test_dismissal_without_reason_rejected(self):
-        search = FakeSearchClient(search_result_with_github(self.TOPIC))
+        url = "https://github.com/some/fork"
+        search = FakeSearchClient(search_result_with_github(url))
         with gate_ctx(search_client=search) as ctx:
             payload = ctx.tool_search_web({"query": "ncdu fork"})
-            problems = inv.validate_report(self._report(
-                payload, [{"url": self.TOPIC, "reason": " "}]), ctx)
+            report = report_citing_search(payload, url=url, quote=url)
+            report["dismissed_links"] = [{"url": url, "reason": " "}]
+            problems = inv.validate_report(report, ctx)
         self.assertTrue(any("dismissed_links[0].reason must be a "
                             "non-empty string" in p for p in problems))
         self.assertTrue(any(p.startswith("uncovered GitHub repository")
@@ -1854,8 +1857,7 @@ class DismissedLinksGate(unittest.TestCase):
         with gate_ctx(search_client=search) as ctx:
             payload = ctx.tool_search_web({"query": "ncdu fork"})
             state = ctx.tool_inspect_report_state({})
-            self.assertEqual(state["uncovered_repositories"],
-                             ["github.com/topics/yoran-heling"])
+            self.assertEqual(state["uncovered_repositories"], [])
             self.assertEqual(state["github_links"][0], {
                 "repository": "topics/yoran-heling",
                 "url": "github.com/topics/yoran-heling",
@@ -2019,6 +2021,55 @@ class QuoteVerbatimValidation(unittest.TestCase):
         self.assertEqual(self._problems("disk usage"), [])
 
 
+class DiscoverySurfaceGate(unittest.TestCase):
+    """Which links the repository gate may ever see: only a 2xx page
+    contributes, and GitHub site pages never become anybody's duty."""
+
+    def test_error_page_links_are_not_discovered(self):
+        page = (b'<html><body><a href="https://github.com/features/'
+                b'copilot">Copilot</a></body></html>')
+        fetcher = FakeFetcher(page, url="https://github.com/yorhel/ncdu",
+                              content_type="text/html", status=404)
+        with gate_ctx(fetcher=fetcher) as ctx:
+            payload = ctx.tool_fetch_url({"url": "https://github.com/"
+                                                 "yorhel/ncdu"})
+            self.assertEqual(payload["status"], 404)
+            self.assertEqual(ctx.discovered_github_repos, {})
+
+    def test_success_page_links_are_discovered(self):
+        page = (b'<html><body><a href="https://github.com/dundee/gdu">'
+                b"gdu</a></body></html>")
+        fetcher = FakeFetcher(page, url="https://dev.yorhel.nl/ncdu",
+                              content_type="text/html")
+        with gate_ctx(fetcher=fetcher) as ctx:
+            ctx.tool_fetch_url({"url": "https://dev.yorhel.nl/ncdu"})
+            self.assertEqual(ctx.discovered_github_repos,
+                             {"dundee/gdu": "github.com/dundee/gdu"})
+
+    def test_site_pages_stay_in_the_ledger_but_do_not_gate(self):
+        page = (b'<html><body>'
+                b'<a href="https://github.com/topics/disk-usage">topic</a>'
+                b'<a href="https://github.com/dundee/gdu">gdu</a>'
+                b'</body></html>')
+        fetcher = FakeFetcher(page, url="https://example.org/x",
+                              content_type="text/html")
+        with gate_ctx(fetcher=fetcher) as ctx:
+            ctx.tool_fetch_url({"url": "https://example.org/x"})
+            state = ctx.tool_inspect_report_state({})
+        self.assertEqual(state["uncovered_repositories"],
+                         ["github.com/dundee/gdu"])
+        self.assertEqual([link["repository"]
+                          for link in state["github_links"]],
+                         ["dundee/gdu", "topics/disk-usage"])
+
+    def test_reserved_segments_are_site_pages_but_real_owners_are_not(self):
+        self.assertTrue(inv._is_github_site_path("topics/disk-usage"))
+        self.assertTrue(inv._is_github_site_path("features/copilot"))
+        self.assertTrue(inv._is_github_site_path("contact/report-content"))
+        self.assertFalse(inv._is_github_site_path("github/roadmap"))
+        self.assertFalse(inv._is_github_site_path("yorhel/ncdu"))
+
+
 class UncoveredRepoGateRepairLoop(unittest.TestCase):
     def test_rejection_reaches_repair_loop_then_fixed_report_passes(self):
         """End to end: the gate rejection is fed back as a repair tool
@@ -2136,12 +2187,13 @@ class UncoveredRepoGateRepairLoop(unittest.TestCase):
                          ["some/fork"])
 
     def test_dismissal_after_rejection_is_accepted(self):
-        """The run9 shape: a topic URL the model cannot engage is
+        """The run9 shape: a repository URL the model cannot engage is
         declared with a reason after the gate rejects the first
         submission; the resubmitted report is accepted and the reason
         lands in run.json."""
 
-        topic = "https://github.com/topics/yoran-heling"
+        topic = "https://github.com/some/fork"
+        reason = "A fork without original code"
 
         def finish(call_id, dismissed):
             def build(messages):
@@ -2154,10 +2206,7 @@ class UncoveredRepoGateRepairLoop(unittest.TestCase):
                             payload, url=topic, quote=topic)
                         if dismissed:
                             report["dismissed_links"] = [{
-                                "url": topic,
-                                "reason": "GitHub topic page listing "
-                                          "repositories, not a "
-                                          "repository"}]
+                                "url": topic, "reason": reason}]
                         return tool_call_turn(call_id,
                                               "finish_investigation",
                                               report)
@@ -2178,9 +2227,7 @@ class UncoveredRepoGateRepairLoop(unittest.TestCase):
             summary = read_run_json(only_run_dir(store))
             self.assertEqual(
                 summary["final_report"]["dismissed_links"],
-                [{"url": topic,
-                  "reason": "GitHub topic page listing repositories, "
-                            "not a repository"}])
+                [{"url": topic, "reason": reason}])
 
     def test_covered_dismissal_is_removed_after_feedback(self):
         topic = "https://github.com/topics/yoran-heling"
