@@ -1,39 +1,20 @@
-"""serve scheduler: tick loop, serial most-overdue-first execution.
+"""serve scheduler: tick loop, serial most-overdue-first task cycles.
 
-Scheduling semantics (S4):
+A cycle runs a task's steps in order. The task's ``pre-run`` declares
+its variables; right before each step its ``!starlark`` parameters are
+evaluated over them (exactly one list-valued expression fans the step
+out, one child per element); after every child the step's ``post-run``
+sees ``result``/``ok``/``item`` and may rebind declared variables. Each
+successful snippet is saved to the state file at once. A failing
+parameter, child or snippet fails the cycle and the next step does not
+run; variables already changed stay changed.
 
-- Tick every :data:`TICK_S` seconds, the FIRST tick immediately at
-  startup; at most ONE child process exists at any instant (the tick
-  loop is strictly sequential: pick, run the whole cycle, next tick).
-- A task is due when ``now >= next_due`` with
-  ``next_due = last_completion + interval_s``; a never-run task is
-  due immediately (its due instant is the scheduler's start time).
-- Among due tasks the MOST-overdue one runs; ties resolve to registry
-  order (stable ``max()``).
-- Every cycle re-resolves the package list (the single ``package``
-  param, or ``packages_file`` re-read at cycle start), runs children
-  SERIALLY, and closes ``"failed"`` unless every child exited 0.
-  ``last_completion`` is the cycle's END time regardless of outcome:
-  a failure consumes its slot (re-arms at end + interval).
-
-Injectable seams (the test surface):
-
-- ``clock``: a callable returning POSIX seconds (UTC). EVERY
-  timestamp string and duration derives from it; the default
-  (:func:`default_clock`, ``time.time``) produces strings identical
-  in format to ``runstore.utc_now()`` (``"%Y-%m-%dT%H:%M:%SZ"``).
-- ``runner``: the default :func:`run_child` performs the exact S4
-  subprocess contract; tests inject fakes with the same signature
-  that record argv and simulate exit codes / stdout JSON lines /
-  ``TimeoutExpired`` / :class:`ChildInterrupted`.
-
-Child outcome vocabulary in cycle entries: the child Result's
-status (resolved from the envelope — see :func:`_parse_result_line`),
-or ``"timeout"`` (killed at the timeout), ``"crashed"`` (no
-parseable Result line), ``"interrupted"`` (killed by shutdown).
-
-Timestamps of persisted cycles are ``runstore.utc_now()``-format
-strings derived from the clock.
+Due times sit on the ``every_s`` grid of the Unix epoch strictly after
+``last_completion`` (:func:`gleam.core.serve.duration.next_due_epoch`);
+a never-run task is due at the scheduler's start. Among due tasks the
+most-overdue one runs first, ties in task order. Every timestamp
+derives from the injectable ``clock``. Only signal constants are used:
+no handler is ever installed.
 """
 
 from __future__ import annotations
@@ -41,68 +22,48 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-import sys
 import threading
 import time
 from datetime import datetime, timezone
-# Signal CONSTANTS only (sending SIGKILL/SIGTERM to child groups is
-# S4); gleam never installs signal handlers or changes disposition —
-# tests/test_faults.py pins that contract.
 from signal import SIGKILL, SIGTERM
-from typing import Callable, Iterable, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
-from gleam.core.config.spec import _INVESTIGATE_PARAMS
-from gleam.core.serve.registry import DEFAULT_TIMEOUT_S, TaskSpec
-from gleam.core.serve.state import CYCLES_CAP, TAIL_BYTES, ServeState
+from gleam.core.serve.duration import next_due_epoch
+from gleam.core.serve.model import StepSpec, TaskSpec, render_argv
+from gleam.core.serve.scripts import (
+    Expr,
+    SnippetError,
+    eval_expr,
+    run_snippet,
+)
+from gleam.core.serve.state import TAIL_BYTES, ServeState
 
 __all__ = [
-    "CYCLES_CAP",
-    "ChildInterrupted",
-    "DEFAULT_TIMEOUT_S",
+    "DEFAULT_KILL_AFTER_S",
     "KILL_GRACE_S",
-    "MIN_INTERVAL_S",
-    "Scheduler",
     "STOP_WAIT_S",
     "TAIL_BYTES",
     "TICK_S",
-    "build_argv",
+    "ChildInterrupted",
+    "Scheduler",
     "run_child",
     "sigkill_group",
 ]
 
-#: Tick cadence of the scheduling loop; the first tick is immediate.
 TICK_S = 30
 
-#: Minimum task interval (S1 constant; registry.py enforces the same
-#: 60s floor on ``interval_s`` at load time).
-MIN_INTERVAL_S = 60
-
-#: Seconds between SIGTERM and the SIGKILL escalation when a shutdown
-#: interrupts an in-flight child.
 KILL_GRACE_S = 30
 
-#: How long the entry's ``--stop`` action waits for a graceful exit
-#: (consumed by T5; defined here as the single source).
 STOP_WAIT_S = 35
 
-#: runstore.utc_now()'s format — scheduler timestamps match it.
+DEFAULT_KILL_AFTER_S = 3600
+
 _UTC_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
-#: Params the scheduler itself resolves: ``--package`` is rendered
-#: from the resolved package list; ``packages_file`` never reaches
-#: the child argv at all.
-_INJECTED_PARAMS = frozenset({"package", "packages_file"})
-
-#: name -> ParamSpec over _INVESTIGATE_PARAMS: task params render
-#: through each spec's OWN flag, never name-mangling (key
-#: "udd_max_calls" -> "--udd-max-calls").
-_INVESTIGATE_PARAM_BY_NAME = {p.name: p for p in _INVESTIGATE_PARAMS}
-
-#: Stop requests and timeouts are noticed within this bound by the
-#: default runner's poll loop (well under TICK_S).
 _POLL_S = 0.2
 
-#: runner/kill signatures (kwargs-only on the runner keeps fakes honest).
+_NOT_OK = frozenset({"timeout", "interrupted", "crashed"})
+
 _Runner = Callable[..., subprocess.CompletedProcess]
 _KillGroup = Callable[[int], None]
 
@@ -116,56 +77,8 @@ def _utc_string(epoch: float) -> str:
     return datetime.fromtimestamp(epoch, timezone.utc).strftime(_UTC_FORMAT)
 
 
-def _parse_utc(text: str) -> float:
-    return datetime.strptime(text, _UTC_FORMAT).replace(
-        tzinfo=timezone.utc).timestamp()
-
-
-def build_argv(task: TaskSpec, package: str, store: str) -> list[str]:
-    """The EXACT child argv for one package of ``task`` (S4; pure).
-
-    investigate: ``python -m gleam investigate --package PKG --store
-    STORE --origin serve/TASK/PKG --json`` followed by the task
-    params in authored order — boolean flags only when true, others as
-    ``--flag value``, the flag resolved by ParamSpec lookup in
-    ``_INVESTIGATE_PARAMS`` (e.g. ``udd_max_calls`` renders
-    ``--udd-max-calls``). ``package``/``packages_file`` are consumed
-    by the scheduler and never rendered as task params.
-
-    check: ``python -m gleam check --store STORE --json`` — no
-    ``--origin`` (check writes no runs) and no package.
-    """
-    if task.type == "check":
-        return [sys.executable, "-m", "gleam", "check",
-                "--store", store, "--json"]
-    argv = [
-        sys.executable, "-m", "gleam", "investigate",
-        "--package", package,
-        "--store", store,
-        "--origin", f"serve/{task.name}/{package}",
-        "--json",
-    ]
-    for key, value in task.params.items():
-        if key in _INJECTED_PARAMS:
-            continue
-        spec = _INVESTIGATE_PARAM_BY_NAME[key]
-        if spec.boolean:
-            # Authored as a JSON boolean; the flag appears iff true.
-            if value:
-                argv.append(spec.flag)
-        else:
-            argv.append(spec.flag)
-            argv.append(str(value))
-    return argv
-
-
 class ChildInterrupted(Exception):
-    """A real child was stopped mid-flight by a shutdown request.
-
-    Carries whatever partial output the kill ladder reaped
-    (``output``/``stderr``, possibly None), mirroring
-    ``subprocess.TimeoutExpired``.
-    """
+    """A child was stopped mid-flight by a shutdown request."""
 
     def __init__(self, argv: Sequence[str], output: str | None = None,
                  stderr: str | None = None) -> None:
@@ -188,31 +101,7 @@ def run_child(argv: Sequence[str], *, timeout: float,
               stop_event: threading.Event | None = None,
               spawn_hook: Callable[[int], None] | None = None,
               ) -> subprocess.CompletedProcess:
-    """Default runner: one child under the exact S4 subprocess contract.
-
-    Semantically ``subprocess.run(argv, cwd=os.getcwd(),
-    capture_output=True, text=True, timeout=timeout,
-    start_new_session=True)`` — implemented as Popen + ``communicate``
-    polling because ``subprocess.run`` discards the Popen handle when
-    it raises ``TimeoutExpired``, and the child's pgid (== its pid:
-    ``start_new_session`` made it the group leader) is required to
-    kill the whole group.
-
-    ``spawn_hook`` (added for the serve entry's second-signal
-    escalation; optional and behavior-neutral when absent) is called
-    with the child's pid immediately after the spawn so an external
-    observer can SIGKILL that process group without waiting for the
-    poll loop's own ladder.
-
-    Outcomes:
-
-    - normal exit -> ``subprocess.CompletedProcess``;
-    - ``timeout`` elapsed -> ``kill_group(pgid)`` (SIGKILL), reap,
-      then ``subprocess.TimeoutExpired`` carrying the partial output;
-    - ``stop_event`` set mid-flight -> graceful ladder (SIGTERM the
-      group, wait :data:`KILL_GRACE_S`, SIGKILL the group), reap,
-      then :class:`ChildInterrupted`.
-    """
+    """Run one child: exit, ``TimeoutExpired`` or ``ChildInterrupted``."""
     proc = subprocess.Popen(
         list(argv), cwd=os.getcwd(),
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -239,8 +128,7 @@ def run_child(argv: Sequence[str], *, timeout: float,
 
 def _terminate_group(proc: subprocess.Popen,
                      kill_group: _KillGroup) -> tuple[str, str]:
-    """SIGTERM the child's group, wait the grace period, then SIGKILL
-    it; returns the reaped partial ``(stdout, stderr)``."""
+    """SIGTERM the child's group, wait the grace period, then SIGKILL it."""
     try:
         os.killpg(proc.pid, SIGTERM)
     except ProcessLookupError:
@@ -256,34 +144,23 @@ def _combined_output(stdout: str | None, stderr: str | None) -> str:
     return (stdout or "") + (stderr or "")
 
 
-def _child_entry(package: str, task_type: str, run_id: str | None,
-                 exit_code: int | None, status: str) -> dict:
+def _child_entry(step_index: int, module: str, item: Any,
+                 run_id: str | None, exit_code: int | None,
+                 status: str) -> dict:
     return {
-        "package": "-" if task_type == "check" else package,
+        "step": step_index,
+        "module": module,
+        "item": item,
         "run_id": run_id,
         "exit_code": exit_code,
         "status": status,
     }
 
 
-def _parse_result_line(stdout: str | None) -> tuple[str | None, str]:
-    """``(run_id, status)`` from the LAST stdout line that json-loads.
-
-    The line must be a Result envelope; the LAST parseable line
-    decides. Status resolution covers the REAL child envelopes
-    (S4 wrote ``data.status``; neither shipped child carries it
-    there — investigate reports ``data.status_detail`` (the same
-    terminal value run.json stores), check reports the top-level
-    envelope ``status``):
-
-    1. ``data.status`` (S4's literal rule, first if ever present);
-    2. ``data.status_detail`` (investigate);
-    3. the envelope's top-level ``status`` (check's ``"ok"``);
-    4. none of them — no JSON line at all, a non-envelope line, or
-       no status anywhere — is a crash: ``(None, "crashed")``.
-
-    ``data.run_id`` may be absent (check children carry none).
-    """
+def _parse_result_line(
+    stdout: str | None,
+) -> tuple[str | None, str, dict | None]:
+    """``(run_id, status, envelope)`` from the last JSON stdout line."""
     if stdout:
         for line in reversed(stdout.splitlines()):
             try:
@@ -291,7 +168,7 @@ def _parse_result_line(stdout: str | None) -> tuple[str | None, str]:
             except ValueError:
                 continue
             if not isinstance(payload, dict):
-                return None, "crashed"
+                return None, "crashed", None
             data = payload.get("data")
             data = data if isinstance(data, dict) else {}
             status = data.get("status")
@@ -299,52 +176,51 @@ def _parse_result_line(stdout: str | None) -> tuple[str | None, str]:
                 status = data.get("status_detail")
             if not isinstance(status, str):
                 status = payload.get("status")
-            return (data.get("run_id"),
-                    status if isinstance(status, str) else "crashed")
-    return None, "crashed"
+            if not isinstance(status, str):
+                status = "crashed"
+            return data.get("run_id"), status, payload
+    return None, "crashed", None
 
 
 def _first_failed_tail(children: Sequence[dict],
                        outputs: Sequence[str]) -> dict | None:
-    """Last :data:`TAIL_BYTES` of the FIRST failed child's combined
-    stdout+stderr. Failed child == recorded ``exit_code != 0``
-    (timeout/interrupted children record ``exit_code: None`` and so
-    count as failed)."""
+    """Last :data:`TAIL_BYTES` of the FIRST failed child's output."""
     for child, output in zip(children, outputs):
         if child["exit_code"] != 0:
-            return {"package": child["package"],
+            return {"step": child["step"], "item": child["item"],
                     "text": output[-TAIL_BYTES:]}
     return None
 
 
+def _evaluate(step: StepSpec, variables: Mapping[str, Any]) -> dict[str, Any]:
+    """The step's values: plain ones as authored, ``Expr`` ones evaluated."""
+    return {
+        name: eval_expr(value, variables) if isinstance(value, Expr) else value
+        for name, value in step.params.items()
+    }
+
+
 class Scheduler:
-    """Serial most-overdue-first tick scheduler over a loaded
-    registry (S4). One instance owns the tick loop; the entry (T5)
-    runs :meth:`run` in its scheduler thread and wires signals to
-    :meth:`request_stop`/:meth:`interrupt_child`.
-    """
+    """Serial most-overdue-first tick scheduler over a task list."""
 
     def __init__(self, store: str, tasks: Iterable[TaskSpec],
-                 state: ServeState, *, clock: Callable[[], float] | None = None,
+                 state: ServeState, *,
+                 clock: Callable[[], float] | None = None,
                  runner: _Runner | None = None,
-                 kill_group: _KillGroup | None = None) -> None:
+                 kill_group: _KillGroup | None = None,
+                 kill_after_s: float = DEFAULT_KILL_AFTER_S) -> None:
         self.store = store
         self.tasks = tuple(tasks)
         self.state = state
         self.clock = clock or default_clock
         self.runner = runner or run_child
+        self.kill_after_s = kill_after_s
         self._kill_group = kill_group or sigkill_group
         self._stop_event = threading.Event()
-        # Never-run tasks are due from this instant (FORK-3: first run
-        # immediately).
         self._start = self.clock()
 
-    # -- lifecycle ------------------------------------------------------
-
     def run(self) -> None:
-        """The tick loop: first tick IMMEDIATE, then one per
-        :data:`TICK_S`. Returns cleanly once stopped — an in-flight
-        cycle has been recorded interrupted and the state saved."""
+        """The tick loop: first tick now, then one per :data:`TICK_S`."""
         while not self._stop_event.is_set():
             self.tick()
             if self._stop_event.wait(TICK_S):
@@ -355,17 +231,11 @@ class Scheduler:
         self._stop_event.set()
 
     def interrupt_child(self) -> None:
-        """Bring the in-flight child down the kill ladder. The real
-        runner polls the stop event at sub-second granularity, so
-        this is the same signal; the entry's second-signal immediate
-        kill (T5) escalates on its own."""
+        """Bring the in-flight child down the kill ladder."""
         self._stop_event.set()
 
-    # -- scheduling -----------------------------------------------------
-
     def tick(self) -> str | None:
-        """One scheduling pass: run the most-overdue due task's cycle.
-        Returns the task name that ran, else ``None``."""
+        """One scheduling pass; the task name that ran, else ``None``."""
         if self._stop_event.is_set():
             return None
         task = self._pick_due(self.clock())
@@ -384,100 +254,134 @@ class Scheduler:
                 candidates.append((overdue, task))
         if not candidates:
             return None
-        # max() keeps the FIRST maximal element: ties resolve to
-        # registry order.
         return max(candidates, key=lambda pair: pair[0])[1]
 
     def _next_due(self, task: TaskSpec) -> float:
         entry = self.state.snapshot()["tasks"].get(task.name)
-        last = entry["last_completion"] if entry else None
-        if last is None:
-            return self._start
-        return _parse_utc(last) + task.interval_s
-
-    # -- cycle execution --------------------------------------------------
+        return next_due_epoch(
+            entry["last_completion"] if entry else None,
+            task.every_s, self._start)
 
     def run_cycle(self, task: TaskSpec) -> dict:
-        """Run one full cycle of ``task`` serially, record it, save."""
+        """Run one cycle of ``task`` serially, record it, save."""
         started = self.clock()
         children: list[dict] = []
         outputs: list[str] = []
-        failed = False
-        tail: dict | None = None
-
-        packages, resolve_error = self._resolve_packages(task)
-        if resolve_error is not None:
-            # The list file vanished/broke after load: surface as a
-            # failed cycle (with the error as the tail), never a crash.
-            failed = True
-            tail = {"package": task.packages_file or task.name,
-                    "text": str(resolve_error)[-TAIL_BYTES:]}
-        else:
-            for package in packages:
-                if self._stop_event.is_set():
-                    failed = True  # shutdown landed between children
-                    break
-                argv = build_argv(task, package, self.store)
-                try:
-                    completed = self.runner(
-                        argv, timeout=task.timeout_s,
-                        kill_group=self._kill_group,
-                        stop_event=self._stop_event)
-                except subprocess.TimeoutExpired as exc:
-                    children.append(_child_entry(
-                        package, task.type, None, None, "timeout"))
-                    outputs.append(
-                        _combined_output(exc.output, exc.stderr))
-                    continue  # the next package still runs
-                except ChildInterrupted as exc:
-                    children.append(_child_entry(
-                        package, task.type, None, None, "interrupted"))
-                    outputs.append(
-                        _combined_output(exc.output, exc.stderr))
-                    failed = True
-                    break
-                run_id, status = _parse_result_line(completed.stdout)
-                children.append(_child_entry(
-                    package, task.type, run_id, completed.returncode,
-                    status))
-                outputs.append(_combined_output(completed.stdout,
-                                                completed.stderr))
-
-        if not failed and not all(c["exit_code"] == 0 for c in children):
-            failed = True
-        if failed and tail is None:
-            tail = _first_failed_tail(children, outputs)
+        variables = dict(self.state.task(task.name).variables)
+        declared: set[str] = set()
+        error: str | None = None
+        if task.pre_run is not None:
+            try:
+                assigned = run_snippet(task.pre_run, variables)
+            except SnippetError as exc:
+                error = exc.message
+            else:
+                declared = set(assigned)
+                variables.update(assigned)
+                self._save_variables(task.name, variables)
+        if error is None:
+            error = self._run_steps(task, variables, declared, children,
+                                    outputs)
         finished = self.clock()
         cycle = {
             "started_at": _utc_string(started),
             "finished_at": _utc_string(finished),
             "duration_s": round(finished - started, 3),
-            "status": "failed" if failed else "completed",
+            "status": "failed" if error is not None else "completed",
+            "error": error,
             "children": children,
-            "tail": tail,
+            "tail": (_first_failed_tail(children, outputs)
+                     if error is not None else None),
         }
         self.state.record_cycle(task.name, cycle)
         self.state.save()
         return cycle
 
-    def _resolve_packages(self, task: TaskSpec) -> tuple[list[str], Exception | None]:
-        """``(packages, error)``. Check tasks run one package-less
-        child (the ``"-"`` placeholder); investigate tasks use the
-        single ``package`` param or re-read ``packages_file`` NOW
-        (one package per line, ``#`` comments, blank lines ignored;
-        zero packages = a successful no-op cycle)."""
-        if task.type == "check":
-            return ["-"], None
-        if task.packages_file is None:
-            return [task.params["package"]], None
+    def _save_variables(self, name: str, variables: Mapping[str, Any]) -> None:
+        self.state.set_variables(name, variables)
+        self.state.save()
+
+    def _run_steps(self, task: TaskSpec, variables: dict[str, Any],
+                   declared: set[str], children: list[dict],
+                   outputs: list[str]) -> str | None:
+        for index, step in enumerate(task.steps, start=1):
+            try:
+                values = _evaluate(step, variables)
+            except SnippetError as exc:
+                return exc.message
+            expanding = [
+                name for name in values
+                if isinstance(step.params[name], Expr)
+                and isinstance(values[name], list)
+            ]
+            if len(expanding) > 1:
+                listed = ", ".join(repr(name) for name in sorted(expanding))
+                return (f"{step.where}: more than one parameter expands "
+                        f"to a list: {listed}")
+            if expanding and not values[expanding[0]]:
+                continue
+            error = self._run_step(task, step, index, values, expanding,
+                                   variables, declared, children, outputs)
+            if error is not None:
+                return error
+        return None
+
+    def _run_step(self, task: TaskSpec, step: StepSpec, index: int,
+                  values: dict[str, Any], expanding: list[str],
+                  variables: dict[str, Any], declared: set[str],
+                  children: list[dict], outputs: list[str]) -> str | None:
+        if expanding:
+            runs = [(element, {**values, expanding[0]: element})
+                    for element in values[expanding[0]]]
+        else:
+            runs = [(None, values)]
+        error: str | None = None
+        for item, run_values in runs:
+            if self._stop_event.is_set():
+                stopped = f"{step.where}: stopped before child"
+                return error or f"{stopped} {step.module} {item!r}"
+            argv = render_argv(step, run_values, store=self.store,
+                               task=task.name, step_index=index, item=item)
+            child, output, envelope = self._spawn(step, index, item, argv)
+            children.append(child)
+            outputs.append(output)
+            failed = child["exit_code"] != 0
+            if failed and error is None:
+                error = (f"{step.where}: child {step.module} {item!r} "
+                         f"finished with status {child['status']!r}")
+            if step.post_run is not None:
+                ok = not failed and child["status"] not in _NOT_OK
+                try:
+                    assigned = run_snippet(
+                        step.post_run, variables, result=envelope, ok=ok,
+                        item=item, allowed=declared)
+                except SnippetError as exc:
+                    return error or exc.message
+                variables.update(assigned)
+                self._save_variables(task.name, variables)
+            if child["status"] == "interrupted":
+                return error
+        return error
+
+    def _spawn(self, step: StepSpec, index: int, item: Any,
+               argv: Sequence[str]) -> tuple[dict, str, dict | None]:
+        """``(child entry, combined output, Result envelope or None)``."""
         try:
-            with open(task.packages_file, encoding="utf-8") as fh:
-                lines = fh.read().splitlines()
-        except (OSError, UnicodeDecodeError) as exc:
-            return [], exc
-        packages = []
-        for line in lines:
-            name = line.strip()
-            if name and not name.startswith("#"):
-                packages.append(name)
-        return packages, None
+            completed = self.runner(
+                argv, timeout=self.kill_after_s,
+                kill_group=self._kill_group, stop_event=self._stop_event)
+        except subprocess.TimeoutExpired as exc:
+            output = _combined_output(exc.output, exc.stderr)
+            child = _child_entry(index, step.module, item, None, None,
+                                 "timeout")
+            return child, output, None
+        except ChildInterrupted as exc:
+            output = _combined_output(exc.output, exc.stderr)
+            child = _child_entry(index, step.module, item, None, None,
+                                 "interrupted")
+            return child, output, None
+        run_id, status, envelope = _parse_result_line(completed.stdout)
+        child = _child_entry(index, step.module, item, run_id,
+                             completed.returncode, status)
+        return (child, _combined_output(completed.stdout, completed.stderr),
+                envelope)
