@@ -1702,7 +1702,7 @@ class InvestigationContext:
                            f"narrow the datasets or lower the limit"}}
         try:
             result = self._udd().query(
-                seen, package=self.package, release=self.default_release,
+                seen, source=self.package, release=self.default_release,
                 limit=limit)
         except UsageError as exc:
             # Adapter-level usage rejection (unknown dataset, over-cap

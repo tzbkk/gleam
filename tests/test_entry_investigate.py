@@ -190,7 +190,7 @@ def forged_finish_turn(call_id):
 
 def make_udd_result(homepage="https://wizznic.example/upstream"):
     return UddResult(
-        status="ok", package="wizznic", release=None,
+        status="ok", source="wizznic", release=None,
         datasets=("sources",),
         rows=[{"source": "wizznic", "version": "1.1",
                "homepage": homepage}],
@@ -1118,7 +1118,7 @@ class UddRowsExternalization(unittest.TestCase):
     @staticmethod
     def _two_dataset_result():
         return UddResult(
-            status="ok", package="wizznic", release=None,
+            status="ok", source="wizznic", release=None,
             datasets=("sources", "upstream"),
             rows=[
                 {"source": "wizznic", "version": "1.1", "release": "sid",
@@ -1239,7 +1239,7 @@ class UddRowsExternalization(unittest.TestCase):
         source_document: null, writes no fetch_udd file, embeds no
         rows."""
         failed = UddResult(
-            status="failed", package="wizznic", release=None,
+            status="failed", source="wizznic", release=None,
             datasets=(), rows=[], provenance=[], row_count=0,
             errors=[DiagnosticItem(
                 code="udd-query-error", where="gleam.core.sources.udd",
@@ -2996,7 +2996,7 @@ class StoreLayoutEndToEnd(unittest.TestCase):
         tree structurally exact, and the real check entry reports the
         run valid."""
         failed_udd = UddResult(
-            status="failed", package="wizznic", release=None,
+            status="failed", source="wizznic", release=None,
             datasets=(), rows=[], provenance=[], row_count=0,
             errors=[DiagnosticItem(
                 code="udd-query-error", where="gleam.core.sources.udd",

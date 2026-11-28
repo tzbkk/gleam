@@ -14,15 +14,21 @@ from pathlib import Path
 from unittest.mock import patch
 
 from gleam.core.result import DiagnosticItem, GOLDEN_FIELD_ORDER, exit_code_for
-from gleam.core.sources.udd import UddResult
-from gleam.entries.udd import KIND_LIST_DATASETS, KIND_QUERY_RESULT, main, run
+from gleam.core.sources.udd import UddResult, UddSqlResult, UddSqlStatement
+from gleam.entries.udd import (
+    KIND_LIST_DATASETS,
+    KIND_QUERY_RESULT,
+    KIND_SQL_RESULT,
+    main,
+    run,
+)
 from tests._helpers import capture_run
 
 UDD_WHERE = "gleam.core.sources.udd"
 
 UDD_DATA_FIELDS = {
     "action",
-    "package",
+    "source",
     "release",
     "datasets",
     "rows",
@@ -32,12 +38,42 @@ UDD_DATA_FIELDS = {
     "provenance",
 }
 
+SQL_DATA_FIELDS = {
+    "action",
+    "statements",
+    "row_count",
+    "truncated",
+    "more_available",
+    "provenance",
+}
+
+
+def fake_udd_sql_result(**overrides):
+    """A minimal successful --sql adapter result (one statement)."""
+
+    fields = dict(
+        status="ok",
+        statements=[UddSqlStatement(
+            sql="select 1 as a",
+            columns=("source", "type"),
+            rows=[{"source": "wizznic", "type": "O"}],
+            row_count=1,
+            limit=1000,
+            more_available=False,
+            hidden_row_count=0,
+        )],
+        provenance=["udd:sql#1#row=1"],
+        row_count=1,
+    )
+    fields.update(overrides)
+    return UddSqlResult(**fields)
+
 
 def fake_udd_result(**overrides):
     """A minimal successful adapter result (columnar rows + provenance)."""
     fields = dict(
         status="ok",
-        package="wizznic",
+        source="wizznic",
         release=None,
         datasets=("sources",),
         rows=[{"source": "wizznic", "homepage": "https://example.test"}],
@@ -77,7 +113,7 @@ class ListDatasetsPath(unittest.TestCase):
         self.assertEqual(len(payload["data"]["datasets"]), 18)
         self.assertEqual(set(payload["data"]), UDD_DATA_FIELDS)
         self.assertEqual(payload["data"]["action"], "list-datasets")
-        self.assertIsNone(payload["data"]["package"])
+        self.assertIsNone(payload["data"]["source"])
         self.assertEqual(payload["data"]["rows"], [])
         self.assertEqual(payload["data"]["provenance"], [])
         self.assertFalse(payload["data"]["truncated"])
@@ -93,7 +129,7 @@ class ListDatasetsPath(unittest.TestCase):
             self.assertIn(name, out)
 
     def test_query_inputs_conflict_with_list_mode(self):
-        code, out, err = run_main(["--list-datasets", "--package", "wizznic"])
+        code, out, err = run_main(["--list-datasets", "--source", "wizznic"])
         self.assertEqual(code, 2)
         self.assertEqual(out, "")  # usage errors never emit a Result
         self.assertTrue(err.strip())
@@ -102,7 +138,7 @@ class ListDatasetsPath(unittest.TestCase):
 class QueryPath(unittest.TestCase):
     """Query path over a mocked ``gleam.entries.udd.UddClient``."""
 
-    LIST_ARGV = ["--package", "wizznic", "--dataset", "sources"]
+    LIST_ARGV = ["--source", "wizznic", "--dataset", "sources"]
 
     def _patched_client(self, result):
         patcher = patch("gleam.entries.udd.UddClient")
@@ -125,7 +161,7 @@ class QueryPath(unittest.TestCase):
         for field in UDD_DATA_FIELDS:
             self.assertIn(field, payload["data"])
         self.assertEqual(payload["data"]["action"], "query")
-        self.assertEqual(payload["data"]["package"], "wizznic")
+        self.assertEqual(payload["data"]["source"], "wizznic")
         self.assertEqual(payload["data"]["row_count"], 1)
         self.assertEqual(payload["data"]["provenance"], ["udd:sources#row=1"])
         self.assertFalse(payload["data"]["truncated"])
@@ -189,7 +225,7 @@ class QueryPath(unittest.TestCase):
 
     def test_function_api_run_returns_the_same_result(self):
         client_cls = self._patched_client(fake_udd_result())
-        result = run(package="wizznic", datasets=("sources",))
+        result = run(source="wizznic", datasets=("sources",))
         self.assertEqual(result.kind, KIND_QUERY_RESULT)
         self.assertEqual(result.status, "ok")
         self.assertEqual(result.data["action"], "query")
@@ -213,7 +249,7 @@ class UsageErrors(unittest.TestCase):
         # Real adapter (no patch): validate_datasets raises before any
         # subprocess could spawn, so this stays offline by construction.
         code, out, err = run_main(
-            ["--package", "wizznic", "--dataset", "BAD!", "--json"]
+            ["--source", "wizznic", "--dataset", "BAD!", "--json"]
         )
         self.assertEqual(code, 2)
         self.assertEqual(out, "")
@@ -221,7 +257,7 @@ class UsageErrors(unittest.TestCase):
 
     def test_invalid_package_name_from_the_binder(self):
         code, out, err = run_main(
-            ["--package", "WIZZNIC", "--dataset", "sources", "--json"]
+            ["--source", "WIZZNIC", "--dataset", "sources", "--json"]
         )
         self.assertEqual(code, 2)
         self.assertEqual(out, "")
@@ -234,7 +270,7 @@ class UsageErrors(unittest.TestCase):
         self.assertTrue(err.strip())
 
     def test_query_mode_requires_a_dataset(self):
-        code, out, err = run_main(["--package", "wizznic", "--json"])
+        code, out, err = run_main(["--source", "wizznic", "--json"])
         self.assertEqual(code, 2)
         self.assertEqual(out, "")
         self.assertTrue(err.strip())
@@ -269,13 +305,134 @@ class ZeroStorage(unittest.TestCase):
                         fake_udd_result()
                     )
                     run_main(
-                        ["--package", "wizznic", "--dataset", "sources",
+                        ["--source", "wizznic", "--dataset", "sources",
                          "--json"]
                     )
             finally:
                 os.chdir(cwd)
             self.assertEqual(sorted(os.listdir(tmp)), before)
             self.assertEqual(before, [])
+
+
+class SqlPath(unittest.TestCase):
+    """The --sql mode over a mocked ``gleam.entries.udd.UddClient``."""
+
+    ARGV = ["--sql", "select 1 as a"]
+
+    def _patched_client(self, result):
+        patcher = patch("gleam.entries.udd.UddClient")
+        client_cls = patcher.start()
+        client_cls.return_value.sql.return_value = result
+        self.addCleanup(patcher.stop)
+        return client_cls
+
+    def test_ok_result_json_shape(self):
+        self._patched_client(fake_udd_sql_result())
+        with tempfile.TemporaryDirectory() as cwd, chdir(cwd):
+            code, out, err = run_main([*self.ARGV, "--json"])
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        payload = json.loads(out)
+        self.assertEqual(payload["kind"], KIND_SQL_RESULT)
+        self.assertEqual(payload["status"], "ok")
+        self.assertEqual(set(payload["data"]), SQL_DATA_FIELDS)
+        self.assertEqual(payload["data"]["action"], "sql")
+        self.assertEqual(payload["data"]["row_count"], 1)
+        self.assertEqual(payload["data"]["provenance"], ["udd:sql#1#row=1"])
+        statement = payload["data"]["statements"][0]
+        self.assertEqual(statement["columns"], ["source", "type"])
+        self.assertEqual(statement["rows"],
+                         [{"source": "wizznic", "type": "O"}])
+        self.assertFalse(statement["more_available"])
+
+    def test_truncation_becomes_partial(self):
+        self._patched_client(fake_udd_sql_result(
+            statements=[UddSqlStatement(
+                sql="select 1 as a", columns=("a",),
+                rows=[{"a": 1}], row_count=1, limit=1,
+                more_available=True, hidden_row_count=3)],
+            truncated=True, row_count=1))
+        with tempfile.TemporaryDirectory() as cwd, chdir(cwd):
+            code, out, err = run_main([*self.ARGV, "--json"])
+        payload = json.loads(out)
+        self.assertEqual(payload["status"], "partial")
+        self.assertEqual(code, exit_code_for("partial"))
+        self.assertEqual(err, "")
+        self.assertTrue(payload["data"]["truncated"])
+        self.assertEqual(
+            payload["data"]["statements"][0]["hidden_row_count"], 3)
+
+    def test_failure_echoes_the_adapter_error(self):
+        self._patched_client(fake_udd_sql_result(
+            status="failed", statements=[], provenance=[], row_count=0,
+            errors=[DiagnosticItem(code="udd-query-error",
+                                   message="driver said no",
+                                   where=UDD_WHERE)]))
+        with tempfile.TemporaryDirectory() as cwd, chdir(cwd):
+            code, out, err = run_main([*self.ARGV, "--json"])
+        payload = json.loads(out)
+        self.assertEqual(payload["status"], "failed")
+        self.assertEqual(code, 1)
+        self.assertEqual(payload["errors"][0]["code"], "udd-query-error")
+
+    def test_query_inputs_are_refused_not_ignored(self):
+        for companion, argv in (
+            ("--source", ["--source", "wizznic"]),
+            ("--dataset", ["--dataset", "sources"]),
+            ("--release", ["--release", "sid"]),
+            ("--limit", ["--limit", "5"]),
+            ("--list-datasets", ["--list-datasets"]),
+        ):
+            with self.subTest(companion=companion):
+                code, out, err = run_main([*self.ARGV, *argv])
+                self.assertEqual(code, 2)
+                self.assertEqual(out, "")
+                self.assertIn(f"refused: {companion}", err)
+
+    def test_non_query_statement_is_a_usage_error_without_a_client(self):
+        with tempfile.TemporaryDirectory() as cwd, chdir(cwd):
+            code, out, err = run_main(["--sql", "delete from x"])
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("only read-only query statements are allowed", err)
+
+    def test_max_rows_is_forwarded(self):
+        client_cls = self._patched_client(fake_udd_sql_result())
+        with tempfile.TemporaryDirectory() as cwd, chdir(cwd):
+            code, _, _ = run_main([*self.ARGV, "--max-rows", "7", "--json"])
+        self.assertEqual(code, 0)
+        client_cls.return_value.sql.assert_called_once_with(
+            ("select 1 as a",), max_rows=7)
+
+    def test_max_rows_range_is_the_flag_surface(self):
+        for value in ("0", "5001"):
+            with self.subTest(value=value):
+                code, out, err = run_main([*self.ARGV, "--max-rows", value])
+                self.assertEqual(code, 2)
+                self.assertEqual(out, "")
+                self.assertIn("--max-rows", err)
+
+    def test_human_render_prints_one_block_per_statement(self):
+        self._patched_client(fake_udd_sql_result())
+        with tempfile.TemporaryDirectory() as cwd, chdir(cwd):
+            code, out, err = run_main(self.ARGV)
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertIn("udd sql 1 · 1 row · source, type", out)
+        self.assertIn("  row 1", out)
+        self.assertIn("source  wizznic", out)
+
+    def test_human_render_marks_the_row_cap(self):
+        self._patched_client(fake_udd_sql_result(
+            statements=[UddSqlStatement(
+                sql="select 1 as a", columns=("a",), rows=[{"a": 1}],
+                row_count=1, limit=1, more_available=True,
+                hidden_row_count=4)],
+            truncated=True, row_count=1))
+        with tempfile.TemporaryDirectory() as cwd, chdir(cwd):
+            code, out, _ = run_main(self.ARGV)
+        self.assertEqual(code, exit_code_for("partial"))
+        self.assertIn("more available: 4 hidden by --max-rows 1", out)
 
 
 if __name__ == "__main__":

@@ -104,7 +104,24 @@ run:
       package: ncdu
 ```
 
-`udd` today always needs `package` (it answers questions about one source package), so "discover packages, then investigate them" is not expressible yet. A discovery query is planned; until it exists, a package list must be written in `pre-run`, as in `archaeology`.
+`udd` answers questions about one source package through its fixed dataset templates (`source`), and runs one operator-authored read-only statement per `sql`. Discovery is therefore expressible: `pre-run` declares the variable, an `udd` step fills it from any table the mirror exposes, and the next step fans out over it.
+
+```yaml
+# tasks/orphans.yml
+every: 1d
+pre-run: |
+  todo = var("todo", [])
+run:
+  - udd:
+      sql: "SELECT source FROM orphaned_packages WHERE type = 'O' ORDER BY source"
+      max_rows: 2000
+    post-run: |
+      todo = [row["source"] for row in result["data"]["statements"][0]["rows"]]
+  - investigate:
+      package: !starlark todo[:5]
+```
+
+A statement keeps at most `max_rows` rows (1000 by default). The child exits 1 when the answer does not fit, which fails the step, so a discovery step sets `max_rows` above the number of rows it expects instead of discovering a silently short list.
 
 ## Steps, success and failure
 

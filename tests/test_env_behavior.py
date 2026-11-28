@@ -407,16 +407,16 @@ class BinderValidationTest(EnvFileSandbox):
                 bind("bts", argv=["--bug-id", bad])
 
     def test_source_name_contract(self):
-        self.assertEqual(bind("udd", argv=["--package", "wizznic"]).package,
+        self.assertEqual(bind("udd", argv=["--source", "wizznic"]).source,
                          "wizznic")
         too_long = "a" * 65
         # Trailing hyphens/dots stay legal: the frozen regex only
         # constrains the first character and the character class.
-        self.assertEqual(bind("udd", argv=["--package", "a-b.c+d"]).package,
+        self.assertEqual(bind("udd", argv=["--source", "a-b.c+d"]).source,
                          "a-b.c+d")
         for bad in ("Bad_Name", "-leading", "with space", too_long, ""):
             with self.assertRaises(UsageError):
-                bind("udd", argv=["--package", bad])
+                bind("udd", argv=["--source", bad])
 
     def test_udd_limit_range(self):
         self.assertEqual(bind("udd", argv=["--limit", "50"]).limit, 50)

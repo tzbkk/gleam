@@ -13,10 +13,11 @@ test pins three things at once:
    only from the frozen mapper table: ok -> 0, and each of
    partial / failed / storage-error -> 1.
 
-Combo census (27 reachable + 2 asserted-unreachable = 29 minimum):
+Combo census (30 reachable + 2 asserted-unreachable = 32 minimum):
 
 - udd: (ok, list-datasets), (ok, query-result), (partial,
-  query-result), (failed, query-result)
+  query-result), (failed, query-result), (ok, sql-result), (partial,
+  sql-result), (failed, sql-result)
 - bts: (ok, bug-result), (partial, bug-result), (failed, bug-result)
 - repology: (ok, repology-result), (failed, repology-result)
 - check: (ok, store-valid), (partial, store-incomplete),
@@ -88,7 +89,11 @@ from gleam.entries.investigate import KIND_COMPLETED, KIND_INVALID_REPORT
 from gleam.entries.investigate import KIND_MODEL_ERROR, KIND_NO_FINAL_REPORT
 from gleam.entries.investigate import KIND_PARTIAL
 from gleam.entries.investigate import main as inv_main
-from gleam.entries.udd import KIND_LIST_DATASETS, KIND_QUERY_RESULT
+from gleam.entries.udd import (
+    KIND_LIST_DATASETS,
+    KIND_QUERY_RESULT,
+    KIND_SQL_RESULT,
+)
 from gleam.entries.udd import main as udd_main
 from gleam.entries.repology import KIND_REPOLOGY_RESULT
 from gleam.entries.repology import main as repology_main
@@ -117,7 +122,7 @@ from tests.test_entry_investigate import (
     transport_error_result,
     udd_patch,
 )
-from tests.test_entry_udd import fake_udd_result
+from tests.test_entry_udd import fake_udd_result, fake_udd_sql_result
 from tests.test_entry_repology import fake_repology_result
 from tests.test_entry_serve import faked_serve_run
 from tests.test_searxng_validate import blocker_outcome, pass_outcome
@@ -153,12 +158,24 @@ def _udd_main_json(adapter=None, argv=None):
     """Run the real udd main with a doubled adapter; returns
     (code, payload)."""
 
-    args = list(argv or ["--package", "wizznic", "--dataset", "sources"])
+    args = list(argv or ["--source", "wizznic", "--dataset", "sources"])
     with patch("gleam.entries.udd.UddClient") as client_cls:
         client_cls.return_value.query.return_value = adapter
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err):
             code = udd_main([*args, "--json"])
+    assert err.getvalue() == "", err.getvalue()
+    return code, json.loads(out.getvalue())
+
+
+def _udd_sql_main_json(adapter):
+    """Run the real udd main in --sql mode with a doubled adapter."""
+
+    with patch("gleam.entries.udd.UddClient") as client_cls:
+        client_cls.return_value.sql.return_value = adapter
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = udd_main(["--sql", "select 1 as a", "--json"])
     assert err.getvalue() == "", err.getvalue()
     return code, json.loads(out.getvalue())
 
@@ -244,6 +261,23 @@ class UddMatrix(MatrixTestCase):
     def test_udd_failed_query_result(self):
         code, payload = _udd_main_json(_failed_udd_adapter())
         self.assertCombo(code, payload, "failed", KIND_QUERY_RESULT)
+
+    def test_udd_ok_sql_result(self):
+        code, payload = _udd_sql_main_json(fake_udd_sql_result())
+        self.assertCombo(code, payload, "ok", KIND_SQL_RESULT)
+
+    def test_udd_partial_sql_result(self):
+        code, payload = _udd_sql_main_json(fake_udd_sql_result(
+            truncated=True))
+        self.assertCombo(code, payload, "partial", KIND_SQL_RESULT)
+
+    def test_udd_failed_sql_result(self):
+        code, payload = _udd_sql_main_json(fake_udd_sql_result(
+            status="failed", statements=[], provenance=[], row_count=0,
+            errors=[DiagnosticItem(code="udd-query-error",
+                                   message="driver said no",
+                                   where=UDD_WHERE)]))
+        self.assertCombo(code, payload, "failed", KIND_SQL_RESULT)
 
 
 class BtsMatrix(MatrixTestCase):
@@ -463,7 +497,7 @@ class UnreachableCombos(unittest.TestCase):
         with patch("gleam.entries.udd.UddClient") as client_cls:
             client_cls.return_value.query.return_value = _failed_udd_adapter()
             result = udd_module.run(
-                argv=["--package", "wizznic", "--dataset", "sources"])
+                argv=["--source", "wizznic", "--dataset", "sources"])
         self.assertEqual(result.status, "failed")
         self.assertNotEqual(result.status, "storage-error")
         # Behavioral: an adapter crash propagates un-laundered -- it is
@@ -472,7 +506,7 @@ class UnreachableCombos(unittest.TestCase):
             client_cls.return_value.query.side_effect = OSError("boom")
             with self.assertRaises(OSError):
                 udd_module.run(
-                    argv=["--package", "wizznic", "--dataset", "sources"])
+                    argv=["--source", "wizznic", "--dataset", "sources"])
 
     def test_bts_storage_error_is_unreachable(self):
         self._assert_entry_never_mints_storage_error(bts_module)

@@ -50,7 +50,7 @@ ENTRIES = {
 #: One bindable argv per module; the exclusion guard fires in run()
 #: before any execution, so no backend is ever touched.
 VALID_ARGV = {
-    "udd": ["--package", "ncdu", "--dataset", "sources"],
+    "udd": ["--source", "ncdu", "--dataset", "sources"],
     "bts": ["--bug-id", "1000000"],
     "repology": ["--project", "ncdu"],
     "check": [],

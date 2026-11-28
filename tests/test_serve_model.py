@@ -285,10 +285,10 @@ class RenderArgvTest(unittest.TestCase):
                       "--run", "runs/r1"])
 
     def test_udd_step_gets_neither_store_nor_origin(self):
-        params = {"package": "wizznic", "datasets": ["sources"], "limit": 20}
+        params = {"source": "wizznic", "datasets": ["sources"], "limit": 20}
         self.assertEqual(
             render(step("udd", params), dict(params), item="ignored"),
-            PREFIX + ["udd", "--json", "--package", "wizznic",
+            PREFIX + ["udd", "--json", "--source", "wizznic",
                       "--dataset", "sources", "--limit", "20"])
 
     def test_expression_parameter_renders_its_evaluated_value(self):
@@ -305,10 +305,10 @@ class RenderArgvTest(unittest.TestCase):
         self.assertEqual(argv[-2:], ["--dataset", "sources"])
 
     def test_parameters_keep_file_order(self):
-        params = {"limit": 50, "package": "b", "release": "sid"}
+        params = {"limit": 50, "source": "b", "release": "sid"}
         argv = render(step("udd", params), dict(params))
         self.assertEqual(argv, PREFIX + ["udd", "--json", "--limit", "50",
-                                         "--package", "b", "--release", "sid"])
+                                         "--source", "b", "--release", "sid"])
 
     def test_float_parameter_is_rendered_as_text(self):
         argv = render(step("udd", {"timeout": 30.0}), {"timeout": 30.0})

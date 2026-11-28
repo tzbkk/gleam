@@ -297,9 +297,9 @@ class ModuleFlagSurfaceTest(unittest.TestCase):
 
     def test_udd_flags(self):
         self.assertEqual(self.flags["udd"], {
-            "--package", "--dataset", "--release", "--limit", "--dsn",
-            "--timeout", "--list-datasets", "--json", "--verbose",
-            "--env-file",
+            "--source", "--dataset", "--release", "--limit", "--sql",
+            "--max-rows", "--dsn", "--timeout", "--list-datasets",
+            "--json", "--verbose", "--env-file",
         })
 
     def test_bts_flags(self):
@@ -372,31 +372,29 @@ class SpecReuseAndBoundariesTest(unittest.TestCase):
     """Query-spec reuse-by-reference and key reachability."""
 
     def test_investigate_reuses_udd_param_objects(self):
-        # Reuse: each shared query field carries the same
-        # flag/env key/kind/default on both surfaces. The params are
-        # frozen dataclasses, so object identity is unobservable and
-        # value equality is the observable contract.
+        # Reuse: the five shared query fields are the identical
+        # ParamSpec objects on both surfaces. ``package`` is
+        # investigate's own object: udd names the same field
+        # ``source``/``--source``, investigate keeps ``--package``.
         udd_by_name = {param.name: param for param in MODULE_SPECS["udd"]}
-        for name in ("package", "datasets", "release", "limit", "dsn",
-                      "timeout"):
-            investigate_param = next(
-                param for param in MODULE_SPECS["investigate"]
-                if param.name == name
-            )
-            shared = udd_by_name[name]
-            self.assertEqual(
-                (investigate_param.flag, investigate_param.env_key,
-                 investigate_param.kind, investigate_param.default),
-                (shared.flag, shared.env_key,
-                 shared.kind, shared.default),
-                name,
-            )
+        investigate_by_name = {
+            param.name: param for param in MODULE_SPECS["investigate"]}
+        for name in ("datasets", "release", "limit", "dsn", "timeout"):
+            self.assertIs(investigate_by_name[name], udd_by_name[name], name)
+        udd_source = udd_by_name["source"]
+        package = investigate_by_name["package"]
+        self.assertIsNot(package, udd_source)
+        self.assertEqual(package.flag, "--package")
+        self.assertEqual(udd_source.flag, "--source")
+        self.assertEqual(
+            (package.env_key, package.kind, package.default),
+            (udd_source.env_key, udd_source.kind, udd_source.default))
 
     def test_investigate_does_not_inherit_udd_action_flags(self):
         investigate_names = {
             param.name for param in MODULE_SPECS["investigate"]
         }
-        for action_only in ("list_datasets",):
+        for action_only in ("list_datasets", "sql", "max_rows"):
             self.assertNotIn(action_only, investigate_names)
 
     def test_action_switches_have_no_env_keys(self):
@@ -424,15 +422,17 @@ class SpecReuseAndBoundariesTest(unittest.TestCase):
         )
 
     def test_fixed_input_contracts_are_params_not_keys(self):
-        # Package and bug-id validation exist as fixed
+        # Source-package and bug-id validation exist as fixed
         # param kinds, and neither is configurable through an env key.
-        for module in ("udd", "investigate"):
-            package = next(
+        # udd names its input ``source``; investigate keeps ``package``
+        # (its investigation subject, recorded as run.json ``package``).
+        for module, name in (("udd", "source"), ("investigate", "package")):
+            param = next(
                 param for param in MODULE_SPECS[module]
-                if param.name == "package"
+                if param.name == name
             )
-            self.assertEqual(package.kind, "source_name")
-            self.assertIsNone(package.env_key)
+            self.assertEqual(param.kind, "source_name")
+            self.assertIsNone(param.env_key)
         bug_id = next(
             param for param in MODULE_SPECS["bts"]
             if param.name == "bug_id"

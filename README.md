@@ -23,7 +23,7 @@ Examples that need a live backend (documented here, but they will not run offlin
 
 ```bash
 # Requires network (queries the public UDD mirror)
-python -m gleam udd --package wizznic --dataset sources --json
+python -m gleam udd --source wizznic --dataset sources --json
 # Requires network (fetches a bug's discussion from bugs.debian.org)
 python -m gleam bts --bug-id 1000000 --json
 # Requires network (queries the Repology cross-distro version tracker)
@@ -41,9 +41,9 @@ python -m gleam investigate --package wizznic --store runs \
 
 Query live package facts from the public read-only UDD mirror (`postgresql://udd-mirror.debian.net/udd`) through the pg8000 driver, running a fixed read-only template set per dataset. Runs are read-only and write nothing to disk.
 
-Flags: `--package NAME`, `--dataset NAME` (repeatable), `--release NAME`, `--limit N` (1..50 per dataset), `--dsn URL`, `--timeout SECONDS` (query deadline: socket deadline plus a per-statement budget), `--list-datasets`, `--json`, `--verbose`, `--env-file PATH`.
+Flags: `--source NAME`, `--dataset NAME` (repeatable), `--release NAME`, `--limit N` (1..50 per dataset), `--sql STATEMENT` (repeatable, at most 10), `--max-rows N` (1..5000 rows kept per `--sql` statement, default 1000), `--dsn URL`, `--timeout SECONDS` (query deadline: socket deadline plus a per-statement budget), `--list-datasets`, `--json`, `--verbose`, `--env-file PATH`.
 
-Two modes. `--list-datasets` prints the 18-dataset catalog without touching the database. Query mode requires `--package` and at least one `--dataset`; the UDD data appears only then. An honest empty result (zero rows) is a success, truncation is reported as partial, and failures are reported as failures, never masked.
+Three modes. `--list-datasets` prints the 18-dataset catalog without touching the database. Query mode requires `--source` and at least one `--dataset`; the UDD data appears only then. An honest empty result (zero rows) is a success, truncation is reported as partial, and failures are reported as failures, never masked. `--sql STATEMENT` is the general mode for anything the fixed templates cannot express, discovery by condition included: each value must be exactly one query statement (it starts with `SELECT`, `WITH`, `TABLE` or `VALUES`, checked before any connection is made), it runs inside the same `READ ONLY` transaction, and it is wrapped in the `--max-rows` cap with the database rendering each row as JSON; every query-input flag is refused alongside it instead of being ignored.
 
 ### bts
 
@@ -63,7 +63,7 @@ Run a bounded, tool-calling investigation of one package with a local model over
 
 Flags, grouped:
 
-- Inherited query fields (same meaning as udd): `--package`, `--dataset`, `--release`, `--limit`, `--dsn`, `--timeout`.
+- Inherited query fields (same meaning as udd): `--package` (udd names the same field `--source`), `--dataset`, `--release`, `--limit`, `--dsn`, `--timeout`.
 - Endpoints: `--model NAME` (required), `--model-base URL` (required), `--model-api-key KEY` (optional bearer token; unset = unauthenticated), `--search-base URL` (default `http://127.0.0.1:8888`), `--github-api-base URL` (default `https://api.github.com`), `--repology-base URL` (default `https://repology.org`), `--store DIR` (default `runs`).
 - Model policy: `--model-max-tokens` (default 8192, cap 65536), `--model-timeout` (default 120s, cap 600s), `--search-timeout` (default 10s, cap 60s).
 - Budgets: `--max-rounds` (default 48, cap 64), `--max-tool-calls` (default 48, cap 512; `finish_investigation` is never counted), `--max-http-requests` (default 52, one shared budget for fetch, robots, search reservations, BTS requests, GitHub client usage, and Repology requests), `--max-body-chars` (default 40000), `--max-links` (default 120), `--max-context-chars` (default 320000; overflow halves the longest tool results inside a legal JSON envelope with double disclosure), `--udd-max-calls` (default 6, cap 50), `--udd-max-rows` (default 200, cap 2000), `--repology-max-requests` (default 6, per-run cap), `--repology-min-interval` (default 1.1s; API terms require <=1 req/s), `--repology-timeout` (default 15s), `--max-report-repairs` (default 4).

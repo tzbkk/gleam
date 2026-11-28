@@ -127,7 +127,7 @@ every: 2h
 enabled: false
 run:
   - udd:
-      package: ncdu
+      source: ncdu
       limit: "5"
       timeout: 1.5
       datasets: [sources, uploads]
@@ -142,9 +142,9 @@ run:
         self.assertEqual(udd.where, f"{path}: run[1]")
         self.assertIsNone(udd.post_run)
         self.assertEqual(
-            list(udd.params), ["package", "limit", "timeout", "datasets"]
+            list(udd.params), ["source", "limit", "timeout", "datasets"]
         )
-        self.assertEqual(udd.params["package"], "ncdu")
+        self.assertEqual(udd.params["source"], "ncdu")
         self.assertIs(type(udd.params["limit"]), int)
         self.assertEqual(udd.params["limit"], 5)
         self.assertIs(type(udd.params["timeout"]), float)
@@ -300,8 +300,8 @@ class YamlTest(Harness):
             ("every: 1d\nrun:\n  - udd:\n      datasets: !starlark [a, b]\n",
              "4:17: not valid YAML: !starlark takes a scalar expression, "
              "got sequence"),
-            ("every: 1d\nrun:\n  - udd:\n      package: !starlark {a: 1}\n",
-             "4:16: not valid YAML: !starlark takes a scalar expression, "
+            ("every: 1d\nrun:\n  - udd:\n      source: !starlark {a: 1}\n",
+             "4:15: not valid YAML: !starlark takes a scalar expression, "
              "got mapping"),
         ):
             with self.subTest(text=text):
@@ -422,7 +422,7 @@ class StepTest(Harness):
 
     def test_step_with_two_modules_refused(self) -> None:
         self.refuse(
-            "every: 1d\nrun:\n  - check: {}\n  - udd: {package: ncdu}\n"
+            "every: 1d\nrun:\n  - check: {}\n  - udd: {source: ncdu}\n"
             "    bts: {bug_id: 1}\n",
             f"run[2]: expected exactly one step module among "
             f"{MODULES_TEXT} as the key, got ['bts', 'udd']",
@@ -486,8 +486,8 @@ class StepTest(Harness):
              "task file"),
             ("check: {run: [a]}",
              "parameter 'run': expected a single value, got a list"),
-            ("udd: {package: {a: 1}}",
-             "parameter 'package': expected a plain value (string, number "
+            ("udd: {source: {a: 1}}",
+             "parameter 'source': expected a plain value (string, number "
              "or boolean), got {'a': 1}"),
         )
         for body, reason in cases:

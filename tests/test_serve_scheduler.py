@@ -601,14 +601,14 @@ class FanOutTest(SchedulerHarness):
         self.assertEqual(self.cycle(sched)["tail"], None)
 
     def test_plain_list_parameter_never_fans_out(self):
-        step = self.step("udd", {"package": "wizznic",
+        step = self.step("udd", {"source": "wizznic",
                                  "datasets": ["homepage", "sources"]})
         sched = self.make_sched([self.task([step])])
         sched.tick()
         self.assertEqual(len(self.runner.calls), 1)
         self.assertEqual(self.runner.argvs[0], [
             sys.executable, "-m", "gleam", "udd", "--json",
-            "--package", "wizznic",
+            "--source", "wizznic",
             "--dataset", "homepage", "--dataset", "sources"])
         child = self.cycle(sched)["children"][0]
         self.assertEqual((child["step"], child["module"], child["item"]),
@@ -616,7 +616,7 @@ class FanOutTest(SchedulerHarness):
 
     def test_scalar_expression_on_a_repeatable_parameter_renders_once(self):
         step = self.step("udd", {
-            "package": "wizznic",
+            "source": "wizznic",
             "datasets": compile_expr("pkgs", param_where(1, "datasets"))})
         sched = self.make_sched([self.fan_task(steps=[step],
                                                source='"sources"')])

@@ -55,7 +55,11 @@ from gleam.entries.check import KIND_STORE_ERROR, KIND_STORE_INCOMPLETE
 from gleam.entries.check import KIND_STORE_VALID
 from gleam.entries.investigate import KIND_COMPLETED, KIND_NO_FINAL_REPORT
 from gleam.entries.serve import KIND_SERVE_STOPPED
-from gleam.entries.udd import KIND_LIST_DATASETS, KIND_QUERY_RESULT
+from gleam.entries.udd import (
+    KIND_LIST_DATASETS,
+    KIND_QUERY_RESULT,
+    KIND_SQL_RESULT,
+)
 from gleam.entries.repology import KIND_REPOLOGY_RESULT
 from gleam.entries import bts as bts_entry
 from gleam.entries import check as check_entry
@@ -76,7 +80,7 @@ from tests.test_entry_investigate import (
     udd_patch,
 )
 from tests.test_entry_serve import faked_serve_run
-from tests.test_entry_udd import fake_udd_result
+from tests.test_entry_udd import fake_udd_result, fake_udd_sql_result
 from tests.test_entry_repology import fake_repology_result
 
 UDD_WHERE = "gleam.core.sources.udd"
@@ -86,8 +90,13 @@ GOLDENS_DIR = Path(__file__).resolve().parent / "goldens"
 
 #: udd.data field set (both udd kinds).
 UDD_DATA_FIELDS = {
-    "action", "package", "release", "datasets", "rows", "row_count",
+    "action", "source", "release", "datasets", "rows", "row_count",
     "truncated", "more_available", "provenance",
+}
+#: udd sql-result data field set.
+UDD_SQL_DATA_FIELDS = {
+    "action", "statements", "row_count", "truncated", "more_available",
+    "provenance",
 }
 #: bts.data field set (7 fields; ``attempts`` rides inside
 #: errors[i].details, not here).
@@ -188,7 +197,7 @@ def build_udd_query_ok():
         with patch("gleam.entries.udd.UddClient") as client_cls:
             client_cls.return_value.query.return_value = fake_udd_result()
             return udd_entry.run(
-                argv=["--package", "wizznic", "--dataset", "sources"])
+                argv=["--source", "wizznic", "--dataset", "sources"])
 
 
 def build_udd_query_partial():
@@ -197,7 +206,7 @@ def build_udd_query_partial():
             client_cls.return_value.query.return_value = fake_udd_result(
                 truncated=True, more_available=True)
             return udd_entry.run(
-                argv=["--package", "wizznic", "--dataset", "sources"])
+                argv=["--source", "wizznic", "--dataset", "sources"])
 
 
 def build_udd_query_failed():
@@ -205,7 +214,14 @@ def build_udd_query_failed():
         with patch("gleam.entries.udd.UddClient") as client_cls:
             client_cls.return_value.query.return_value = _udd_failed_adapter()
             return udd_entry.run(
-                argv=["--package", "wizznic", "--dataset", "sources"])
+                argv=["--source", "wizznic", "--dataset", "sources"])
+
+
+def build_udd_sql_ok():
+    with _tmp_cwd():
+        with patch("gleam.entries.udd.UddClient") as client_cls:
+            client_cls.return_value.sql.return_value = fake_udd_sql_result()
+            return udd_entry.run(argv=["--sql", "select 1 as a"])
 
 
 def build_bts_ok():
@@ -399,6 +415,12 @@ GOLDEN_CASES = [
         "module": "udd", "status": "failed", "kind": KIND_QUERY_RESULT,
         "build": build_udd_query_failed,
         "data_fields": UDD_DATA_FIELDS, "ordered_data": False,
+    },
+    {
+        "name": "udd-sql-result-ok",
+        "module": "udd", "status": "ok", "kind": KIND_SQL_RESULT,
+        "build": build_udd_sql_ok,
+        "data_fields": UDD_SQL_DATA_FIELDS, "ordered_data": False,
     },
     {
         "name": "bts-bug-result-ok",

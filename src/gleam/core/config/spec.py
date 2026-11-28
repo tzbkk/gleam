@@ -305,9 +305,10 @@ ALL_ENV_KEYS = frozenset(ENV_KEYS)
 # Shared param objects — defined once, reused by reference.
 # ---------------------------------------------------------------------------
 
-_UDD_QUERY_PARAMS: tuple[ParamSpec, ...] = (
-    ParamSpec("package", "source_name", flag="--package",
-              help="Debian source package name"),
+#: The five udd query fields investigate inherits by reference. The
+#: source-package field is deliberately not shared: udd names it
+#: ``--source``, investigate keeps its own ``--package`` object.
+_UDD_SHARED_QUERY_PARAMS: tuple[ParamSpec, ...] = (
     ParamSpec("datasets", "str", flag="--dataset", repeatable=True,
               default=(),
               help="dataset name; repeatable, at least one in query mode"),
@@ -324,6 +325,11 @@ _UDD_QUERY_PARAMS: tuple[ParamSpec, ...] = (
                    "per-statement budget)"),
 )
 
+_UDD_QUERY_PARAMS: tuple[ParamSpec, ...] = (
+    ParamSpec("source", "source_name", flag="--source",
+              help="Debian source package name"),
+) + _UDD_SHARED_QUERY_PARAMS
+
 _JSON_PARAM = ParamSpec("json", "bool", flag="--json", default=False,
                         boolean=True,
                         help="write the machine-readable Result to stdout")
@@ -339,7 +345,21 @@ _SEARCH_BASE_PARAM = ParamSpec("search_base", "url", flag="--search-base",
                                help="trusted local SearXNG JSON base URL")
 
 # udd flag surface.
-_UDD_PARAMS: tuple[ParamSpec, ...] = _UDD_QUERY_PARAMS + (
+#: ``--max-rows`` bounds; pinned against the sql module's constants by
+#: the udd sql tests (spec stays free of source-layer imports).
+_UDD_SQL_DEFAULT_ROWS = 1000
+_UDD_SQL_MAX_ROWS = 5000
+
+_SQL_PARAMS: tuple[ParamSpec, ...] = (
+    ParamSpec("sql", "str", flag="--sql", repeatable=True, default=(),
+              help="one read-only SQL statement; repeatable, at most 10"),
+    ParamSpec("max_rows", "int", flag="--max-rows",
+              default=_UDD_SQL_DEFAULT_ROWS,
+              minimum=1, maximum=_UDD_SQL_MAX_ROWS,
+              help="rows kept per --sql statement (1..5000)"),
+)
+
+_UDD_PARAMS: tuple[ParamSpec, ...] = _UDD_QUERY_PARAMS + _SQL_PARAMS + (
     ParamSpec("list_datasets", "bool", flag="--list-datasets", default=False,
               boolean=True,
               help="print the dataset catalog without contacting the database"),
@@ -401,7 +421,10 @@ _REPOLOGY_PARAMS: tuple[ParamSpec, ...] = (
 # flags). Policy keys without a CLI flag are env/function-arg only and
 # appear here without ``flag`` so they still bind onto the investigate
 # Request.
-_INVESTIGATE_PARAMS: tuple[ParamSpec, ...] = _UDD_QUERY_PARAMS + (
+_INVESTIGATE_PARAMS: tuple[ParamSpec, ...] = (
+    ParamSpec("package", "source_name", flag="--package",
+              help="Debian source package name"),
+) + _UDD_SHARED_QUERY_PARAMS + (
     ParamSpec("store", "str", flag="--store",
               env_key="GLEAM_INVESTIGATE_STORE",
               help="evidence store root"),

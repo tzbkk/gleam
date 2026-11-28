@@ -363,7 +363,7 @@ class DriverFaults(unittest.TestCase):
                 with patch("gleam.core.sources.udd.pgdriver.pg8000",
                            module):
                     result = udd_entry.run(argv=[
-                        "--package", "wizznic", "--dataset", "sources",
+                        "--source", "wizznic", "--dataset", "sources",
                         "--dsn", "postgresql://udd/udd"])
                 self.assertEqual(result.status, "failed")
                 self.assertEqual(result.kind, "query-result")

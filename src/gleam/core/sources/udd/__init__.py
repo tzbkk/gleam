@@ -5,7 +5,7 @@ fetch_udd tool):
 
 - :func:`list_datasets` -- pure 18-dataset catalog, no database, no
   budget consumption;
-- :class:`UddClient` -- ``UddClient(dsn=...).query(datasets, package,
+- :class:`UddClient` -- ``UddClient(dsn=...).query(datasets, source,
   ...)`` returning a typed :class:`UddResult` with columnar rows, the
   parallel ``udd:<dataset>#row=N`` provenance array, and the honest
   three-way semantics (empty = ok, failure = failed with a
@@ -23,15 +23,21 @@ injection seams exist in this package: offline tests patch
 from __future__ import annotations
 
 from .catalog import DATASETS, DATASETS_TEMPLATE_VERSION, DATASET_NAMES
-from .client import UddClient, UddPolicy, UddResult
+from .client import UddClient, UddPolicy, UddResult, UddSqlResult, UddSqlStatement
 from .catalog import list_datasets
+from .sql import DEFAULT_MAX_SQL_ROWS, MAX_SQL_ROWS, SQL_TEMPLATE_VERSION
 
 __all__ = [
     "DATASETS",
     "DATASETS_TEMPLATE_VERSION",
     "DATASET_NAMES",
+    "DEFAULT_MAX_SQL_ROWS",
+    "MAX_SQL_ROWS",
+    "SQL_TEMPLATE_VERSION",
     "UddClient",
     "UddPolicy",
     "UddResult",
+    "UddSqlResult",
+    "UddSqlStatement",
     "list_datasets",
 ]

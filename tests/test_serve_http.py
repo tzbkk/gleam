@@ -555,14 +555,14 @@ class TaskPageTest(PanelCase):
 
     def test_definition_block_disabled_and_list_params(self):
         task = make_task("off", enabled=False, steps=(
-            make_step("udd", {"package": "ncdu", "dataset": ["sources",
-                                                            "uploads"]}),))
+            make_step("udd", {"source": "ncdu", "dataset": ["sources",
+                                                           "uploads"]}),))
         self.start_panel(tasks=(task,))
         _, _, body, _ = self.fetch("/tasks/off")
         text = body.decode("utf-8")
         self.assertIn("<p>every 1h · enabled off</p>", text)
         self.assertIn("<li>1. udd\n<ul>\n"
-                      "<li><code>package</code>: ncdu</li>\n"
+                      "<li><code>source</code>: ncdu</li>\n"
                       "<li><code>dataset</code>: [&quot;sources&quot;, "
                       "&quot;uploads&quot;]</li>\n"
                       "<li><code>post-run</code>: no</li>\n</ul>\n</li>",
