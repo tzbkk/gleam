@@ -6,8 +6,9 @@ subprocess`` with a scripted FakeDocker (which also asserts the
 wrapper contract -- no shell, captured output, bounded positive
 timeout -- on every single call); ``shutil``/``socket``/``time``
 module attributes are faked the same way for discovery, the bind
-probe, and the readiness clock. The one real-OS test holds a real
-listening socket to prove the bind probe refuses a live listener.
+probe, and the readiness clock. The two real-OS tests hold a real
+listening socket (the bind probe must refuse it) and a real TIME_WAIT
+connection left by an earlier client (the probe must not).
 """
 
 from __future__ import annotations
@@ -34,6 +35,7 @@ from gleam.core.sources.searxng.lifecycle import (
     CODE_PORT_IN_USE,
     CODE_PORT_UNBINDABLE,
     CODE_READINESS_TIMEOUT,
+    BINDINGS_TEMPLATE,
     BringUpSuccess,
     ContainerState,
     LOG_TAIL_LINES,
@@ -135,6 +137,9 @@ class FakeSocket:
             errno_val, message = self.module.bind_error
             raise OSError(errno_val, message)
 
+    def setsockopt(self, level, option, value):
+        pass
+
     def close(self):
         self.module.closed += 1
 
@@ -144,6 +149,8 @@ class FakeSocketModule:
 
     AF_INET = socket.AF_INET
     SOCK_STREAM = socket.SOCK_STREAM
+    SOL_SOCKET = socket.SOL_SOCKET
+    SO_REUSEADDR = socket.SO_REUSEADDR
     gaierror = socket.gaierror
 
     def __init__(self, bind_error=None, resolve_error=None):
@@ -194,7 +201,9 @@ def lifecycle_env(docker=None, which=lambda command: DOCKER,
 
 def default_script(docker, *, markers_map=None, digest=REPODIGEST.encode(),
                    image=IMAGE, name=NAME, ps_out=b"",
-                   port_out=b"127.0.0.1:8888", state=b"running",
+                   bindings_out=b'{"8080/tcp":[{"HostIp":"127.0.0.1",'
+                                  b'"HostPort":"8888"}]}',
+                   state=b"running",
                    exec_rc=0, pull_rc=0):
     """Install the happy-path handlers; individual tests tighten or
     break one step via earlier, more specific registrations."""
@@ -223,17 +232,26 @@ def default_script(docker, *, markers_map=None, digest=REPODIGEST.encode(),
     def container_inspect(argv):
         if argv[4] == "{{.Image}}":
             return (0, IMG_ID.encode(), b"")
+        if argv[4] == BINDINGS_TEMPLATE:
+            return (0, bindings_out, b"")
         return (0, state, b"")
 
     docker.on("container", "inspect", "-f", responder=container_inspect)
-    docker.on("port", name, out=port_out)
+
+    def docker_port(argv):
+        # Docker answers ``docker port`` only for a running container.
+        if state != b"running":
+            return (1, b"", b"Error: No public port '8080' published")
+        return (0, b"127.0.0.1:8888", b"")
+
+    docker.on("port", name, responder=docker_port)
     docker.on("run", "-d")
     docker.on("exec", name, rc=exec_rc)
     docker.on("start", name)
     docker.on("logs", "--tail", str(LOG_TAIL_LINES),
               out=b"[uwsgi] worker 1 ready")
     docker.on("stop", name)
-    docker.on("rm", name)
+    docker.on("rm", "-v", name)
     docker.on("pull", image, rc=pull_rc)
 
 
@@ -498,7 +516,8 @@ class ContainerGuardTests(unittest.TestCase):
     def test_binding_mismatch_refused(self):
         docker = FakeDocker()
         default_script(docker, ps_out=NAME.encode(),
-                       port_out=b"0.0.0.0:8080")
+                       bindings_out=b'{"8080/tcp":[{"HostIp":"",'
+                                     b'"HostPort":"8080"}]}')
         result, _, _ = run_bring_up(docker)
         self.assertEqual(result.code, CODE_BINDING_MISMATCH)
         self.assertIn("0.0.0.0:8080 -> 8080", result.message)
@@ -506,10 +525,20 @@ class ContainerGuardTests(unittest.TestCase):
 
     def test_missing_binding_refused(self):
         docker = FakeDocker()
-        default_script(docker, ps_out=NAME.encode(), port_out=b"")
+        default_script(docker, ps_out=NAME.encode(), bindings_out=b"{}")
         result, _, _ = run_bring_up(docker)
         self.assertEqual(result.code, CODE_BINDING_MISMATCH)
         self.assertIn("none -> 8080", result.message)
+
+    def test_malformed_bindings_output_is_a_typed_failure(self):
+        docker = FakeDocker()
+        default_script(docker, ps_out=NAME.encode(),
+                       bindings_out=b"not json")
+        result, _, _ = run_bring_up(docker)
+        self.assertEqual(result.code, CODE_DOCKER_COMMAND_FAILED)
+        self.assertIn("malformed port bindings", result.message)
+        self.assertEqual(docker.called("start"), [])
+        self.assertEqual(docker.called("run"), [])
 
     def test_container_filter_is_exact_name_anchored(self):
         docker = FakeDocker()
@@ -575,6 +604,33 @@ class PortGuardTests(unittest.TestCase):
         port = listener.getsockname()[1]
         failure = port_is_free("127.0.0.1", port)
         self.assertEqual(failure.code, CODE_PORT_IN_USE)
+
+    def test_time_wait_left_by_earlier_clients_is_not_a_holder(self):
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        # A real server (docker-proxy included) listens with
+        # SO_REUSEADDR; only its TIME_WAIT sockets let a later
+        # SO_REUSEADDR bind through.
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.addCleanup(listener.close)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.addCleanup(client.close)
+        client.connect(("127.0.0.1", port))
+        server, _ = listener.accept()
+        self.addCleanup(server.close)
+        listener.close()
+        server.close()
+        self.assertEqual(client.recv(1), b"")
+        # The client's FIN carries the ACK that moves the server
+        # side into TIME_WAIT, so the state is reached without waiting.
+        client.close()
+        bare = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.addCleanup(bare.close)
+        with self.assertRaises(OSError):
+            bare.bind(("127.0.0.1", port))
+        self.assertIsNone(port_is_free("127.0.0.1", port))
 
 
 class BringUpArgvTests(unittest.TestCase):
@@ -738,9 +794,10 @@ class TearDownTests(unittest.TestCase):
             outcome = tear_down(NAME)
         self.assertEqual(outcome.action, "stopped-and-removed")
         self.assertEqual(docker.called("stop"), [[DOCKER, "stop", NAME]])
-        self.assertEqual(docker.called("rm"), [[DOCKER, "rm", NAME]])
+        self.assertEqual(docker.called("rm"),
+                         [[DOCKER, "rm", "-v", NAME]])
         stop_at = docker.calls.index((DOCKER, "stop", NAME))
-        rm_at = docker.calls.index((DOCKER, "rm", NAME))
+        rm_at = docker.calls.index((DOCKER, "rm", "-v", NAME))
         self.assertLess(stop_at, rm_at)
 
     def test_stopped_container_removed_without_stop(self):
@@ -750,7 +807,8 @@ class TearDownTests(unittest.TestCase):
             outcome = tear_down(NAME)
         self.assertEqual(outcome.action, "stopped-and-removed")
         self.assertEqual(docker.called("stop"), [])
-        self.assertEqual(docker.called("rm"), [[DOCKER, "rm", NAME]])
+        self.assertEqual(docker.called("rm"),
+                         [[DOCKER, "rm", "-v", NAME]])
 
     def test_foreign_container_never_touched(self):
         docker = FakeDocker()
@@ -774,7 +832,7 @@ class TearDownTests(unittest.TestCase):
     def test_rm_failure_surfaced(self):
         docker = FakeDocker()
         default_script(docker, ps_out=NAME.encode(), state=b"exited")
-        docker.on("rm", NAME, rc=1, err=b"cannot remove")
+        docker.on("rm", "-v", NAME, rc=1, err=b"cannot remove")
         with lifecycle_env(docker):
             failure = tear_down(NAME)
         self.assertEqual(failure.code, CODE_DOCKER_COMMAND_FAILED)

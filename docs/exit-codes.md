@@ -7,3 +7,5 @@
 | 2 | Usage or configuration error: missing, invalid, or out-of-range arguments, unknown flags, `.env` syntax errors or unknown keys. Nothing is written and no Result exists. |
 
 All business outcomes go through one mapping: `ok` exits 0, every other status exits 1. A storage failure during `investigate` surfaces as the `storage-error` status (exit 1), and a half-written run directory is deliberately preserved so `check` can report it.
+
+`serve` adds three paths outside the Result mapping: a panel bind failure exits 1 with one stderr line and no Result, and a second Ctrl-C/SIGTERM while it is already shutting down force-kills the in-flight child and exits 130 (SIGINT) / 143 (SIGTERM). Its `--status` action also uses 1 for "not running". Everything else on serve — usage, registry, and state validation — is the exit-2 rule above; a clean stop is the ordinary `ok` exit 0.

@@ -3,7 +3,8 @@
 Every injected fault must converge to a STRUCTURED Result (or tool
 payload) with a stable machine ``errors[0].code`` -- never a traceback
 escape. B-class contracts assert what gleam
-does NOT add: no custom signal handlers anywhere under ``gleam/`` and
+does NOT add: no custom signal handlers anywhere under ``gleam/``
+except the serve entry's documented shutdown pair, and
 no BrokenPipe noise beyond the OS default (the tests only
 prove absence; they never add handling).
 
@@ -61,6 +62,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -509,13 +511,33 @@ class IllegalUrlFaults(unittest.TestCase):
 
 class BClassContracts(unittest.TestCase):
     def test_no_signal_handlers_in_gleam_source(self):
-        """No custom signal handling exists anywhere in the
-        gleam package source (the literal ``signal.`` token must not
-        appear in any ``.py`` file under ``gleam/``; only OS defaults
-        apply). Implemented as a source walk mirroring the plan's grep
-        contract."""
+        """No custom signal handling exists anywhere in the gleam
+        package source except the serve entry's documented shutdown
+        handlers. AMENDMENT (T5, per the plan's serve entry): the
+        original ban on the literal ``signal.`` token was over-broad
+        — it also forbade prose mentions (render.py's "color is
+        never the only signal." sentence) and sending signal
+        CONSTANTS (os.kill / killpg, disposition-neutral). The ban is
+        narrowed to what actually installs handlers or changes
+        disposition (``signal.signal(``, ``SIG_DFL``/``SIG_IGN``,
+        ``set_wakeup_fd``, ``pthread_sigmask``, ``siginterrupt``,
+        ``setitimer``, ``alarm(``), and
+        ``gleam/entries/serve.py`` is allowlisted for exactly that
+        installation: the foreground serve process maps the FIRST
+        SIGINT/SIGTERM to its graceful shutdown ladder and any second
+        one to an immediate child kill + exit 130/143 (plan S6) —
+        the only handler installation in gleam, pinned here as a
+        deliberate exception. Implemented as a source walk mirroring
+        the plan's grep contract."""
 
         gleam_root = os.path.join(REPO_ROOT, "src", "gleam")
+        #: The one module allowed to install handlers (see above).
+        allowed = {"entries" + os.sep + "serve.py"}
+        # Handler installation / disposition change patterns; merely
+        # importing constants or mentioning the word stays legal.
+        installer = re.compile(
+            r"signal\.(signal\(|SIG_(DFL|IGN)\b|set_wakeup_fd\("
+            r"|pthread_sigmask\(|siginterrupt\(|setitimer\(|alarm\()")
         violations = []
         seen = 0
         for base, dirs, files in os.walk(gleam_root):
@@ -524,15 +546,26 @@ class BClassContracts(unittest.TestCase):
                 if not name.endswith(".py"):
                     continue
                 path = os.path.join(base, name)
+                rel = os.path.relpath(path, gleam_root)
+                if rel in allowed:
+                    continue
                 with open(path, encoding="utf-8") as fh:
                     text = fh.read()
                 seen += 1
-                if "signal." in text:
-                    violations.append(
-                        os.path.relpath(path, gleam_root))
+                if installer.search(text):
+                    violations.append(rel)
         # sanity: the walk really covered the package sources
         self.assertGreater(seen, 30)
         self.assertEqual(violations, [])
+        # The allowlisted module must still be exactly the handler
+        # surface it is exempted for (two installs, no more).
+        with open(os.path.join(gleam_root, "entries", "serve.py"),
+                  encoding="utf-8") as fh:
+            serve_source = fh.read()
+        self.assertEqual(
+            serve_source.count("signal.signal("), 2,
+            "serve.py is allowlisted for exactly its SIGINT/SIGTERM "
+            "handler pair")
 
     def test_broken_pipe_documented_behavior_no_traceback(self):
         """Documented behavior: ``python -m gleam.entries.help``

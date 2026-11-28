@@ -6,7 +6,7 @@ directions: a missing key or an extra key both fail. The table holds
 61 keys in six groups: 6 shared + 8 udd policy + 10 bts policy +
 4 repology policy + 32 investigate + 1 check.
 
-Also pins the eight modules' CLI flag surfaces, the object reuse of
+Also pins the nine modules' CLI flag surfaces, the object reuse of
 udd query specs by investigate, the budget defaults and hard ranges,
 and the rule that action switches never gain env keys.
 """
@@ -284,7 +284,7 @@ class BudgetDefaultsAndRangesTest(unittest.TestCase):
 
 
 class ModuleFlagSurfaceTest(unittest.TestCase):
-    """The eight modules' flag surfaces."""
+    """The nine modules' flag surfaces."""
 
     def setUp(self):
         self.flags = {
@@ -292,7 +292,7 @@ class ModuleFlagSurfaceTest(unittest.TestCase):
             for module, params in MODULE_SPECS.items()
         }
 
-    def test_module_registry_is_the_eight_entries(self):
+    def test_module_registry_is_the_nine_entries(self):
         self.assertEqual(set(MODULE_SPECS), set(MODULES))
 
     def test_udd_flags(self):
@@ -324,6 +324,14 @@ class ModuleFlagSurfaceTest(unittest.TestCase):
             "--start", "--stop", "--validate", "--image", "--name",
             "--port", "--bind", "--pull", "--search-base", "--json",
             "--verbose", "--env-file",
+        })
+
+    def test_serve_flags(self):
+        # No env keys and deliberately no --env-file: serve reads
+        # nothing from .env; --stop/--status are terminal actions.
+        self.assertEqual(self.flags["serve"], {
+            "--stop", "--status", "--bind", "--port", "--store",
+            "--json", "--verbose",
         })
 
     def test_investigate_uses_fetch_prefixed_flags(self):
@@ -402,6 +410,7 @@ class SpecReuseAndBoundariesTest(unittest.TestCase):
         self.assertEqual(env_keys_of("bts"), {"GLEAM_BTS_SOURCE"})
         self.assertEqual(env_keys_of("check"), {"GLEAM_CHECK_STORE"})
         self.assertEqual(env_keys_of("searxng"), {"GLEAM_SEARCH_BASE"})
+        self.assertEqual(env_keys_of("serve"), set())
         self.assertEqual(env_keys_of("repology"), REPOLOGY_POLICY_KEYS)
         self.assertEqual(env_keys_of("help"), set())
         self.assertEqual(env_keys_of("version"), set())

@@ -1,4 +1,4 @@
-"""Declarative FlagSpec/ConfigSpec data for the eight entry modules.
+"""Declarative FlagSpec/ConfigSpec data for the nine entry modules.
 
 Three layers are expressed here:
 
@@ -68,12 +68,13 @@ __all__ = [
     "SOURCE_NAME_MAX",
 ]
 
-#: The eight entry modules in canonical order (``repology`` follows
+#: The nine entry modules in canonical order (``repology`` follows
 #: ``bts`` so the source modules stay grouped; ``searxng`` — the
-#: deployment manager for the shared search backend — precedes the
+#: deployment manager for the shared search backend — and ``serve``
+#: — the scheduling daemon with its read-only panel — precede the
 #: informational pair).
 MODULES = ("udd", "bts", "repology", "check", "investigate", "searxng",
-           "help", "version")
+           "serve", "help", "version")
 
 _KINDS = ("str", "int", "float", "url", "choice", "source_name", "bug_id", "bool")
 
@@ -529,6 +530,10 @@ _INVESTIGATE_PARAMS: tuple[ParamSpec, ...] = _UDD_QUERY_PARAMS + (
     ParamSpec("max_report_repairs", "int", flag="--max-report-repairs",
               default=2, minimum=0,
               help="bounded final-report repair attempts"),
+    ParamSpec("origin", "str", flag="--origin",
+              help="provenance free text recorded verbatim as the "
+                   "top-level origin key in run.json; CLI/function-arg "
+                   "only"),
     ParamSpec("no_search_web", "bool", flag="--no-search-web",
               default=False, boolean=True,
               help="disable the search_web tool"),
@@ -579,6 +584,31 @@ _SEARXNG_PARAMS: tuple[ParamSpec, ...] = (
     _ENV_FILE_PARAM,
 )
 
+# serve flag surface: the scheduling daemon + read-only panel. Like
+# searxng's deployment fields, every field is CLI/function-arg only
+# (no serve env key exists); there is deliberately NO --env-file —
+# serve reads nothing from .env. --stop and --status are terminal
+# actions handled by the entry (combining rules live there).
+_SERVE_PARAMS: tuple[ParamSpec, ...] = (
+    ParamSpec("stop", "bool", flag="--stop", default=False,
+              boolean=True,
+              help="stop the serve process recorded for this store "
+                   "(combines only with --store)"),
+    ParamSpec("status", "bool", flag="--status", default=False,
+              boolean=True,
+              help="report whether serve is running for this store "
+                   "(exit 0 running, 1 not running)"),
+    ParamSpec("bind", "str", flag="--bind", default="127.0.0.1",
+              help="address to bind the panel to"),
+    ParamSpec("port", "int", flag="--port", default=8090,
+              minimum=1, maximum=65535,
+              help="port to serve the panel on (1..65535)"),
+    ParamSpec("store", "str", flag="--store", default="runs",
+              help="evidence store root to schedule over and serve"),
+    _JSON_PARAM,
+    _VERBOSE_PARAM,
+)
+
 # help/version pure subcommands.
 _HELP_PARAMS: tuple[ParamSpec, ...] = (
     ParamSpec("target_module", "choice", positional=True,
@@ -588,7 +618,7 @@ _HELP_PARAMS: tuple[ParamSpec, ...] = (
 
 _VERSION_PARAMS: tuple[ParamSpec, ...] = ()
 
-#: Flag/Config surfaces of the eight entry modules.
+#: Flag/Config surfaces of the nine entry modules.
 MODULE_SPECS: Mapping[str, tuple[ParamSpec, ...]] = {
     "udd": _UDD_PARAMS,
     "bts": _BTS_PARAMS,
@@ -596,6 +626,7 @@ MODULE_SPECS: Mapping[str, tuple[ParamSpec, ...]] = {
     "check": _CHECK_PARAMS,
     "investigate": _INVESTIGATE_PARAMS,
     "searxng": _SEARXNG_PARAMS,
+    "serve": _SERVE_PARAMS,
     "help": _HELP_PARAMS,
     "version": _VERSION_PARAMS,
 }

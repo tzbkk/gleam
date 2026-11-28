@@ -6,13 +6,13 @@ Gleam is Debian QA evidence-investigation infrastructure. It collects verifiable
 
 ## Quick start
 
-The CLI has eight modules: `udd`, `bts`, `repology`, `check`, `investigate`, `searxng`, `help`, and `version`. Install the Python dependencies (trafilatura for HTML body text, markdown-it-py for README markdown, verbatimeter for quote verification, pg8000 for the UDD database connection; everything else is the standard library), then try the offline commands:
+The CLI has nine modules: `udd`, `bts`, `repology`, `check`, `investigate`, `searxng`, `serve`, `help`, and `version`. Install the Python dependencies (trafilatura for HTML body text, markdown-it-py for README markdown, verbatimeter for quote verification, pg8000 for the UDD database connection; everything else is the standard library), then try the offline commands:
 
 ```bash
 cd /path/to/gleam
 uv venv .venv && uv pip install -r requirements.txt    # or: uv sync
 
-python -m gleam help                    # one-page overview of all eight modules
+python -m gleam help                    # one-page overview of all nine modules
 python -m gleam help investigate        # one module's self-contained help
 python -m gleam version                 # print the gleam version
 python -m gleam udd --list-datasets     # the 18-dataset catalog, no database contact
@@ -35,7 +35,7 @@ python -m gleam investigate --package wizznic --store runs \
 
 `investigate` rejects startup without a model name and endpoint (exit 2) before it creates any run directory.
 
-## The eight modules
+## The nine modules
 
 ### udd
 
@@ -69,6 +69,7 @@ Flags, grouped:
 - Budgets: `--max-rounds` (default 48, cap 64), `--max-tool-calls` (default 48, cap 512; `finish_investigation` is never counted), `--max-http-requests` (default 52, one shared budget for fetch, robots, search reservations, BTS requests, GitHub client usage, and Repology requests), `--max-body-chars` (default 40000), `--max-links` (default 120), `--max-context-chars` (default 320000; overflow halves the longest tool results inside a legal JSON envelope with double disclosure), `--udd-max-calls` (default 6, cap 50), `--udd-max-rows` (default 200, cap 2000), `--repology-max-requests` (default 6, per-run cap), `--repology-min-interval` (default 1.1s; API terms require <=1 req/s), `--repology-timeout` (default 15s), `--max-report-repairs` (default 2).
 - Fetch policy: `--fetch-max-bytes` (default 300000), `--fetch-timeout` (default 15s), `--fetch-max-redirects` (default 3), `--fetch-min-interval` (default 1s per host), `--robots-exempt-file` (default `robots-exempt.txt` relative to the working directory; the operator-owned robots.txt exemption hostname list, `GLEAM_ROBOTS_EXEMPT_FILE`).
 - Tool toggles: `--no-search-web`, `--no-github`, `--no-bts`, `--no-udd` (fetching stays disabled, the dataset catalog stays available), `--no-repology`.
+- Provenance: `--origin TEXT` (free text recorded verbatim as the top-level `origin` key in run.json; absent flag = no origin key).
 - Output: `--json`, `--verbose`, `--env-file PATH`.
 
 ### searxng
@@ -81,9 +82,17 @@ Flags: `--image REF` (default `searxng/searxng:latest`), `--name NAME` (default 
 |---|---|
 | `--validate` | Side-effect-free end-to-end probe: docker availability, the gleam-named container, its healthz endpoint, and one real search query through the same client investigate uses. PASS exits 0; FAIL and BLOCKER exit 1. It never starts anything. |
 | `--start` | Pre-validates first: an already-valid deployment is reused as-is (exit 0, no bring-up at all). Otherwise it brings the configured image up, pulling only when the image is missing (`--pull` forces an update) and refusing any image or same-named container that does not verify as SearXNG, then must pass the same probe before it reports success. |
-| `--stop` | Stops and removes only the gleam-named container: an absent container is a success no-op, an unreachable docker daemon is a failure (never a silent no-op), and a present container is stopped gracefully then removed, never force-removed. Unrelated containers are untouched. |
+| `--stop` | Stops and removes only the gleam-named container: an absent container is a success no-op, an unreachable docker daemon is a failure (never a silent no-op), and a present container is stopped gracefully then removed together with its anonymous volumes, never force-removed. Unrelated containers are untouched. |
 
 Deployment shape: the official `docker.io/searxng/searxng` image, bound to `127.0.0.1:8888` by default, no host networking, no privileged mode, no docker socket mounted. The shipped `searxng-settings.yml` (package data under `src/gleam/data/`, mounted read-only at bring-up) enables the JSON format and disables the limiter for local-only use; its loopback-only `secret_key` is a deliberate public constant, replaced only if you ever expose the service beyond loopback.
+
+### serve
+
+Run scheduled `investigate`/`check` tasks from an operator-authored task registry (`<store>/gleam-sigma.tasks.json`, see [docs/serve.md](docs/serve.md)) and serve `gleam sigma`, a read-only live HTML panel of the evidence store with an inline stylesheet and one inline SSE client script at `http://127.0.0.1:8090` (Runs · Tasks · Packages tabs, Runs first at `/`; an andon strip with running/failed-today/queued counts and a freshness stamp on every page; GitHub-Actions-style run pages with streaming logs; run → file view drilldowns; GET only). The panel watches the store server-side and pushes deltas over Server-Sent Events, so running runs pulse, logs stream, and changes announce themselves without refreshing. Tasks run one at a time, most-overdue-first, on fixed intervals measured from each run's completion; a failed run consumes its slot, and missed time after downtime catches up. The command stays in the foreground: stop it with Ctrl-C/SIGTERM or `gleam serve --stop`; backgrounding belongs to nohup/tmux/systemd (there is deliberately no `--start`).
+
+Flags: `--store DIR` (default `runs`), `--bind ADDRESS` (default `127.0.0.1`), `--port N` (default 8090, 1..65535), `--json`, `--verbose`. The action flags combine only with `--store` (and `--verbose`): `--stop` sends SIGTERM to the serve process recorded in the store's pid file and waits for a graceful exit (a missing, stale, or foreign pid file is a success no-op that also removes the file), `--status` prints `running pid N on BIND:PORT (store: S)` or `not running`. Serve defines no `.env` key and reads nothing from `.env`.
+
+Exit codes: 2 for usage, registry, or state validation errors (stderr diagnostic, no Result); 0 for a clean stop (the shutdown `serve-stopped` Result reports uptime, cycles run/completed, HTTP requests, and force-killed children) and for both actions' success paths; 1 for a bind failure, a `--status` "not running", or a `--stop` that could not stop in time; 130/143 when a second Ctrl-C/SIGTERM during shutdown forces an immediate kill. Serve writes only flat store-root scheduler files (`gleam-sigma.state.json`, `gleam-sigma.pid`); run evidence still lands only in per-run directories, so `gleam check` on a served store behaves exactly as before.
 
 ### help
 
@@ -100,5 +109,6 @@ Print one version line. The single source of truth is `pyproject.toml`; the inst
 - [Configuration (.env)](docs/configuration.md)
 - [Security boundaries](docs/security-boundaries.md)
 - [Evidence store](docs/evidence-store.md)
+- [Serve (scheduler + panel)](docs/serve.md)
 - [Investigation stack (SearXNG)](docs/investigation-stack-searxng.md)
 - [Release process](docs/release.md)

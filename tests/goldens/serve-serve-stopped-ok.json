@@ -1,0 +1,1 @@
+{"schema_version": 1, "status": "ok", "kind": "serve-stopped", "data": {"bind": "127.0.0.1", "port": 8090, "store": "golden-serve-store", "uptime_s": 5.0, "tasks_executed": 0, "cycles_completed": 0, "http_requests": 3, "child_forced_kill": 0}, "errors": [], "diagnostics": [], "warnings": []}

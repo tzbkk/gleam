@@ -24,7 +24,9 @@ of the investigate entry -- the run-directory stamp/uuid inside
 ``gleam.core.storage.runstore`` (patched at that module boundary) and
 the entry's ``utc_now`` (feeds observation records, hence observation
 content-hash ids). udd/bts/check Results are deterministic by
-construction (advisory adapter meta never enters ``to_data()``).
+construction (advisory adapter meta never enters ``to_data()``); the
+serve golden freezes its wall clock through the faked-internal-chain
+fixture (fake panel server + fake scheduler + immediate stop).
 
 help/version are deliberately ABSENT from the goldens: they are
 informational stdout-only shells with no Result, no ``run``/JSON
@@ -47,10 +49,12 @@ from unittest.mock import Mock, patch
 
 from gleam.core.result import DiagnosticItem, GOLDEN_FIELD_ORDER
 from gleam.entries import investigate as inv_entry
+from gleam.entries import serve as serve_entry
 from gleam.entries.bts import KIND_BUG_RESULT
 from gleam.entries.check import KIND_STORE_ERROR, KIND_STORE_INCOMPLETE
 from gleam.entries.check import KIND_STORE_VALID
 from gleam.entries.investigate import KIND_COMPLETED, KIND_NO_FINAL_REPORT
+from gleam.entries.serve import KIND_SERVE_STOPPED
 from gleam.entries.udd import KIND_LIST_DATASETS, KIND_QUERY_RESULT
 from gleam.entries.repology import KIND_REPOLOGY_RESULT
 from gleam.entries import bts as bts_entry
@@ -71,6 +75,7 @@ from tests.test_entry_investigate import (
     tool_call_turn,
     udd_patch,
 )
+from tests.test_entry_serve import faked_serve_run
 from tests.test_entry_udd import fake_udd_result
 from tests.test_entry_repology import fake_repology_result
 
@@ -108,6 +113,13 @@ INVESTIGATE_DATA_FIELDS = {
     "final_report", "final_report_validation", "fallback_final_prose",
     "fact_citation_index", "context_truncations", "errors",
 }
+#: serve Result data field ORDER (ordered, not a set; the shutdown
+#: summary of a serve that ran zero cycles and served three
+#: requests — counters and uptime come from the faked seams).
+SERVE_DATA_FIELDS = [
+    "bind", "port", "store", "uptime_s", "tasks_executed",
+    "cycles_completed", "http_requests", "child_forced_kill",
+]
 
 #: Fixed store/run identifiers so check/investigate data echoes are
 #: reproducible byte-for-byte.
@@ -344,6 +356,26 @@ def build_investigate_no_final_report():
                 model_base="http://127.0.0.1:1", model="q")
 
 
+def build_serve_stopped_ok():
+    """(ok, serve-stopped): the REAL serve run() through the faked
+    internal chain (a live serve would block on its loop forever):
+    a one-task registry loads, the panel server and scheduler are
+    faked to an immediate graceful stop, and the frozen clock pins
+    uptime_s. The store carries a real check task so the registry
+    path is exercised; the fake scheduler runs no cycle."""
+
+    with _tmp_cwd():
+        store = "golden-serve-store"
+        os.makedirs(store)
+        with open(os.path.join(store, "gleam-sigma.tasks.json"), "w",
+                  encoding="utf-8") as fh:
+            json.dump({"tasks": [{"name": "store-check",
+                                  "type": "check", "interval_s": 60,
+                                  "params": {}}]}, fh)
+        with faked_serve_run(http_requests=3, uptime_s=5.0):
+            return serve_entry.run(argv=["--store", store])
+
+
 #: The pinned golden registry: one entry per serialized combo.
 GOLDEN_CASES = [
     {
@@ -435,6 +467,12 @@ GOLDEN_CASES = [
         "build": build_investigate_no_final_report,
         "data_fields": INVESTIGATE_DATA_FIELDS, "ordered_data": False,
     },
+    {
+        "name": "serve-serve-stopped-ok",
+        "module": "serve", "status": "ok", "kind": KIND_SERVE_STOPPED,
+        "build": build_serve_stopped_ok,
+        "data_fields": SERVE_DATA_FIELDS, "ordered_data": True,
+    },
 ]
 
 GOLDEN_NAMES = tuple(case["name"] for case in GOLDEN_CASES)
@@ -523,6 +561,8 @@ class GoldenRegistryTests(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertEqual(build_check_storage_error().to_json(),
                          build_check_storage_error().to_json())
+        self.assertEqual(build_serve_stopped_ok().to_json(),
+                         build_serve_stopped_ok().to_json())
 
     def test_help_and_version_have_no_json_result_surface(self):
         """help/version emit stdout text only -- there is no Result and

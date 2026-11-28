@@ -38,16 +38,20 @@ Guard chain, in order -- every step refuses before the next runs:
    name=^/<name>$`` (plus an exact-name line comparison, because the
    filter is a regex); an existing container under the requested
    name must run a verified SearXNG image or nothing is touched.
-6. **Existing-container reuse**: a verified container whose host
-   binding (``docker port <name> 8080``, first line) matches the
-   configured bind/port is reused -- ``docker start``ed when
-   stopped, left alone when running; any binding mismatch (including
-   no binding) is refused.
+6. **Existing-container reuse**: a verified container whose
+   configured host binding (``HostConfig.PortBindings``, read with
+   ``docker container inspect``; ``docker port`` reports nothing for
+   a stopped container) matches the configured bind/port is reused
+   -- ``docker start``ed when stopped, left alone when running; any
+   binding mismatch (including no binding) is refused.
 7. **Port pre-check**: with the name free, the bind target is probed
    by ``socket.bind((bind, port))`` then close -- never listened, so
    no TIME_WAIT is left; equivalent-or-stricter than the shell's
    ``/dev/tcp`` connect probe on every OS (any holder of the port
-   blocks the bind, even one that refuses connections).
+   blocks the bind, even one that refuses connections). On POSIX the
+   probe socket sets ``SO_REUSEADDR`` as a real server does, so
+   TIME_WAIT connections left by clients of the previous instance
+   do not read as a holder.
 8. **Bring-up**: ``docker run -d`` with the script's exact argv
    shape -- name, ``--publish bind:port:8080``, ``FORCE_OWNERSHIP=
    false``, the read-only settings.yml mount when a path is given,
@@ -61,8 +65,8 @@ Guard chain, in order -- every step refuses before the next runs:
 
 ``tear_down`` ports stop.sh: absent -> idempotent no-op; a foreign
 same-named container is refused untouched; otherwise a graceful
-``docker stop`` (only when running) then ``docker rm`` -- never
-``docker rm -f``.
+``docker stop`` (only when running) then ``docker rm -v`` -- the
+container's anonymous volumes go with it -- never ``docker rm -f``.
 
 Offline test seams (module attributes, like the pgdriver pattern):
 ``shutil`` (which), ``subprocess`` (run), ``socket`` (bind probe),
@@ -77,6 +81,7 @@ from __future__ import annotations
 
 import errno
 import fnmatch
+import json
 import os
 import shutil
 import socket
@@ -84,7 +89,7 @@ import subprocess
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Final
 
 from gleam.core.result import DiagnosticItem, UsageError
 from gleam.core.verbose import _quiet
@@ -100,6 +105,7 @@ __all__ = [
     "CODE_PORT_IN_USE",
     "CODE_PORT_UNBINDABLE",
     "CODE_READINESS_TIMEOUT",
+    "BINDINGS_TEMPLATE",
     "BringUpSuccess",
     "ContainerState",
     "CONTAINER_PORT",
@@ -151,6 +157,10 @@ MARKERS_TEMPLATE = (
     '{{index .Config.Labels "org.opencontainers.image.description"}}\t'
     '{{join .Config.Env " "}}\t'
     '{{join .Config.Entrypoint " "}}')
+
+#: ``docker container inspect`` template for guard 6: the configured
+#: host bindings, present whether the container is running or stopped.
+BINDINGS_TEMPLATE: Final = "{{json .HostConfig.PortBindings}}"
 
 SEARXNG_SOURCE_LABEL = "https://github.com/searxng/searxng"
 SEARXNG_TITLE_LABEL = "SearXNG"
@@ -502,17 +512,29 @@ def _container_bindings(docker_path: str, name: str,
                         verbose: Callable[[str], None] = _quiet
                         ) -> tuple[tuple[str, ...] | None,
                                    GuardFailure | None]:
-    """All host bindings for the fixed container port (``docker port``
-    ``name`` 8080); the script reads the first line and tolerates
-    failure as no-binding."""
-    res = _run(docker_path, ("port", name, str(CONTAINER_PORT)),
+    """Host bindings for the fixed container port as ``host:port``
+    strings, from the configured ``HostConfig.PortBindings``: the
+    configuration is there while the container is stopped, where
+    ``docker port`` has nothing to report. An unset host address (all
+    interfaces) is spelled ``0.0.0.0`` as ``docker port`` spells it."""
+    res = _run(docker_path, ("container", "inspect", "-f",
+                             BINDINGS_TEMPLATE, name),
                 policy.probe_timeout_s, verbose)
     if isinstance(res, GuardFailure):
         return None, res
     if res.exit_code != 0:
-        return (), None
-    lines = tuple(ln.strip() for ln in res.stdout.splitlines() if ln.strip())
-    return lines, None
+        return None, _command_failed("container inspect", res, name)
+    try:
+        ports = json.loads(res.stdout) or {}
+    except ValueError as exc:
+        return None, GuardFailure(
+            CODE_DOCKER_COMMAND_FAILED,
+            f"docker container inspect returned malformed port "
+            f"bindings for {name}: {exc}",
+            details={"container": name})
+    return tuple(
+        f"{binding['HostIp'] or '0.0.0.0'}:{binding['HostPort']}"
+        for binding in ports.get(f"{CONTAINER_PORT}/tcp", ())), None
 
 
 def probe_container(name: str, policy: LifecyclePolicy | None = None,
@@ -559,7 +581,10 @@ def port_is_free(bind: str, port: int) -> GuardFailure | None:
     """Guard 7: bind the target then close (never listened, so no
     TIME_WAIT is left). Any holder of the port -- even one refusing
     connections -- blocks the bind, which is equivalent-or-stricter
-    than the shell's connect probe on every OS."""
+    than the shell's connect probe on every OS. On POSIX the probe
+    binds with ``SO_REUSEADDR`` like any real server: connections
+    the previous instance served sit in TIME_WAIT for a minute after
+    ``--stop`` and are not a holder."""
     infos = None
     try:
         infos = socket.getaddrinfo(bind, port, type=socket.SOCK_STREAM)
@@ -577,6 +602,10 @@ def port_is_free(bind: str, port: int) -> GuardFailure | None:
     sock = None
     try:
         sock = socket.socket(family, socket.SOCK_STREAM)
+        if os.name != "nt":
+            # Windows gives SO_REUSEADDR a different meaning (two
+            # listeners may share a port), which would blind the probe.
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind((bind, port))
     except OSError as exc:
         if exc.errno == errno.EADDRINUSE:
@@ -769,8 +798,9 @@ def tear_down(name: str, policy: LifecyclePolicy | None = None,
               ) -> TearDownOutcome | GuardFailure:
     """stop.sh port: absent -> idempotent no-op; foreign same-named
     container -> refusal, untouched; else graceful stop (only when
-    running) then rm -- never ``docker rm -f``. ``verbose`` (default
-    quiet) narrates the docker calls and the no-op outcome."""
+    running) then ``docker rm -v`` (anonymous volumes go with the
+    container) -- never ``docker rm -f``. ``verbose`` (default quiet)
+    narrates the docker calls and the no-op outcome."""
     if not isinstance(name, str) or not name.strip():
         raise UsageError(f"name must be a non-empty string; got {name!r}")
     policy = policy or LifecyclePolicy()
@@ -808,7 +838,7 @@ def tear_down(name: str, policy: LifecyclePolicy | None = None,
             return res
         if res.exit_code != 0:
             return _command_failed("stop", res, name)
-    res = _run(docker, ("rm", name), policy.stop_timeout_s, verbose)
+    res = _run(docker, ("rm", "-v", name), policy.stop_timeout_s, verbose)
     if isinstance(res, GuardFailure):
         return res
     if res.exit_code != 0:

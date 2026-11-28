@@ -23,6 +23,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from gleam.core.sources.searxng.lifecycle import (
+    BINDINGS_TEMPLATE,
     MARKERS_TEMPLATE,
     SearxngTarget,
     build_run_argv,
@@ -86,7 +87,7 @@ def validate_pass_messages():
         "-> exit 0",
         f"$ docker container inspect -f {{{{.State.Status}}}} {NAME}",
         "-> exit 0",
-        f"$ docker port {NAME} 8080",
+        f"$ docker container inspect -f {BINDINGS_TEMPLATE} {NAME}",
         "-> exit 0",
         f"$ docker image inspect --format {MARKERS_TEMPLATE} {IMG_ID}",
         "-> exit 0",
@@ -256,7 +257,7 @@ class TearDownTranscriptTests(VerboseTestCase):
             "-> exit 0",
             f"$ docker stop {NAME}",
             "-> exit 0",
-            f"$ docker rm {NAME}",
+            f"$ docker rm -v {NAME}",
             "-> exit 0",
         ]))
 
@@ -327,7 +328,7 @@ class EntrySmokeTests(unittest.TestCase):
         self.assertEqual(code, 0)
         lines = err.splitlines()
         stop_line = STAMP + f"$ docker stop {NAME}"
-        rm_line = STAMP + f"$ docker rm {NAME}"
+        rm_line = STAMP + f"$ docker rm -v {NAME}"
         self.assertIn(stop_line, lines)
         self.assertIn(rm_line, lines)
         self.assertLess(lines.index(stop_line), lines.index(rm_line))
