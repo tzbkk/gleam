@@ -1,66 +1,128 @@
 # Serve: declarative scheduler + read-only panel
 
-`gleam serve` is a single-process, pure-standard-library daemon that (1) reads an operator-authored task registry, (2) runs `investigate`/`check` tasks on fixed intervals via child processes (`python -m gleam ...`), one at a time, most-overdue-first, and (3) serves `gleam sigma`, a read-only HTTP panel of the evidence store. It stays in the foreground; lifecycle is signals plus `--stop`/`--status` action flags backed by a pid file.
+`gleam serve` is a single-process daemon that (1) loads the task files named with `--task`, (2) runs each task's steps on a clock-aligned period via child processes (`python -m gleam ...`), one task at a time, most-overdue-first, and (3) serves `gleam sigma`, a read-only HTTP panel of the evidence store. It stays in the foreground; lifecycle is signals plus `--stop`/`--status` action flags backed by a pid file.
 
-## The task registry: `<store>/gleam-sigma.tasks.json`
+## The command
 
-You author this file; serve validates it strictly at startup (every problem is a usage error: exit 2, stderr diagnostic, nothing runs).
-
-Shape:
-
-```json
-{
-  "tasks": [
-    {
-      "name": "daily-archaeology",
-      "type": "investigate",
-      "enabled": true,
-      "interval_s": 21600,
-      "timeout_s": 7200,
-      "params": {
-        "packages_file": "lists/core.txt",
-        "model": "my-model",
-        "model_base": "http://127.0.0.1:8000/v1"
-      }
-    },
-    {
-      "name": "store-check",
-      "type": "check",
-      "interval_s": 3600,
-      "params": {}
-    }
-  ]
-}
+```bash
+python -m gleam serve --task FILE [--task FILE ...]
 ```
 
-Field rules:
+At least one `--task` is required. Each names a YAML task file; the task's name is the file name without `.yml`/`.yaml`, a lowercase slug. Serve validates every task file strictly when it starts (every problem is a usage error: exit 2, stderr diagnostic, nothing runs). Task files live with your code, outside the evidence store; only the scheduler's history and the tasks' variables stay in the store.
 
-- Top level: an object with exactly one key `tasks` (a list; an empty list is a valid idle serve). Any other top-level key is refused.
-- `name`: lowercase slug matching `^[a-z0-9][a-z0-9-]{0,63}$`, unique across the file.
-- `type`: `"investigate"` or `"check"`.
-- `enabled`: boolean, default `true`. Disabled tasks are rendered on the panel but never scheduled; delete or disable a task by editing this file (there is no UI write, ever).
-- `interval_s`: required integer, 60..2147483647.
-- `timeout_s`: optional integer, 60..86400, default 3600. A child that exceeds it is killed (process group) and recorded as `"timeout"`; the next package of the cycle still runs.
-- `params` (investigate): exactly one of `package` (a single package name) or `packages_file` (see below), plus `model` and `model_base` (presence checked at load; their values are the child's job to validate). Every other key must be a real `investigate` flag (the allowlist is computed from investigate's own flag table, so new investigate flags become task params automatically). The serve-owned keys are refused: `store`, `json`, `verbose`, `env_file`, `origin`, and `packages_file` never reaches the child as a flag (serve resolves the list and passes `--package` itself). `origin` is refused because serve always injects its own `serve/<task>/<package>` provenance into every scheduled run's `run.json`.
-- `params` (check): must be `{}` — serve passes its own `--store`.
-- Unknown fields inside a task entry are refused.
+Flags: `--store DIR` (default `runs`), `--kill-after D` (default `1h`; a child that runs longer is killed), `--bind ADDRESS` (default `127.0.0.1`), `--port N` (default 8090, 1..65535), `--json`, `--verbose`. `--stop` and `--status` combine only with `--store` (and `--verbose`); see Running in the background. A typical run:
 
-Load-time validation checks shape, presence, and the allowlist only. Value semantics (URL shapes, numeric ranges inside `params`) belong to the child entry: a bad value surfaces later as a failed cycle, never as a load error.
+```bash
+python -m gleam serve --task store-check.yml --task ncdu.yml --store runs
+python -m gleam serve --status --store runs
+python -m gleam serve --stop --store runs
+```
 
-## Package list files
+A duration is a number followed by one unit among `s`, `m`, `h`, `d`, `w`: `90m`, `1h`, `2d`. `every` must be at least 60 s.
 
-A `packages_file` value is relative to the store root (or absolute) and must resolve inside it — `../` and symlink escapes are refused, and the file must exist at serve startup (typo guard). It is re-read at every cycle start, so edits take effect without restarting serve. Format: one package name per line; `#` starts a comment; blank lines are ignored. Zero packages means a successful no-op cycle.
+## Task files
+
+The top-level keys of a task file:
+
+- `every`: required, a duration (at least 60 s). The task runs once per period, aligned to clock boundaries (see Scheduling semantics).
+- `enabled`: optional boolean, default `true`. A disabled task is shown on the panel but never scheduled; enable or disable a task by editing its file (there is no UI write, ever).
+- `pre-run`: optional Starlark statements that open every cycle (see Variables and snippets).
+- `run`: required, a non-empty list of steps.
+
+A step is a mapping whose single module key is one of `udd`, `bts`, `repology`, `check`, `investigate`, `searxng`; its value is the parameter mapping, and an optional `post-run` key holds Starlark statements:
+
+```yaml
+run:
+  - searxng:
+      start: true
+  - investigate:
+      package: ncdu
+```
+
+Parameter keys are the module's flag names in underscore form, as listed in that module's section of the README: `package`, `model`, `model_base`, `no_bts`, `max_rounds` or `datasets` for `investigate`, `start` for `searxng`, and so on; `check` takes no parameter except the optional `run` (`check: {}` validates the whole store). A value is either plain YAML, validated when the task file is loaded with the same rules as the CLI flag (names, types, ranges), or `!starlark <expression>`, a Starlark expression evaluated over the task's variables right before the step runs. A plain YAML list belongs to a repeatable flag such as `datasets` and is never expanded into several runs.
+
+Refused in a task file: `json`, `verbose` and `env_file` for every module; `store` for `check` and `investigate`; `origin` and `model_api_key` for `investigate`. Serve injects `--json` for every child, `--store` for `check` and `investigate`, and its own provenance for `investigate` with `--origin serve/<task>/<step>[/<item>]` (`<step>` is the step's position in `run`, counted from 1; `<item>` is the element when the step ran once per element). The model API key is refused as well: a child reads it from `.env` the way any manual run does, never from the task file. A parameter that has no CLI flag (an env-only setting) cannot be set in a task file either.
+
+Files are read with PyYAML: plain YAML mappings with comments and quoted or unquoted scalars, plus the one custom tag `!starlark`. Write booleans as `true`/`false`, and quote a value that merely looks like a boolean or a number (`"no"`, `"0711"`) when you mean it literally.
+
+## Variables and snippets
+
+Each task owns a set of variables. They are JSON data stored per task in `<store>/gleam-sigma.state.json`; they survive restarts, and deleting the file resets them.
+
+`pre-run` runs at the start of every cycle. Each of its top-level assignments declares a variable and gives its initial value for the cycle. `var("name", default)` returns the stored value when there is one and the default otherwise: use it for a variable that must survive the cycle (`seen = var("seen", [])`), and assign directly for a per-cycle value (`packages = ["ncdu", "wizznic"]`).
+
+Snippets read variables as read-only values. Change one by assigning a new value (`seen = seen + [item]`); in-place mutation such as `.append` is an error. A snippet's assignments take effect, and are saved, only when the whole snippet succeeds: a failing snippet changes nothing.
+
+`post-run` may only assign variables declared by `pre-run`. A misspelled name fails the cycle instead of creating a stray variable.
+
+The Starlark dialect: no `while`, no recursion, no `**`, no f-strings (use `%`), no `set()` over strings (use lists and `in`), no function definitions at the top level. Loop variables of a `for` are not variables. `print()` goes to serve's stderr. Each snippet is limited to 1,000,000 steps and 16 MiB; reaching a limit is a snippet failure.
+
+Syntax errors are reported when the task file is loaded (`<file>: <where>: line <N>, column <N>`). A misspelled variable name is only detected when the snippet first runs.
+
+## Examples
+
+`archaeology` investigates a fixed list of packages once, then idles:
+
+```yaml
+# tasks/archaeology.yml
+every: 1d
+pre-run: |
+  seen = var("seen", [])
+  packages = ["ncdu", "wizznic"]
+  todo = [p for p in packages if p not in seen]
+run:
+  - investigate:
+      package: !starlark todo
+      model: qwen/qwen3.5-9b
+      model_base: http://127.0.0.1:1234/v1
+      no_bts: true
+    post-run: |
+      if ok:
+          seen = seen + [item]
+```
+
+The first cycle investigates both packages: `todo` holds every package not in `seen`, the step runs once per element, and after each successful child `post-run` appends its `item` to `seen`. From then on `todo` is empty, so the step does not run and counts as success; the task stays quiet until you add a package to the list.
+
+`store-check` validates the evidence store every hour:
+
+```yaml
+# tasks/store-check.yml
+every: 1h
+run:
+  - check: {}
+```
+
+`ncdu` makes sure SearXNG is up before every investigation (`searxng --start` reuses an already-valid deployment):
+
+```yaml
+# tasks/ncdu.yml
+every: 6h
+run:
+  - searxng:
+      start: true
+  - investigate:
+      package: ncdu
+```
+
+`udd` today always needs `package` (it answers questions about one source package), so "discover packages, then investigate them" is not expressible yet. A discovery query is planned; until it exists, a package list must be written in `pre-run`, as in `archaeology`.
+
+## Steps, success and failure
+
+- Steps run in order. A step finishes all its children before the next one starts, and tasks run one at a time, most-overdue first.
+- When one `!starlark` parameter evaluates to a list, the step runs once per element with that parameter bound to the element. Two list-valued parameters in one step is a failure. An empty list means the step does not run and counts as success. A plain YAML list is never expanded: it belongs to a repeatable flag such as `datasets`.
+- `post-run` runs once after each child, whatever the outcome. It sees `result` (the child's Result envelope, the `--json` shape of [result-json.md](result-json.md), or `None` when there is none), `ok` (true when the child exited 0) and `item` (the current element, or `None`).
+- Each child is killed after `--kill-after`.
+- A child fails when it does not exit 0 (timeout, kill, crash). A step fails when a parameter fails to evaluate, two parameters expand, any child fails, or its `post-run` fails.
+- When a step fails, later steps do not run and the cycle is recorded as failed. Variables already changed are not rolled back. If `pre-run` fails, the cycle fails and nothing runs. A cycle is completed only when every step succeeded.
 
 ## Scheduling semantics
 
-- Intervals are measured from each cycle's **completion**: a task re-arms at `last_completion + interval_s`.
-- A **failed run consumes its slot**: the next attempt is a full interval later (no tight retry loop).
-- **Catch-up after downtime**: missed time is not forgotten — overdue tasks run as soon as serve is running again, most-overdue first (ties resolve to registry order).
-- **One child at a time**: the executor is strictly serial; a global invariant of at most one task subprocess at any instant.
-- A never-run task is due immediately at serve startup.
-- `interval_s` edits take effect at the next due-time computation (no restart needed).
+- `every` is aligned to clock boundaries: a task with `every: 1h` runs at each full hour.
+- A cycle still running at a boundary is not overlapped. The next run is the first boundary after it finishes, whether the cycle completed or failed, so a failed cycle is never retried early.
+- A never-run task runs at serve start.
+- Tasks run one at a time, most-overdue first, so overdue tasks catch up after downtime.
 
-The scheduler keeps its history in `<store>/gleam-sigma.state.json` (machine-owned; per-task last completion, consecutive failures, and the last 50 cycles with each child's outcome and, on failed cycles, the tail of the first failed child's output). If that file is ever corrupt, serve refuses to start and says so; deleting it resets scheduler history (tasks simply look never-run).
+The scheduler keeps its history in `<store>/gleam-sigma.state.json` (machine-owned: per task the last completion, consecutive failures, the variables, and the last 50 cycles with each child's outcome and, on failed cycles, the error that stopped the cycle). If that file is ever corrupt, serve refuses to start and says so; deleting it resets the history and the variables (tasks simply look never-run).
 
 ## The HTTP panel
 
@@ -69,9 +131,9 @@ The panel (`gleam sigma`; the command that serves it stays `gleam serve`) is rea
 | Route | What it shows |
 |---|---|
 | `GET /` | Runs landing: a pinned `running now` section for in-flight runs (live), then every run in the store, newest first, with the package name per row, capped at 200. |
-| `GET /tasks` | Tasks: one section per task (status, on/off, interval, next due / overdue, consecutive failures). |
-| `GET /tasks/{name}` | The task's packages with run counts, its registry entry, and its cycle history (failed cycles nest the captured output tail). |
-| `GET /tasks/{name}/{package}` | All runs of that package in the store — manual runs included; the `origin` line distinguishes scheduled (`serve/<task>/<package>`) from manual. |
+| `GET /tasks` | Tasks: one section per task (status, on/off, `every`, next due / overdue, consecutive failures). |
+| `GET /tasks/{name}` | The task page: its definition (`every`, `enabled`, and the steps with their parameters and snippets), its current variables, its cycle history (one row per child: step, module, item, run link, exit code, status, and the error that stopped a failed cycle), and its package sections with run counts. |
+| `GET /tasks/{name}/{package}` | All runs of that package in the store — manual runs included; the `origin` line distinguishes scheduled (`serve/<task>/<step>[/<item>]`) from manual. |
 | `GET /packages` | Packages: every package found in the store, sorted by name, each with its run count and last run (time + status). |
 | `GET /packages/{package}` | All runs of one package across every origin (manual + scheduled mixed), newest first, capped at 200. |
 | `GET /runs` | 301 redirect to `/` (the Runs index moved up to the panel root). |
@@ -79,7 +141,7 @@ The panel (`gleam sigma`; the command that serves it stays `gleam serve`) is rea
 | `GET /runs/{run_id}/file?path=REL` | A file inside that run, as plain text (jailed to the run directory; capped at 256 KB with a truncation marker). |
 | `GET /events` | The SSE live stream (`text/event-stream`): see below. |
 
-POST/PUT/DELETE/PATCH answer `405` (including on `/events`). There is no refresh button, no trigger button, and no toggle: manual runs come from the CLI (`gleam investigate ...`), enable/disable comes from editing the registry file.
+POST/PUT/DELETE/PATCH answer `405` (including on `/events`). There is no refresh button, no trigger button, and no toggle: manual runs come from the CLI (`gleam investigate ...`), enable/disable comes from the task file's `enabled` key.
 
 ### The live stream (`GET /events`)
 
@@ -92,12 +154,12 @@ Motion discipline: the only animation is a single pulse rhythm on non-terminal s
 `gleam serve` runs in the foreground. The first `SIGINT` (Ctrl-C) or `SIGTERM` walks the graceful ladder: stop the HTTP server, bring an in-flight child down its own SIGTERM → grace → SIGKILL ladder, record the interrupted cycle, save state, remove the pid file, print the shutdown Result, exit 0. A **second** signal during shutdown skips the waiting: it SIGKILLs the in-flight child immediately and exits 130 (SIGINT) / 143 (SIGTERM).
 
 - exit 0 — clean stop; the `serve-stopped` Result reports `bind`, `port`, `store`, `uptime_s`, `tasks_executed` (cycles run), `cycles_completed`, `http_requests`, and `child_forced_kill` (children ended by timeout or shutdown kills).
-- exit 2 — usage errors, or registry/state validation failures (stderr diagnostic, no Result).
+- exit 2 — usage errors, or task-file/state validation failures (stderr diagnostic, no Result).
 - exit 1 — the panel address could not be bound (one stderr line, no Result).
 - `--stop`: exit 0 when nothing was running (a missing, stale, garbage, or foreign pid file is a success no-op that also removes the file) or when the process exited within the wait window; exit 1 with a stderr escalation line if it survived.
 - `--status`: exit 0 running, 1 not running.
 
-Serve defines no `.env` key and reads nothing from `.env`; model configuration reaches children explicitly through task `params`.
+Serve defines no `.env` key and reads nothing from `.env`; model configuration reaches children explicitly through the task file's parameters.
 
 ## Running in the background
 
@@ -105,20 +167,24 @@ There is no `--start` because serve has no external runner to hand the process t
 
 ```bash
 # nohup: survive the terminal, log to a file
-nohup python -m gleam serve --store runs >serve.log 2>&1 &
+nohup python -m gleam serve --task store-check.yml --store runs >serve.log 2>&1 &
 
 # tmux: keep a pane you can watch
-tmux new-session -s gleam-serve 'python -m gleam serve --store runs'
+tmux new-session -s gleam-serve 'python -m gleam serve --task store-check.yml --store runs'
 
 # systemd (user or system unit): ExecStart wiring SIGTERM to the
 # graceful ladder; Type=exec + TimeoutStopSec >= 40 covers the stop wait
 [Unit]
 Description=gleam serve
 [Service]
-ExecStart=/usr/bin/env python -m gleam serve --store /srv/gleam/runs
+ExecStart=/usr/bin/env python -m gleam serve --task /srv/gleam/store-check.yml --store /srv/gleam/runs
 TimeoutStopSec=45
 [Install]
 WantedBy=default.target
 ```
 
 `gleam serve --stop --store <store>` sends SIGTERM and waits (35 s) for that graceful exit; `gleam serve --status --store <store>` reports the pid and address. Both combine only with `--store` (and `--verbose`).
+
+## Storage
+
+Serve writes only two files at the store root: `<store>/gleam-sigma.state.json` and `<store>/gleam-sigma.pid`. The state file holds the scheduler's history and each task's variables (see Scheduling semantics and Variables and snippets); the pid file holds the serve process's pid and is removed at clean shutdown. Run evidence still lands only in per-run directories, so `gleam check` on a served store behaves exactly as before.
