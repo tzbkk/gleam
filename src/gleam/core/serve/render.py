@@ -23,9 +23,9 @@ Layout stays native semantics —
 rows, ``details`` collapse, ``hr`` separation, ``code``/``pre``
 monospace — themed dark-first with a light scheme via
 ``prefers-color-scheme`` (the ``color-scheme`` meta stays). Status is
-ALWAYS an emoji dot+word pair (🟢 completed · 🟡 any other terminal
-status · 🔴 storage-error · ⚪ never-run / disabled): color alone
-never carries the meaning. ``html.escape(quote=True)``
+ALWAYS an emoji dot+word pair (🟢 completed or a child's ok · 🟡 any
+other terminal status · 🔴 storage-error · ⚪ never-run / disabled):
+color alone never carries the meaning. ``html.escape(quote=True)``
 is applied to EVERY interpolation (the text/plain file view is the
 one surface that never passes through here).
 
@@ -45,11 +45,20 @@ the SCRIPT block. Quiet accent while nominal; the failed cell
 breaks red, a stuck run breaks amber.
 
 Rendering notes the plan leaves open, settled here: a never-run
-enabled task's next fragment is ``due now`` (its due instant is the
-scheduler start, which the panel does not know); a task with no
-cycles renders no ``cycles`` <details> at all instead of an invented
+enabled task's next fragment is ``due now``; a task with no
+cycles renders no ``history`` <details> at all instead of an invented
 empty-state sentence; the task page title covers both the task and
-its package run-list page. The run page (U5) is a GitHub-Actions
+its package run-list page. The task page is, in order: breadcrumb,
+the definition block (period, enabled, the ``pre-run`` source in a
+``<pre>``, then ``<n>. <module>`` per step with one ``name: value``
+row per parameter — plain values as JSON text, a Starlark expression
+as ``!starlark <source>`` — and a ``post-run: yes|no`` row), the
+variables block (the snapshot's variables as sorted, indented JSON),
+the history <details> (each cycle ``status · started_at ·
+duration_s s``, its ``error``, one row per child ``step · module ·
+item · run · exit_code · status``, the failed cycle's output tail),
+then one package section per discovered package. The run page (U5)
+is a GitHub-Actions
 job page: a status banner, the run.json <dl>, then rounds listed
 vertically (done rounds collapse to a glyph + meta/duration line,
 failed rounds auto-expand with error tinting, the in-progress round
@@ -68,10 +77,11 @@ from __future__ import annotations
 import html
 import json
 import urllib.parse
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Any, Mapping, Sequence
 
-from gleam.core.serve.registry import TaskSpec
+from gleam.core.serve.model import StepSpec, TaskSpec
+from gleam.core.serve.scripts import Expr
 
 __all__ = [
     "FAVICON_HREF",
@@ -1008,9 +1018,10 @@ def _fmt(moment: datetime) -> str:
 
 
 def dot_for_status(status: str) -> str:
-    """The dot for a run.json status value (never a check's kind):
-    green iff completed, red for storage-error, yellow otherwise."""
-    if status == "completed":
+    """The dot for a status word (never a check's kind): green for a
+    run's ``completed`` or a child Result's ``ok``, red for
+    storage-error, yellow otherwise."""
+    if status in ("completed", "ok"):
         return DOT_COMPLETED
     if status == "storage-error":
         return DOT_STORAGE_ERROR
@@ -1162,18 +1173,14 @@ def _crumb(*pairs: tuple[str, str | None]) -> str:
     return '<nav class="crumbs"><p>' + " › ".join(parts) + "</p></nav>"
 
 
-def _next_fragment(task: TaskSpec,
-                   entry: Mapping[str, Any] | None,
-                   now: datetime) -> str:
-    """``next_due`` absolute UTC when in the future, ``overdue Xs``
-    when due, ``due now`` for a never-run enabled task."""
-    if entry is None or entry.get("last_completion") is None:
+def _next_fragment(due: float | None, now: datetime) -> str:
+    """``due now`` for a never-run task, ``overdue Xs`` once due,
+    else the absolute UTC due time."""
+    if due is None:
         return "due now"
-    due = parse_utc(entry["last_completion"]) + timedelta(
-        seconds=task.interval_s)
-    if now >= due:
-        return f"overdue {int((now - due).total_seconds())}s"
-    return _fmt(due)
+    if now.timestamp() >= due:
+        return f"overdue {int(now.timestamp() - due)}s"
+    return _fmt(datetime.fromtimestamp(due, tz=timezone.utc))
 
 
 def _task_pair(task: TaskSpec,
@@ -1188,27 +1195,24 @@ def _task_pair(task: TaskSpec,
 
 
 def render_dashboard(tasks: Sequence[TaskSpec],
-                      snapshot: Mapping[str, Any],
-                      live: Mapping[str, Any],
-                      store: str, now: datetime) -> str:
-    """``GET /tasks``: one <section> per task (registry order) with
-    its meta line — dot+word, on/off, humanized interval, next
-    fragment (never for disabled tasks), consecutive failures."""
-    if not tasks:
-        body = ("<p>no tasks — author " + esc("<store>")
-                + "/gleam-sigma.tasks.json (see docs/serve.md)</p>")
-        return page("tasks", live, store, now, body, tab="tasks")
-    state_tasks = snapshot.get("tasks", {})
+                     snapshot: Mapping[str, Any],
+                     live: Mapping[str, Any],
+                     store: str, now: datetime) -> str:
+    """``GET /tasks``: one <section> per task (file order) with
+    its meta line — dot+word, on/off, humanized period, next
+    fragment (``live["next_due"]``; never for disabled tasks),
+    consecutive failures; no tasks renders the bare chrome."""
     sections = []
+    state_tasks = snapshot.get("tasks", {})
     for task in tasks:
         entry = state_tasks.get(task.name)
         meta = [
             _task_pair(task, entry),
             "on" if task.enabled else "off",
-            f"every {humanize_interval(task.interval_s)}",
+            f"every {humanize_interval(task.every_s)}",
         ]
         if task.enabled:
-            meta.append(_next_fragment(task, entry, now))
+            meta.append(_next_fragment(live["next_due"][task.name], now))
         failures = entry.get("consecutive_failures", 0) if entry else 0
         meta.append(f"fails {failures}")
         sections.append(
@@ -1221,58 +1225,92 @@ def render_dashboard(tasks: Sequence[TaskSpec],
                 tab="tasks")
 
 
-def _task_entry_json(task: TaskSpec) -> str:
-    """The task's normalized registry entry (the shape tasks.json
-    authors), stable-keyed for the definition <details>."""
-    entry = {
-        "name": task.name,
-        "type": task.type,
-        "enabled": task.enabled,
-        "interval_s": task.interval_s,
-        "timeout_s": task.timeout_s,
-        "params": dict(task.params),
-    }
-    return json.dumps(entry, indent=2, ensure_ascii=False,
-                      sort_keys=True)
+def _param_row(name: str, value: Any) -> str:
+    """One ``name: value`` definition row (plain values as JSON text,
+    a Starlark expression as ``!starlark <source>``)."""
+    text = (f"!starlark {value.source}" if isinstance(value, Expr)
+            else value)
+    return f"<li><code>{esc(name)}</code>: {esc(text)}</li>"
 
 
-def _cycle_children(children: Sequence[Mapping[str, Any]]) -> str:
-    """Cycle children as run links (a run_id exists) or plain text
-    (crashed/timeout/interrupted children carry none)."""
-    rendered = []
-    for child in children:
-        label = f"{child.get('package', '-')} ({child.get('status', '?')})"
-        run_id = child.get("run_id")
-        if run_id is not None:
-            rendered.append(
-                f'<a href="{_href("runs", str(run_id))}">'
-                f"{esc(label)}</a>")
-        else:
-            rendered.append(esc(label))
-    return ", ".join(rendered)
+def _step_li(step: StepSpec, number: int) -> str:
+    """One definition step: ``<n>. <module>``, then its parameter
+    rows and the ``post-run`` row."""
+    rows = [_param_row(name, value) for name, value in step.params.items()]
+    rows.append(_param_row("post-run", "yes" if step.post_run else "no"))
+    return (f"<li>{number}. {esc(step.module)}\n<ul>\n"
+            + "\n".join(rows) + "\n</ul>\n</li>")
 
 
-def _cycles_details(entry: Mapping[str, Any] | None) -> str | None:
-    """The cycles <details> (latest-first), or None when the task has
-    no cycles yet. Failed cycles nest an output-tail <details>."""
+def _definition_section(task: TaskSpec) -> str:
+    """The task page's definition block: period, enabled, the
+    ``pre-run`` source, then every step in file order."""
+    parts = ['<section class="definition">\n<h2>definition</h2>\n'
+             f"<p>every {humanize_interval(task.every_s)} · "
+             f"enabled {'on' if task.enabled else 'off'}</p>\n"]
+    if task.pre_run is not None:
+        parts.append("<p>pre-run</p>\n<pre>"
+                     f"{esc(task.pre_run.source)}</pre>\n")
+    steps = "\n".join(_step_li(step, number)
+                      for number, step in enumerate(task.steps, 1))
+    parts.append(f"<ul>\n{steps}\n</ul>\n</section>")
+    return "".join(parts)
+
+
+def _variables_section(entry: Mapping[str, Any] | None) -> str:
+    """The task page's variables block: the snapshot's variables as
+    sorted, indented JSON (``{}`` when none)."""
+    variables = (entry.get("variables") if entry else None) or {}
+    text = json.dumps(variables, indent=2, sort_keys=True)
+    return ('<section class="variables">\n<h2>variables</h2>\n'
+            f"<pre>{esc(text)}</pre>\n</section>")
+
+
+def _child_row(child: Mapping[str, Any]) -> str:
+    """One history child row: step · module · item (``-`` when
+    none) · run id (linked when present) · exit code · dot+word
+    status."""
+    run_id = child.get("run_id")
+    exit_code = child.get("exit_code")
+    item = child.get("item")
+    cells = [
+        esc(child["step"]),
+        esc(child["module"]),
+        "-" if item is None else esc(item),
+        (f'<a href="{_href("runs", run_id)}">{esc(run_id)}</a>'
+         if run_id is not None else "-"),
+        "-" if exit_code is None else esc(exit_code),
+        status_pair(str(child["status"])),
+    ]
+    return "<li>" + " · ".join(cells) + "</li>"
+
+
+def _history_details(entry: Mapping[str, Any] | None) -> str | None:
+    """The history <details> (latest-first), or None when the task has
+    no cycles yet. Each cycle is ``status · started_at · duration_s
+    s``, its ``error`` <pre> when present, one row per child, and the
+    failed cycle's nested output-tail <details>."""
     cycles = list(entry["cycles"]) if entry else []
     if not cycles:
         return None
     items = []
     for cycle in reversed(cycles):
-        line = (
-            f"{esc(cycle.get('started_at', ''))} · "
-            f"{esc(cycle.get('duration_s', 0))}s · "
-            f"{status_pair(str(cycle.get('status', 'unknown')))} · "
-            f"{_cycle_children(cycle.get('children', ()))}"
-        )
-        item = f"<li>{line}"
-        tail = cycle.get("tail")
+        item = (f"<li>{status_pair(str(cycle['status']))}"
+                f" · {esc(cycle['started_at'])} · "
+                f"{esc(cycle['duration_s'])}s")
+        error = cycle.get("error")
+        if error:
+            item += f'\n<pre class="rerr">{esc(error)}</pre>'
+        children = cycle["children"]
+        if children:
+            rows = "\n".join(_child_row(child) for child in children)
+            item += f'\n<ul class="children">\n{rows}\n</ul>\n'
+        tail = cycle["tail"]
         if isinstance(tail, Mapping) and tail.get("text"):
             item += ("<details><summary>output tail</summary>"
                      f"<pre>{esc(tail['text'])}</pre></details>")
         items.append(item + "</li>")
-    return ('<details>\n<summary>cycles</summary>\n'
+    return ('<details>\n<summary>history</summary>\n'
             '<ul class="cycles">\n'
             + "\n".join(items) + "\n</ul>\n</details>")
 
@@ -1282,42 +1320,34 @@ def render_task(task: TaskSpec,
                 packages: Sequence[Mapping[str, Any]],
                 live: Mapping[str, Any],
                 store: str, now: datetime) -> str:
-    """``GET /tasks/{name}``: breadcrumb, a package section per
-    discovered package (store scan UNION the task's current
-    resolution), the definition <details>, the cycles <details>."""
-    parts = [_crumb(("tasks", "/tasks"), (task.name, None))]
-    if task.type == "check":
-        parts.append("<p>check runs write no evidence — see cycles</p>")
-    elif packages:
-        for package in packages:
-            section = [
-                '<section class="package">\n',
-                '<h3><a href="'
-                f'{_href("tasks", task.name, package["name"])}">'
-                f'{esc(package["name"])}</a></h3>\n',
-            ]
-            if package["runs"]:
+    """``GET /tasks/{name}``: breadcrumb, the definition block, the
+    variables block, the history <details>, then a package section
+    per discovered package (store scan UNION the task's recorded
+    items)."""
+    parts = [_crumb(("tasks", "/tasks"), (task.name, None)),
+             _definition_section(task), _variables_section(entry)]
+    history = _history_details(entry)
+    if history is not None:
+        parts.append(history)
+    for package in packages:
+        section = [
+            '<section class="package">\n',
+            '<h3><a href="'
+            f'{_href("tasks", task.name, package["name"])}">'
+            f'{esc(package["name"])}</a></h3>\n',
+        ]
+        if package["runs"]:
+            section.append(
+                f"<p>{esc(package['runs'])} runs · last "
+                f"{esc(package.get('last_started_at'))}</p>\n")
+            detail = package.get("last_status_detail")
+            if detail:
                 section.append(
-                    f"<p>{esc(package['runs'])} runs · last "
-                    f"{esc(package.get('last_started_at'))}</p>\n")
-                detail = package.get("last_status_detail")
-                if detail:
-                    section.append(
-                        f"<p>{esc(detail[:STATUS_DETAIL_CAP])}</p>\n")
-            else:
-                section.append("<p>no runs yet</p>\n")
-            section.append("</section>")
-            parts.append("".join(section))
-    else:
-        parts.append(
-            "<p>no packages — next attempt "
-            f"{_next_fragment(task, entry, now)}</p>")
-    parts.append(
-        "<details>\n<summary>definition</summary>\n"
-        f"<pre>{esc(_task_entry_json(task))}</pre>\n</details>")
-    cycles = _cycles_details(entry)
-    if cycles is not None:
-        parts.append(cycles)
+                    f"<p>{esc(detail[:STATUS_DETAIL_CAP])}</p>\n")
+        else:
+            section.append("<p>no runs yet</p>\n")
+        section.append("</section>")
+        parts.append("".join(section))
     return page(f"task {task.name}", live, store, now,
                 "\n".join(parts), tab="tasks")
 

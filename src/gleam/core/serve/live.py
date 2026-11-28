@@ -2,7 +2,8 @@
 
 The panel's live-update engine. ``status_payload``/``scan_running``
 build the andon strip payload (running / failed-today / queued /
-freshness) from the store plus the scheduler registry and state;
+freshness, plus each enabled task's aligned next due epoch) from the
+store plus the task specs and state;
 ``run_job`` derives the GitHub-Actions-style round list and log
 lines for a run page; :class:`StoreWatch` turns a store into a
 stream of ``(event-name, payload)`` deltas for one SSE connection.
@@ -41,10 +42,12 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping
 
-from gleam.core.serve.registry import TaskSpec
+from gleam.core.serve.duration import next_due_epoch
+from gleam.core.serve.model import TaskSpec
 from gleam.core.serve.state import ServeState
 from gleam.core.storage.runstore import LAYOUT_DIRS
 
@@ -54,6 +57,7 @@ __all__ = [
     "SSE_KEEPALIVE_S",
     "SSE_RETRY_MS",
     "SSE_TICK_S",
+    "START",
     "STUCK_AFTER_S",
     "StoreWatch",
     "TAIL_CAP",
@@ -67,6 +71,10 @@ __all__ = [
 
 #: The status value the panel gives an in-flight run.
 RUNNING_STATUS = "running"
+
+#: Serve start (epoch; this module's import time): a never-run
+#: task is due from here.
+START = time.time()
 
 #: A run dir without run.json for longer than this reads as stuck
 #: (amber on the andon strip).
@@ -290,16 +298,9 @@ def _status_from(rows: list[dict], running: list[dict],
                 > STUCK_AFTER_S:
             stuck += 1
     state_tasks = state.snapshot()["tasks"]
-    due = 0
-    for task in tasks:
-        if not task.enabled:
-            continue
-        entry = state_tasks.get(task.name)
-        completion = _parse_utc(
-            entry.get("last_completion")) if entry else None
-        if completion is None or stamp >= completion.timestamp() \
-                + task.interval_s:
-            due += 1
+    next_due = _next_due(tasks, state_tasks)
+    due = sum(1 for epoch in next_due.values()
+              if epoch is None or stamp >= epoch)
     queued = max(0, due - len(running))
     packages = {row.get("package") for row in rows}
     packages.update(row.get("package") for row in running)
@@ -314,14 +315,31 @@ def _status_from(rows: list[dict], running: list[dict],
         "runs": len(rows) + len(running),
         "packages": len(packages),
         "tasks": len(list(tasks)),
+        "next_due": next_due,
     }
+
+
+def _next_due(tasks: Iterable[TaskSpec],
+              state_tasks: Mapping[str, Any]) -> dict[str, float | None]:
+    """Enabled tasks' next due epoch by name (None: never-run, due
+    since :data:`START`)."""
+    due: dict[str, float | None] = {}
+    for task in tasks:
+        if not task.enabled:
+            continue
+        entry = state_tasks.get(task.name)
+        last = entry["last_completion"] if entry else None
+        due[task.name] = (next_due_epoch(last, task.every_s, START)
+                          if last is not None else None)
+    return due
 
 
 def status_payload(store: str, tasks: Iterable[TaskSpec],
                    state: ServeState, now: datetime) -> dict:
     """The andon strip payload for a page render (one scan, one
     stat pass). Keys: running, failed_today, queued, stuck,
-    changed (epoch), runs, packages, tasks."""
+    changed (epoch), runs, packages, tasks, next_due (enabled
+    task name -> due epoch, null for never-run)."""
     rows = scan_runs(store)
     running = scan_running(store)
     return _status_from(rows, running, store, tasks, state, now,

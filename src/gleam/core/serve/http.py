@@ -7,7 +7,7 @@ a ``Content-Length`` on every FINITE response, bound to loopback
 (default ``127.0.0.1:8090``; tests pass ``port=0`` for an ephemeral
 port). The handler implements ``do_GET`` only; POST/PUT/DELETE/PATCH
 answer 405 with ``Allow: GET``. Reader threads never take scheduler
-locks: the registry is immutable and state is read through
+locks: the task specs are immutable and state is read through
 ``ServeState.snapshot()`` generations (the T2 single-writer
 contract). The one Content-Length exception is ``GET /events`` —
 the U5 SSE stream (``text/event-stream``) is unbounded and
@@ -17,8 +17,8 @@ length always-set invariant.
 This module also owns part of the panel's read model (stdlib-only,
 kept local because the storage domain's equivalents are private or
 broader than needed): :func:`run_file_groups` gathers a run page's
-evidence groups, :func:`resolved_packages` re-reads a task's
-current package list, and :func:`store_packages` groups the scan
+evidence groups, :func:`recorded_items` collects a task's recorded
+fan-out items, and :func:`store_packages` groups the scan
 into the /packages rows. The store scans themselves (terminal +
 in-flight) and the live watcher live in :mod:`gleam.core.serve.live`
 (U5); ``scan_runs`` remains importable from here for compatibility.
@@ -30,9 +30,9 @@ use for it (T3 landed without it), so the panel owns it.
 Route contract notes: package-name path segments are URL-encoded
 when hrefs are built and unquoted per segment here BEFORE any
 matching (Debian names may carry ``+`` or ``.``); a run-list route
-for a package that is neither in the store scan nor in the task's
-current resolution is a 404, while a resolved package with zero
-store runs renders the "no runs yet" empty state; a /packages/
+for a package that is neither in the store scan nor among the task's
+recorded items is a 404, while a recorded item with zero store runs
+renders the "no runs yet" empty state; a /packages/
 ``{package}`` page for a package absent from the store scan is a 404
 (store-wide views see only what the store holds). U5 IA: ``/`` is
 the Runs landing, ``/tasks`` the task index, ``/packages`` the
@@ -52,10 +52,10 @@ import time
 import urllib.parse
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Iterable
+from typing import Iterable, Mapping
 
 from gleam.core.serve import live
-from gleam.core.serve.registry import TaskSpec
+from gleam.core.serve.model import TaskSpec
 from gleam.core.serve.render import (
     render_dashboard,
     render_error,
@@ -75,7 +75,6 @@ __all__ = [
     "PanelServer",
     "TRUNCATION_MARKER",
     "make_panel_server",
-    "resolved_packages",
     "run_file_groups",
     "scan_runs",
     "store_packages",
@@ -119,28 +118,20 @@ def run_file_groups(run_dir: str) -> list[tuple[str, list[str]]]:
     return groups
 
 
-def resolved_packages(task: TaskSpec) -> set[str]:
-    """The task's CURRENT package set: the single ``package`` param,
-    or the ``packages_file`` re-read NOW (one package per line, ``#``
-    comments, blank lines ignored — same parsing as the scheduler's
-    cycle-time re-read; an unreadable file resolves empty: the
-    scheduler records that failure as a failed cycle)."""
-    if task.type == "check":
-        return set()
-    if task.packages_file is None:
-        return {task.params["package"]}
-    try:
-        with open(task.packages_file, encoding="utf-8") as fh:
-            lines = fh.read().splitlines()
-    except (OSError, UnicodeDecodeError):
-        return set()
-    return {line.strip() for line in lines
-            if line.strip() and not line.strip().startswith("#")}
+def recorded_items(entry: Mapping[str, Any] | None) -> set[str]:
+    """The distinct string ``item`` values in a task's recorded children."""
+    items: set[str] = set()
+    for cycle in (entry["cycles"] if entry else ()):
+        for child in cycle["children"]:
+            item = child.get("item")
+            if isinstance(item, str) and item:
+                items.add(item)
+    return items
 
 
-def task_packages(store: str, task: TaskSpec) -> list[dict]:
-    """Package sections for a task page (S5): store scan UNION the
-    task's current resolution, name-sorted; each section carries the
+def task_packages(store: str, entry: Mapping[str, Any] | None) -> list[dict]:
+    """Package sections for a task page: store scan UNION the
+    task's recorded items, name-sorted; each section carries the
     run count, the last run's ``started_at``, and the last run's
     ``status_detail`` (when present)."""
     runs = scan_runs(store)
@@ -150,7 +141,7 @@ def task_packages(store: str, task: TaskSpec) -> list[dict]:
         if package is not None:
             by_package.setdefault(package, []).append(run)
     sections = []
-    for name in sorted(set(by_package) | resolved_packages(task)):
+    for name in sorted(set(by_package) | recorded_items(entry)):
         package_runs = by_package.get(name, [])
         last = package_runs[0] if package_runs else None
         sections.append({
@@ -195,7 +186,7 @@ def store_packages(store: str) -> list[dict]:
 
 class PanelServer(ThreadingHTTPServer):
     """Threading HTTP/1.1 server carrying the panel context (store,
-    immutable registry, live state) plus the thread-safe request
+    immutable task specs, live state) plus the thread-safe request
     counter that feeds the entry's Result data. ``alive`` clears on
     shutdown()/server_close() so SSE stream threads exit their tick
     loops promptly; ``sse_tick`` is the per-connection watcher tick
@@ -359,7 +350,7 @@ class PanelHandler(BaseHTTPRequestHandler):
             return self._not_found(f"not found: task {name}")
         entry = self.server.state.snapshot()["tasks"].get(name)
         self._send_html(200, render_task(
-            task, entry, task_packages(self.server.store, task),
+            task, entry, task_packages(self.server.store, entry),
             self._live(), self.server.store, _now()))
 
     def _run_list(self, name: str, package: str) -> None:
@@ -367,9 +358,10 @@ class PanelHandler(BaseHTTPRequestHandler):
         if task is None:
             return self._not_found(f"not found: task {name}")
         records = live.scan_runs(self.server.store)
+        entry = self.server.state.snapshot()["tasks"].get(name)
         known = ({record["package"] for record in records
                   if "package" in record}
-                 | resolved_packages(task))
+                 | recorded_items(entry))
         if package not in known:
             return self._not_found(f"not found: package {package}")
         runs = [record for record in records
