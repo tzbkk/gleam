@@ -21,14 +21,17 @@ license = {text = "MIT"}
 authors = [
     {name = "Haolin Xue", email = "tzbkk@outlook.com"},
 ]
-# Runtime third-party dependencies are deliberately minimal: trafilatura
-# (HTML body text), markdown-it-py (README markdown -> text), verbatimeter
-# (deterministic word-level quote verification) and pg8000 (pure-Python
-# PostgreSQL wire-protocol driver, so UDD access stays platform-neutral
-# with no psql binary and no native libpq).
+# Runtime dependencies: trafilatura (HTML body text), markdown-it-py
+# (README markdown -> text), verbatimeter (deterministic word-level quote
+# verification), pg8000 (PostgreSQL wire-protocol driver), PyYAML (serve
+# task files), pytimeparse (serve durations such as `1h`), starlark (the
+# sandboxed language of serve task snippets).
 dependencies = [
     "markdown-it-py==4.0.0",
     "pg8000==1.31.6",
+    "pytimeparse==1.1.10",
+    "pyyaml==6.0.4",
+    "starlark==0.6.0",
     "trafilatura==2.3.1",
     "verbatimeter==0.1.3",
 ]
