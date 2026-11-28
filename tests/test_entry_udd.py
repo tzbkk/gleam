@@ -22,7 +22,7 @@ UDD_WHERE = "gleam.core.sources.udd"
 
 UDD_DATA_FIELDS = {
     "action",
-    "package",
+    "source",
     "release",
     "datasets",
     "rows",
@@ -32,12 +32,11 @@ UDD_DATA_FIELDS = {
     "provenance",
 }
 
-
 def fake_udd_result(**overrides):
     """A minimal successful adapter result (columnar rows + provenance)."""
     fields = dict(
         status="ok",
-        package="wizznic",
+        source="wizznic",
         release=None,
         datasets=("sources",),
         rows=[{"source": "wizznic", "homepage": "https://example.test"}],
@@ -77,7 +76,7 @@ class ListDatasetsPath(unittest.TestCase):
         self.assertEqual(len(payload["data"]["datasets"]), 18)
         self.assertEqual(set(payload["data"]), UDD_DATA_FIELDS)
         self.assertEqual(payload["data"]["action"], "list-datasets")
-        self.assertIsNone(payload["data"]["package"])
+        self.assertIsNone(payload["data"]["source"])
         self.assertEqual(payload["data"]["rows"], [])
         self.assertEqual(payload["data"]["provenance"], [])
         self.assertFalse(payload["data"]["truncated"])
@@ -93,7 +92,7 @@ class ListDatasetsPath(unittest.TestCase):
             self.assertIn(name, out)
 
     def test_query_inputs_conflict_with_list_mode(self):
-        code, out, err = run_main(["--list-datasets", "--package", "wizznic"])
+        code, out, err = run_main(["--list-datasets", "--source", "wizznic"])
         self.assertEqual(code, 2)
         self.assertEqual(out, "")  # usage errors never emit a Result
         self.assertTrue(err.strip())
@@ -102,7 +101,7 @@ class ListDatasetsPath(unittest.TestCase):
 class QueryPath(unittest.TestCase):
     """Query path over a mocked ``gleam.entries.udd.UddClient``."""
 
-    LIST_ARGV = ["--package", "wizznic", "--dataset", "sources"]
+    LIST_ARGV = ["--source", "wizznic", "--dataset", "sources"]
 
     def _patched_client(self, result):
         patcher = patch("gleam.entries.udd.UddClient")
@@ -125,7 +124,7 @@ class QueryPath(unittest.TestCase):
         for field in UDD_DATA_FIELDS:
             self.assertIn(field, payload["data"])
         self.assertEqual(payload["data"]["action"], "query")
-        self.assertEqual(payload["data"]["package"], "wizznic")
+        self.assertEqual(payload["data"]["source"], "wizznic")
         self.assertEqual(payload["data"]["row_count"], 1)
         self.assertEqual(payload["data"]["provenance"], ["udd:sources#row=1"])
         self.assertFalse(payload["data"]["truncated"])
@@ -189,7 +188,7 @@ class QueryPath(unittest.TestCase):
 
     def test_function_api_run_returns_the_same_result(self):
         client_cls = self._patched_client(fake_udd_result())
-        result = run(package="wizznic", datasets=("sources",))
+        result = run(source="wizznic", datasets=("sources",))
         self.assertEqual(result.kind, KIND_QUERY_RESULT)
         self.assertEqual(result.status, "ok")
         self.assertEqual(result.data["action"], "query")
@@ -213,7 +212,7 @@ class UsageErrors(unittest.TestCase):
         # Real adapter (no patch): validate_datasets raises before any
         # subprocess could spawn, so this stays offline by construction.
         code, out, err = run_main(
-            ["--package", "wizznic", "--dataset", "BAD!", "--json"]
+            ["--source", "wizznic", "--dataset", "BAD!", "--json"]
         )
         self.assertEqual(code, 2)
         self.assertEqual(out, "")
@@ -221,7 +220,7 @@ class UsageErrors(unittest.TestCase):
 
     def test_invalid_package_name_from_the_binder(self):
         code, out, err = run_main(
-            ["--package", "WIZZNIC", "--dataset", "sources", "--json"]
+            ["--source", "WIZZNIC", "--dataset", "sources", "--json"]
         )
         self.assertEqual(code, 2)
         self.assertEqual(out, "")
@@ -234,7 +233,7 @@ class UsageErrors(unittest.TestCase):
         self.assertTrue(err.strip())
 
     def test_query_mode_requires_a_dataset(self):
-        code, out, err = run_main(["--package", "wizznic", "--json"])
+        code, out, err = run_main(["--source", "wizznic", "--json"])
         self.assertEqual(code, 2)
         self.assertEqual(out, "")
         self.assertTrue(err.strip())
@@ -269,7 +268,7 @@ class ZeroStorage(unittest.TestCase):
                         fake_udd_result()
                     )
                     run_main(
-                        ["--package", "wizznic", "--dataset", "sources",
+                        ["--source", "wizznic", "--dataset", "sources",
                          "--json"]
                     )
             finally:

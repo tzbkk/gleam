@@ -10,14 +10,14 @@ Usage: gleam udd [flags]
 Modes:
   --list-datasets   print the 18-dataset catalog and exit; no database
                     contact, works offline
-  query mode        fetch rows; requires --package and at least one
+  query mode        fetch rows; requires --source and at least one
                     --dataset (combining them with --list-datasets is
                     an error). An honest empty result (zero rows) is a
                     success, truncation is reported as partial, and
                     failures are reported as failures, never masked.
 
 Flags:
-  --package NAME     Debian source package name, lowercase, max 64
+  --source NAME      Debian source package name, lowercase, max 64
                      characters (required in query mode)
   --dataset NAME     dataset to fetch; repeat the flag for several
                      (run --list-datasets for the valid names)
@@ -45,8 +45,8 @@ Storage: never writes to disk.
 
 Examples:
   python -m gleam udd --list-datasets
-  python -m gleam udd --package wizznic --dataset sources --json
-  python -m gleam udd --package wizznic --dataset sources \\
+  python -m gleam udd --source wizznic --dataset sources --json
+  python -m gleam udd --source wizznic --dataset sources \\
       --dataset upstream --release sid --limit 10
 """
 
@@ -142,17 +142,17 @@ def run(
 def _execute(config: BoundConfig, env_file: str | None) -> Result:
     """Execute one bound udd request (pure: no storage)."""
     if config.list_datasets:
-        if config.package is not None or config.datasets:
+        if config.source is not None or config.datasets:
             raise UsageError(
                 "udd: --list-datasets conflicts with the query inputs "
-                "--package/--dataset"
+                "--source/--dataset"
             )
         return Result(
             status="ok",
             kind=KIND_LIST_DATASETS,
             data={
                 "action": "list-datasets",
-                "package": None,
+                "source": None,
                 "release": None,
                 "datasets": [entry["name"] for entry in list_datasets()],
                 "rows": [],
@@ -162,8 +162,8 @@ def _execute(config: BoundConfig, env_file: str | None) -> Result:
                 "provenance": [],
             },
         )
-    if config.package is None:
-        raise UsageError("udd: --package is required in query mode")
+    if config.source is None:
+        raise UsageError("udd: --source is required in query mode")
     if not config.datasets:
         raise UsageError("udd: at least one --dataset is required in query mode")
 
@@ -183,7 +183,7 @@ def _execute(config: BoundConfig, env_file: str | None) -> Result:
                        verbose=make_verbose("udd", config.verbose))
     udd = client.query(
         config.datasets,
-        config.package,
+        config.source,
         release=config.release,
         limit=config.limit,
     )
@@ -221,7 +221,7 @@ def render_human(result: Result) -> str:
         lines.extend(f"  {name}" for name in names)
     elif result.kind == KIND_QUERY_RESULT:
         count = data["row_count"]
-        header = (f"udd {data['package']} · {', '.join(data['datasets'])}"
+        header = (f"udd {data['source']} · {', '.join(data['datasets'])}"
                   f" · {count} {'row' if count == 1 else 'rows'}")
         if data["release"]:
             header += f" · release {data['release']}"

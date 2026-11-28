@@ -32,7 +32,7 @@ SRC_ROW = ("wizznic", "1.0-1", "sid", "QA", "https://wz.example", "",
 UP_ROW = ("wizznic", "1.0-1", "sid", "ok", "1.0",
           "https://u.example", "", "", "2026-01-01 00:00:00+00")
 
-QUERY_ARGV = ["--package", "wizznic", "--dataset", "sources"]
+QUERY_ARGV = ["--source", "wizznic", "--dataset", "sources"]
 
 
 class ClientTranscriptTests(unittest.TestCase):
@@ -46,7 +46,7 @@ class ClientTranscriptTests(unittest.TestCase):
         module, _, _ = make_driver(script=script)
         client = UddClient(
             dsn=DSN, verbose=make_verbose("udd", True, stream=sink))
-        defaults = {"datasets": ["sources"], "package": "wizznic"}
+        defaults = {"datasets": ["sources"], "source": "wizznic"}
         defaults.update(kwargs)
         with patch(PATCH_TARGET, module):
             return client.query(**defaults)
@@ -84,7 +84,7 @@ class ClientTranscriptTests(unittest.TestCase):
         with patch(PATCH_TARGET, module), \
                 patch("gleam.core.verbose.time.gmtime",
                       return_value=FIXED_TIME):
-            client.query(["sources"], package="wizznic")
+            client.query(["sources"], source="wizznic")
         self.assertEqual(sink.getvalue().splitlines(), [
             "[udd 12:34:56] connect udd-mirror.debian.net:9999",
             "[udd 12:34:56] query sources: 0 rows",

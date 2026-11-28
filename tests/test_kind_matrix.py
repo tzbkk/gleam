@@ -153,7 +153,7 @@ def _udd_main_json(adapter=None, argv=None):
     """Run the real udd main with a doubled adapter; returns
     (code, payload)."""
 
-    args = list(argv or ["--package", "wizznic", "--dataset", "sources"])
+    args = list(argv or ["--source", "wizznic", "--dataset", "sources"])
     with patch("gleam.entries.udd.UddClient") as client_cls:
         client_cls.return_value.query.return_value = adapter
         out, err = io.StringIO(), io.StringIO()
@@ -244,7 +244,6 @@ class UddMatrix(MatrixTestCase):
     def test_udd_failed_query_result(self):
         code, payload = _udd_main_json(_failed_udd_adapter())
         self.assertCombo(code, payload, "failed", KIND_QUERY_RESULT)
-
 
 class BtsMatrix(MatrixTestCase):
     def test_bts_ok_bug_result(self):
@@ -460,7 +459,7 @@ class UnreachableCombos(unittest.TestCase):
         with patch("gleam.entries.udd.UddClient") as client_cls:
             client_cls.return_value.query.return_value = _failed_udd_adapter()
             result = udd_module.run(
-                argv=["--package", "wizznic", "--dataset", "sources"])
+                argv=["--source", "wizznic", "--dataset", "sources"])
         self.assertEqual(result.status, "failed")
         self.assertNotEqual(result.status, "storage-error")
         # Behavioral: an adapter crash propagates un-laundered -- it is
@@ -469,7 +468,7 @@ class UnreachableCombos(unittest.TestCase):
             client_cls.return_value.query.side_effect = OSError("boom")
             with self.assertRaises(OSError):
                 udd_module.run(
-                    argv=["--package", "wizznic", "--dataset", "sources"])
+                    argv=["--source", "wizznic", "--dataset", "sources"])
 
     def test_bts_storage_error_is_unreachable(self):
         self._assert_entry_never_mints_storage_error(bts_module)

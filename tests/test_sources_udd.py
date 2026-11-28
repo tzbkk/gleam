@@ -339,7 +339,7 @@ class ValidationTests(unittest.TestCase):
 
     def run_query(self, **kwargs):
         client = UddClient(dsn=DSN)
-        defaults = {"datasets": ["sources"], "package": "wizznic"}
+        defaults = {"datasets": ["sources"], "source": "wizznic"}
         defaults.update(kwargs)
         return client.query(**defaults)
 
@@ -352,16 +352,16 @@ class ValidationTests(unittest.TestCase):
     def test_bad_package_names_rejected(self):
         for bad in ("Wizznic", "bad_name", "-leading", ".dot", "",
                     "a" * 65, "-"):
-            self.assert_usage_error(package=bad)
-        self.assert_usage_error(package=123)
-        self.assert_usage_error(package=True)
+            self.assert_usage_error(source=bad)
+        self.assert_usage_error(source=123)
+        self.assert_usage_error(source=True)
 
     def test_good_package_names_accepted_shape(self):
         # Only connects with the fake driver in place; valid policy names.
         for good in ("wizznic", "a1", "libx11-6", "trailing-", "0ad",
                      "python3.+foo"):
             with patch(PATCH_TARGET, self.module):
-                result = self.run_query(package=good)
+                result = self.run_query(source=good)
             self.assertEqual(result.status, "ok", good)
 
     def test_unknown_dataset_rejected(self):
@@ -409,7 +409,7 @@ class ValidationTests(unittest.TestCase):
         eight = list(EXPECTED_DATASET_ORDER[:8])
         with patch(PATCH_TARGET, self.module):
             with self.assertRaises(UsageError):
-                client.query(eight, package="wizznic", limit=1)
+                client.query(eight, source="wizznic", limit=1)
         self.assertEqual(self.calls, [])
 
     def test_dsn_must_be_nonempty_string(self):
@@ -427,7 +427,7 @@ class DriverSessionTests(unittest.TestCase):
         module, calls, _ = make_driver(
             script=statements_script({"sources": []}))
         with patch(PATCH_TARGET, module):
-            UddClient(dsn=DSN).query(["sources"], package="wizznic")
+            UddClient(dsn=DSN).query(["sources"], source="wizznic")
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0]["user"], "udd-mirror")
         self.assertEqual(calls[0]["password"], "secret")
@@ -442,7 +442,7 @@ class DriverSessionTests(unittest.TestCase):
         with patch(PATCH_TARGET, module):
             UddClient(dsn=DSN,
                       policy=UddPolicy(statement_timeout_ms=2500)
-                      ).query(["sources"], package="wizznic")
+                      ).query(["sources"], source="wizznic")
         self.assertEqual(runs[0],
                          ("SET client_encoding TO 'UTF8'", {}))
         self.assertEqual(runs[1],
@@ -454,7 +454,7 @@ class DriverSessionTests(unittest.TestCase):
             script=statements_script({"sources": [], "bugs_count": []}))
         with patch(PATCH_TARGET, module):
             UddClient(dsn=DSN).query(["sources", "bugs_count"],
-                                      package="wizznic",
+                                      source="wizznic",
                                       release="sid", limit=7)
         expected = {"source": "wizznic", "release": "sid", "limit1": 8}
         for sql, params in runs[3:]:
@@ -463,7 +463,7 @@ class DriverSessionTests(unittest.TestCase):
         module, _, runs = make_driver(
             script=statements_script({"sources": []}))
         with patch(PATCH_TARGET, module):
-            UddClient(dsn=DSN).query(["sources"], package="wizznic")
+            UddClient(dsn=DSN).query(["sources"], source="wizznic")
         self.assertEqual(runs[3][1],
                          {"source": "wizznic", "release": "",
                           "limit1": 21})
@@ -483,7 +483,7 @@ class SuccessPathTests(unittest.TestCase):
 
     def _run(self, script, **kwargs):
         module, _, _ = make_driver(script=script)
-        defaults = {"datasets": ["sources"], "package": "wizznic"}
+        defaults = {"datasets": ["sources"], "source": "wizznic"}
         defaults.update(kwargs)
         with patch(PATCH_TARGET, module):
             return UddClient(dsn=DSN).query(**defaults)
@@ -531,7 +531,7 @@ class SuccessPathTests(unittest.TestCase):
         result = self._run(
             statements_script({"removals": [], "testing_autoremovals": []}),
             datasets=["removals", "testing_autoremovals"],
-            package="zzzzunkn0wn")
+            source="zzzzunkn0wn")
         self.assertEqual(result.status, "ok")
         self.assertEqual(result.row_count, 0)
         self.assertEqual(result.rows, [])
@@ -554,9 +554,9 @@ class SuccessPathTests(unittest.TestCase):
             statements_script({"sources": [self.SRC_ROW]}))
         data = result.to_data()
         self.assertEqual(set(data), {
-            "package", "release", "datasets", "rows", "row_count",
+            "source", "release", "datasets", "rows", "row_count",
             "truncated", "more_available", "provenance"})
-        self.assertEqual(data["package"], "wizznic")
+        self.assertEqual(data["source"], "wizznic")
         self.assertEqual(data["datasets"], ["sources"])
 
     def test_notes_disclose_semantics(self):
@@ -586,7 +586,7 @@ class TruncationTests(unittest.TestCase):
     def test_limit_plus_one_probe_marks_truncation(self):
         result = self._run(
             statements_script({"sources": [self.SRC_ROW] * 3}),
-            datasets=["sources"], package="wizznic", limit=2)
+            datasets=["sources"], source="wizznic", limit=2)
         self.assertEqual(result.status, "ok")  # entry derives partial
         self.assertTrue(result.truncated)
         self.assertTrue(result.more_available)
@@ -600,7 +600,7 @@ class TruncationTests(unittest.TestCase):
     def test_heavy_dataset_effective_cap_ten(self):
         result = self._run(
             statements_script({"lintian": [self.LINT_ROW] * 11}),
-            datasets=["lintian"], package="wizznic", limit=50)
+            datasets=["lintian"], source="wizznic", limit=50)
         self.assertTrue(result.truncated)
         self.assertEqual(result.row_count, 10)
         self.assertEqual(result.dataset_info["lintian"]["limit"], 10)
@@ -620,7 +620,7 @@ class FailureTests(unittest.TestCase):
             module, _, _ = make_driver(**driver_kwargs)
         with patch(PATCH_TARGET, module):
             return UddClient(dsn=DSN).query(["sources"],
-                                            package="wizznic")
+                                            source="wizznic")
 
     def test_driver_unavailable_is_failed_with_stable_code(self):
         result = self._run(module=make_broken_driver())
@@ -674,7 +674,7 @@ class FailureTests(unittest.TestCase):
 
     def test_failed_result_keeps_meta_fields(self):
         result = self._run(module=make_broken_driver())
-        self.assertEqual(result.package, "wizznic")
+        self.assertEqual(result.source, "wizznic")
         self.assertEqual(result.datasets, ("sources",))
         self.assertEqual(result.status, "failed")
         self.assertEqual(result.provenance, [])
@@ -693,7 +693,7 @@ class ResultCapTests(unittest.TestCase):
             script=statements_script({"sources": [self.SRC_ROW]}))
         with patch(PATCH_TARGET, module):
             return UddClient(dsn=DSN, policy=policy).query(
-                ["sources"], package="wizznic")
+                ["sources"], source="wizznic")
 
     def test_oversized_cell_fails_honestly(self):
         result = self._run(UddPolicy(max_cell_chars=8))
@@ -720,7 +720,7 @@ class ResultTypeTests(unittest.TestCase):
             script=statements_script({"sources": []}))
         with patch(PATCH_TARGET, module):
             result = UddClient(dsn=DSN).query(["sources"],
-                                              package="wizznic")
+                                              source="wizznic")
         self.assertEqual(result.errors, [])
         self.assertEqual(result.warnings, [])
         self.assertIsInstance(result, UddResult)

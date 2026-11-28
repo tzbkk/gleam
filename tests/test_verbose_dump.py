@@ -92,7 +92,7 @@ class MainDumpTests(unittest.TestCase):
         return Result(
             status="failed",
             kind="query-result",
-            data={"action": "query", "package": "wizznic",
+            data={"action": "query", "source": "wizznic",
                   "release": None, "datasets": ["sources"], "rows": [],
                   "row_count": 0, "truncated": False},
             errors=[DiagnosticItem(

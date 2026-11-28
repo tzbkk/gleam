@@ -9,7 +9,7 @@ Every module prints human-readable output by default; `--json` switches stdout t
   "kind": "list-datasets",
   "data": {
     "action": "list-datasets",
-    "package": null,
+    "source": null,
     "release": null,
     "datasets": ["sources", "upstream", "upstream_metadata", "vcswatch", "urls", "binaries", "bugs", "bugs_count", "archived_bugs", "wnpp", "upload_history", "upload_history_closes", "removals", "testing_autoremovals", "popcon_src", "ci", "reproducible", "lintian"],
     "rows": [],

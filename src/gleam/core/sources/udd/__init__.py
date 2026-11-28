@@ -5,7 +5,7 @@ fetch_udd tool):
 
 - :func:`list_datasets` -- pure 18-dataset catalog, no database, no
   budget consumption;
-- :class:`UddClient` -- ``UddClient(dsn=...).query(datasets, package,
+- :class:`UddClient` -- ``UddClient(dsn=...).query(datasets, source,
   ...)`` returning a typed :class:`UddResult` with columnar rows, the
   parallel ``udd:<dataset>#row=N`` provenance array, and the honest
   three-way semantics (empty = ok, failure = failed with a

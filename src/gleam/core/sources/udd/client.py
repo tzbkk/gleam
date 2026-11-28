@@ -6,7 +6,7 @@ dataset templates. The surface exposes exactly two capabilities:
 
 - ``list_datasets()`` -- pure catalog (imported from the catalog
   module; no database, no budget consumption);
-- ``UddClient.query(datasets, package, ...)`` -- bounded query
+- ``UddClient.query(datasets, source, ...)`` -- bounded query
   returning a typed :class:`UddResult`.
 
 Honest three-way semantics: a real empty result (including an
@@ -25,7 +25,7 @@ the whole query with ``udd-result-too-large`` -- no content is
 returned and nothing is silently truncated.
 
 Deterministic caller mistakes raise :class:`UsageError` (config-domain
-style, exit 2 at the entry): invalid package name, unknown
+style, exit 2 at the entry): invalid source name, unknown
 dataset name, invalid release, limit out of range, and budget
 violations (dataset count / total effective rows / statement count).
 The DSN is an opaque explicit parameter -- never read from the process
@@ -118,7 +118,7 @@ class UddResult:
     """
 
     status: str
-    package: str
+    source: str
     release: str | None
     datasets: tuple[str, ...]
     rows: list[dict] = field(default_factory=list)
@@ -142,7 +142,7 @@ class UddResult:
     def to_data(self) -> dict[str, Any]:
         """The ``udd.data`` fields (the entry adds ``action``)."""
         return {
-            "package": self.package,
+            "source": self.source,
             "release": self.release,
             "datasets": list(self.datasets),
             "rows": self.rows,
@@ -153,15 +153,15 @@ class UddResult:
         }
 
 
-def validate_package(value: Any) -> str:
+def validate_source(value: Any) -> str:
     """Source package name per the frozen Debian policy."""
 
     if isinstance(value, bool) or not isinstance(value, str):
         raise UsageError(
-            f"package must be a string, got {type(value).__name__}")
+            f"source must be a string, got {type(value).__name__}")
     if not DEBIAN_SOURCE_NAME.match(value) or len(value) > 64:
         raise UsageError(
-            "package must match the Debian source-name policy "
+            "source must match the Debian source-name policy "
             "(^[a-z0-9][a-z0-9+.-]+$, max 64 chars); "
             f"got {value!r}")
     return value
@@ -268,7 +268,7 @@ class UddClient:
         # unset); process-stream only, never a Result payload.
         self._verbose = verbose or _quiet
 
-    def query(self, datasets, package: str, release: str | None = None,
+    def query(self, datasets, source: str, release: str | None = None,
               limit: int | None = None) -> UddResult:
         """Run one bounded read-only query for one source package.
 
@@ -278,7 +278,7 @@ class UddClient:
         stable ``udd-*`` error codes.
         """
 
-        pkg = validate_package(package)
+        pkg = validate_source(source)
         ds_list = validate_datasets(datasets, self.policy)
         rel = validate_release(release)
         lim = validate_limit(limit, self.policy)
@@ -307,7 +307,7 @@ class UddClient:
 
         def _base(**extra: Any) -> dict[str, Any]:
             return dict(
-                package=pkg, release=rel, datasets=tuple(ds_list),
+                source=pkg, release=rel, datasets=tuple(ds_list),
                 dsn_display=dsn_display(self.dsn),
                 template_version=DATASETS_TEMPLATE_VERSION,
                 fetched_at=_utc_now(), **extra)

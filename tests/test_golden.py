@@ -86,7 +86,7 @@ GOLDENS_DIR = Path(__file__).resolve().parent / "goldens"
 
 #: udd.data field set (both udd kinds).
 UDD_DATA_FIELDS = {
-    "action", "package", "release", "datasets", "rows", "row_count",
+    "action", "source", "release", "datasets", "rows", "row_count",
     "truncated", "more_available", "provenance",
 }
 #: bts.data field set (7 fields; ``attempts`` rides inside
@@ -188,7 +188,7 @@ def build_udd_query_ok():
         with patch("gleam.entries.udd.UddClient") as client_cls:
             client_cls.return_value.query.return_value = fake_udd_result()
             return udd_entry.run(
-                argv=["--package", "wizznic", "--dataset", "sources"])
+                argv=["--source", "wizznic", "--dataset", "sources"])
 
 
 def build_udd_query_partial():
@@ -197,7 +197,7 @@ def build_udd_query_partial():
             client_cls.return_value.query.return_value = fake_udd_result(
                 truncated=True, more_available=True)
             return udd_entry.run(
-                argv=["--package", "wizznic", "--dataset", "sources"])
+                argv=["--source", "wizznic", "--dataset", "sources"])
 
 
 def build_udd_query_failed():
@@ -205,7 +205,8 @@ def build_udd_query_failed():
         with patch("gleam.entries.udd.UddClient") as client_cls:
             client_cls.return_value.query.return_value = _udd_failed_adapter()
             return udd_entry.run(
-                argv=["--package", "wizznic", "--dataset", "sources"])
+                argv=["--source", "wizznic", "--dataset", "sources"])
+
 
 
 def build_bts_ok():

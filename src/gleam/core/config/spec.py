@@ -305,9 +305,10 @@ ALL_ENV_KEYS = frozenset(ENV_KEYS)
 # Shared param objects — defined once, reused by reference.
 # ---------------------------------------------------------------------------
 
-_UDD_QUERY_PARAMS: tuple[ParamSpec, ...] = (
-    ParamSpec("package", "source_name", flag="--package",
-              help="Debian source package name"),
+#: The five udd query fields investigate inherits by reference. The
+#: source-package field is deliberately not shared: udd names it
+#: ``--source``, investigate keeps its own ``--package`` object.
+_UDD_SHARED_QUERY_PARAMS: tuple[ParamSpec, ...] = (
     ParamSpec("datasets", "str", flag="--dataset", repeatable=True,
               default=(),
               help="dataset name; repeatable, at least one in query mode"),
@@ -323,6 +324,11 @@ _UDD_QUERY_PARAMS: tuple[ParamSpec, ...] = (
               help="query deadline seconds (socket deadline plus "
                    "per-statement budget)"),
 )
+
+_UDD_QUERY_PARAMS: tuple[ParamSpec, ...] = (
+    ParamSpec("source", "source_name", flag="--source",
+              help="Debian source package name"),
+) + _UDD_SHARED_QUERY_PARAMS
 
 _JSON_PARAM = ParamSpec("json", "bool", flag="--json", default=False,
                         boolean=True,
@@ -401,7 +407,10 @@ _REPOLOGY_PARAMS: tuple[ParamSpec, ...] = (
 # flags). Policy keys without a CLI flag are env/function-arg only and
 # appear here without ``flag`` so they still bind onto the investigate
 # Request.
-_INVESTIGATE_PARAMS: tuple[ParamSpec, ...] = _UDD_QUERY_PARAMS + (
+_INVESTIGATE_PARAMS: tuple[ParamSpec, ...] = (
+    ParamSpec("package", "source_name", flag="--package",
+              help="Debian source package name"),
+) + _UDD_SHARED_QUERY_PARAMS + (
     ParamSpec("store", "str", flag="--store",
               env_key="GLEAM_INVESTIGATE_STORE",
               help="evidence store root"),
