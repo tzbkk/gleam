@@ -41,9 +41,9 @@ python -m gleam investigate --package wizznic --store runs \
 
 Query live package facts from the public read-only UDD mirror (`postgresql://udd-mirror.debian.net/udd`) through the built-in pg8000 driver, a pure-Python PostgreSQL wire-protocol client with no native library and no external database tools, running a fixed read-only template set per dataset. Runs are read-only and write nothing to disk.
 
-Flags: `--source NAME`, `--dataset NAME` (repeatable), `--release NAME`, `--limit N` (1..50 per dataset), `--dsn URL`, `--timeout SECONDS` (query deadline: socket deadline plus a per-statement budget), `--list-datasets`, `--json`, `--verbose`, `--env-file PATH`.
+Flags: `--source NAME`, `--dataset NAME` (repeatable), `--release NAME`, `--limit N` (1..50 per dataset), `--sql STATEMENT` (repeatable, at most 10), `--max-rows N` (1..5000 rows kept per `--sql` statement, default 1000), `--dsn URL`, `--timeout SECONDS` (query deadline: socket deadline plus a per-statement budget), `--list-datasets`, `--json`, `--verbose`, `--env-file PATH`.
 
-Two modes. `--list-datasets` prints the 18-dataset catalog without touching the database. Query mode requires `--source` and at least one `--dataset`; the UDD data appears only then. An honest empty result (zero rows) is a success, truncation is reported as partial, and failures are reported as failures, never masked.
+Three modes. `--list-datasets` prints the 18-dataset catalog without touching the database. Query mode requires `--source` and at least one `--dataset`; the UDD data appears only then. An honest empty result (zero rows) is a success, truncation is reported as partial, and failures are reported as failures, never masked. `--sql STATEMENT` is the general mode for anything the fixed templates cannot express, discovery by condition included: each value must be exactly one query statement (it starts with `SELECT`, `WITH`, `TABLE` or `VALUES`, checked before any connection is made), it runs inside the same `READ ONLY` transaction, and it is wrapped in the `--max-rows` cap with the database rendering each row as JSON; every query-input flag is refused alongside it instead of being ignored.
 
 ### bts
 

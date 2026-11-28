@@ -38,7 +38,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
@@ -65,11 +65,21 @@ from .pgdriver import (
     dsn_display,
     run_readonly,
 )
+from .sql import (
+    DEFAULT_MAX_SQL_ROWS,
+    SQL_TEMPLATE_VERSION,
+    decode_row,
+    statement_pair,
+    validate_max_rows,
+    validate_statement,
+)
 
 __all__ = [
     "UddClient",
     "UddPolicy",
     "UddResult",
+    "UddSqlResult",
+    "UddSqlStatement",
     "list_datasets",
 ]
 
@@ -149,6 +159,73 @@ class UddResult:
             "row_count": self.row_count,
             "truncated": self.truncated,
             "more_available": self.more_available,
+            "provenance": list(self.provenance),
+        }
+
+
+@dataclass(frozen=True)
+class UddSqlStatement:
+    """One executed ``--sql`` statement: its own rows and bounds.
+
+    ``columns`` keeps the statement's column order (reported even for
+    zero rows); ``rows`` hold the ``to_jsonb`` payload as Python
+    objects keyed by column name; ``hidden_row_count`` is how many rows
+    the row cap dropped (0 unless ``more_available``).
+    """
+
+    sql: str
+    columns: tuple[str, ...]
+    rows: list[dict[str, Any]] = field(default_factory=list)
+    row_count: int = 0
+    limit: int = 0
+    more_available: bool = False
+    hidden_row_count: int = 0
+
+    def to_data(self) -> dict[str, Any]:
+        return {
+            "sql": self.sql,
+            "columns": list(self.columns),
+            "rows": self.rows,
+            "row_count": self.row_count,
+            "limit": self.limit,
+            "more_available": self.more_available,
+            "hidden_row_count": self.hidden_row_count,
+        }
+
+
+@dataclass(frozen=True)
+class UddSqlResult:
+    """Typed result of one ``--sql`` call (all statements of the call).
+
+    ``status`` is adapter-level like :class:`UddResult`: ``ok`` (rows
+    usable, possibly empty) or ``failed``. ``truncated`` keeps ``ok``
+    and the ENTRY derives ``partial`` from it.
+    """
+
+    status: str
+    statements: list[UddSqlStatement] = field(default_factory=list)
+    provenance: list[str] = field(default_factory=list)
+    row_count: int = 0
+    truncated: bool = False
+    errors: list[DiagnosticItem] = field(default_factory=list)
+    diagnostics: list[DiagnosticItem] = field(default_factory=list)
+    warnings: list[DiagnosticItem] = field(default_factory=list)
+    fetched_at: str = ""
+    duration_s: float = 0.0
+    template_version: str = SQL_TEMPLATE_VERSION
+    dsn_display: str = ""
+    response_sha256: str = ""
+    notes: list[str] = field(default_factory=list)
+
+    def to_data(self) -> dict[str, Any]:
+        """The ``udd.data`` fields of the sql kind (the entry adds
+        ``action``)."""
+
+        return {
+            "statements": [item.to_data() for item in self.statements],
+            "row_count": self.row_count,
+            "truncated": self.truncated,
+            "more_available": self.truncated,
             "provenance": list(self.provenance),
         }
 
@@ -413,3 +490,135 @@ class UddClient:
             if meta else None,
             notes=notes,
             **_base(duration_s=duration, response_sha256=sha))
+
+    def sql(self, statements: Sequence[Any], *,
+            max_rows: int = DEFAULT_MAX_SQL_ROWS) -> UddSqlResult:
+        """Run operator-authored read-only statements (the ``--sql`` mode).
+
+        Every value is validated before any connection (one query
+        statement, allowlisted leading keyword) and all of them run in
+        one shared read-only transaction. Each statement keeps at most
+        ``max_rows`` rows; one extra row is fetched so truncation is
+        reported instead of hidden. A statement whose result leaves the
+        character caps fails the whole call, like ``query`` does.
+        """
+
+        if isinstance(statements, str) or not statements:
+            raise UsageError(
+                "sql statements must be a non-empty list of statement "
+                "strings")
+        texts = [validate_statement(item, f"--sql #{index}")
+                 for index, item in enumerate(statements, start=1)]
+        if len(texts) > self.policy.max_queries:
+            raise UsageError(
+                f"{len(texts)} statements exceed the per-query statement "
+                f"cap {self.policy.max_queries}")
+        lim = validate_max_rows(max_rows)
+
+        driver_statements: list[tuple[str | None, str]] = []
+        for index, text in enumerate(texts, start=1):
+            names_sql, rows_sql = statement_pair(text)
+            driver_statements.append((f"names:{index}", names_sql))
+            driver_statements.append((f"rows:{index}", rows_sql))
+
+        request = DriverRequest(
+            dsn=self.dsn, policy=self.policy, statements=driver_statements,
+            params={"limit1": lim + 1},
+            caps=ResultCaps(
+                max_cell_chars=self.policy.max_cell_chars,
+                max_total_row_chars=self.policy.max_total_row_chars))
+        self._verbose(f"connect {_connect_target(self.dsn)}")
+        started = time.monotonic()
+        outcome = run_readonly(request)
+        duration = round(time.monotonic() - started, 3)
+        sha = _response_digest(outcome)
+
+        def _base() -> dict[str, Any]:
+            return dict(
+                fetched_at=_utc_now(), duration_s=duration,
+                dsn_display=dsn_display(self.dsn),
+                template_version=SQL_TEMPLATE_VERSION,
+                response_sha256=sha)
+
+        if isinstance(outcome, DriverFailure):
+            details: dict[str, Any] = {
+                "dsn_display": dsn_display(self.dsn),
+                "duration_s": duration,
+            }
+            if outcome.notes:
+                details["driver_notes"] = list(outcome.notes)
+            return UddSqlResult(
+                status="failed",
+                errors=[DiagnosticItem(
+                    code=outcome.code, message=outcome.message,
+                    where=WHERE, details=details)],
+                **_base())
+
+        names: dict[int, tuple[str, ...]] = {}
+        rows_by_index: dict[int, list] = {}
+        for owner, columns, rows in outcome.statements:
+            label, _, number = (owner or "").partition(":")
+            index = int(number)
+            if label == "names":
+                names[index] = tuple(columns)
+            else:
+                rows_by_index[index] = list(rows)
+
+        executed: list[UddSqlStatement] = []
+        provenance: list[str] = []
+        truncated = False
+        for index, text in enumerate(texts, start=1):
+            columns = names[index]
+            if len(set(columns)) != len(columns):
+                raise UsageError(
+                    f"--sql #{index}: column names must be unique; got "
+                    f"{list(columns)}")
+            raw_rows = rows_by_index[index]
+            more = len(raw_rows) > lim
+            shown = raw_rows[:lim]
+            decoded: list[dict[str, Any]] = []
+            for number, raw in enumerate(shown, start=1):
+                try:
+                    payload = decode_row(raw[0], columns)
+                except (ValueError, TypeError) as exc:
+                    return UddSqlResult(
+                        status="failed",
+                        errors=[DiagnosticItem(
+                            code="udd-sql-decode-error",
+                            message=f"--sql #{index}: {exc}", where=WHERE,
+                            details={"dsn_display": dsn_display(self.dsn),
+                                     "duration_s": duration})],
+                        **_base())
+                decoded.append(payload)
+                provenance.append(f"udd:sql#{index}#row={number}")
+            executed.append(UddSqlStatement(
+                sql=text, columns=columns, rows=decoded,
+                row_count=len(decoded), limit=lim, more_available=more,
+                hidden_row_count=max(0, len(raw_rows) - len(decoded))))
+            line = (f"sql {index}: {len(decoded)} "
+                    f"{'row' if len(decoded) == 1 else 'rows'}")
+            if more:
+                line = f"{line} (truncated, more available)"
+            self._verbose(line)
+            truncated = truncated or more
+
+        total = sum(item.row_count for item in executed)
+        self._verbose(
+            f"sql done: {total} {'row' if total == 1 else 'rows'} total")
+        notes = [
+            "each --sql value is one operator-authored read-only "
+            "statement; the columns and filters are the caller's, not a "
+            "frozen template's",
+            "the session is READ ONLY: a statement that would write "
+            "fails at the database instead of mutating anything",
+            "rows are the statement's own rows wrapped with to_jsonb, so "
+            "values arrive as PostgreSQL renders them as JSON; columns "
+            "are reported separately in their original order",
+            "at most max_rows rows are kept per statement; "
+            "more_available means at least one more row existed",
+            "0 rows is a valid honest result; errors mean unknown, "
+            "never absence",
+        ]
+        return UddSqlResult(
+            status="ok", statements=executed, provenance=provenance,
+            row_count=total, truncated=truncated, notes=notes, **_base())

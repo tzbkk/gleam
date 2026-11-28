@@ -345,7 +345,21 @@ _SEARCH_BASE_PARAM = ParamSpec("search_base", "url", flag="--search-base",
                                help="trusted local SearXNG JSON base URL")
 
 # udd flag surface.
-_UDD_PARAMS: tuple[ParamSpec, ...] = _UDD_QUERY_PARAMS + (
+#: ``--max-rows`` bounds; pinned against the sql module's constants by
+#: the udd sql tests (spec stays free of source-layer imports).
+_UDD_SQL_DEFAULT_ROWS = 1000
+_UDD_SQL_MAX_ROWS = 5000
+
+_SQL_PARAMS: tuple[ParamSpec, ...] = (
+    ParamSpec("sql", "str", flag="--sql", repeatable=True, default=(),
+              help="one read-only SQL statement; repeatable, at most 10"),
+    ParamSpec("max_rows", "int", flag="--max-rows",
+              default=_UDD_SQL_DEFAULT_ROWS,
+              minimum=1, maximum=_UDD_SQL_MAX_ROWS,
+              help="rows kept per --sql statement (1..5000)"),
+)
+
+_UDD_PARAMS: tuple[ParamSpec, ...] = _UDD_QUERY_PARAMS + _SQL_PARAMS + (
     ParamSpec("list_datasets", "bool", flag="--list-datasets", default=False,
               boolean=True,
               help="print the dataset catalog without contacting the database"),

@@ -297,9 +297,9 @@ class ModuleFlagSurfaceTest(unittest.TestCase):
 
     def test_udd_flags(self):
         self.assertEqual(self.flags["udd"], {
-            "--source", "--dataset", "--release", "--limit", "--dsn",
-            "--timeout", "--list-datasets", "--json", "--verbose",
-            "--env-file",
+            "--source", "--dataset", "--release", "--limit", "--sql",
+            "--max-rows", "--dsn", "--timeout", "--list-datasets",
+            "--json", "--verbose", "--env-file",
         })
 
     def test_bts_flags(self):
@@ -394,7 +394,7 @@ class SpecReuseAndBoundariesTest(unittest.TestCase):
         investigate_names = {
             param.name for param in MODULE_SPECS["investigate"]
         }
-        for action_only in ("list_datasets",):
+        for action_only in ("list_datasets", "sql", "max_rows"):
             self.assertNotIn(action_only, investigate_names)
 
     def test_action_switches_have_no_env_keys(self):

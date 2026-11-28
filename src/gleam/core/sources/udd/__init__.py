@@ -23,15 +23,21 @@ injection seams exist in this package: offline tests patch
 from __future__ import annotations
 
 from .catalog import DATASETS, DATASETS_TEMPLATE_VERSION, DATASET_NAMES
-from .client import UddClient, UddPolicy, UddResult
+from .client import UddClient, UddPolicy, UddResult, UddSqlResult, UddSqlStatement
 from .catalog import list_datasets
+from .sql import DEFAULT_MAX_SQL_ROWS, MAX_SQL_ROWS, SQL_TEMPLATE_VERSION
 
 __all__ = [
     "DATASETS",
     "DATASETS_TEMPLATE_VERSION",
     "DATASET_NAMES",
+    "DEFAULT_MAX_SQL_ROWS",
+    "MAX_SQL_ROWS",
+    "SQL_TEMPLATE_VERSION",
     "UddClient",
     "UddPolicy",
     "UddResult",
+    "UddSqlResult",
+    "UddSqlStatement",
     "list_datasets",
 ]
