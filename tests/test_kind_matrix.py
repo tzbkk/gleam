@@ -357,21 +357,24 @@ class SearxngMatrix(MatrixTestCase):
 
 
 class ServeMatrix(MatrixTestCase):
-    """(ok, serve-stopped) via the entry's faked internal chain: a
-    real registry loads in a tmp store, the panel server and
+    """(ok, serve-stopped) via the entry's faked internal chain: one
+    real task file loads next to a tmp store, the panel server and
     scheduler are faked to an immediate graceful stop, and the
     handlers-installer fires the stop from a side thread (a live
     serve would block on its loop forever)."""
 
     def test_serve_ok_serve_stopped(self):
-        with tempfile.TemporaryDirectory() as store:
-            with open(os.path.join(store, "gleam-sigma.tasks.json"),
-                      "w", encoding="utf-8") as fh:
-                json.dump({"tasks": []}, fh)
+        with tempfile.TemporaryDirectory() as tmp:
+            store = os.path.join(tmp, "store")
+            task = os.path.join(tmp, "store-check.yml")
+            os.mkdir(store)
+            with open(task, "w", encoding="utf-8") as fh:
+                fh.write("every: 1h\nrun:\n  - check: {}\n")
             with faked_serve_run():
                 out, err = io.StringIO(), io.StringIO()
                 with redirect_stdout(out), redirect_stderr(err):
-                    code = serve_main(["--store", store, "--json"])
+                    code = serve_main(
+                        ["--store", store, "--task", task, "--json"])
         self.assertEqual(err.getvalue(), "", err.getvalue())
         payload = json.loads(out.getvalue())
         self.assertCombo(code, payload, "ok", KIND_SERVE_STOPPED)

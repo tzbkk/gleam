@@ -359,21 +359,19 @@ def build_investigate_no_final_report():
 def build_serve_stopped_ok():
     """(ok, serve-stopped): the REAL serve run() through the faked
     internal chain (a live serve would block on its loop forever):
-    a one-task registry loads, the panel server and scheduler are
+    one real task file loads, the panel server and scheduler are
     faked to an immediate graceful stop, and the frozen clock pins
-    uptime_s. The store carries a real check task so the registry
-    path is exercised; the fake scheduler runs no cycle."""
+    uptime_s. The task is a real check task so the loader path is
+    exercised; the fake scheduler runs no cycle."""
 
     with _tmp_cwd():
         store = "golden-serve-store"
         os.makedirs(store)
-        with open(os.path.join(store, "gleam-sigma.tasks.json"), "w",
-                  encoding="utf-8") as fh:
-            json.dump({"tasks": [{"name": "store-check",
-                                  "type": "check", "interval_s": 60,
-                                  "params": {}}]}, fh)
+        task = "golden-serve-check.yml"
+        with open(task, "w", encoding="utf-8") as fh:
+            fh.write("every: 1h\nrun:\n  - check: {}\n")
         with faked_serve_run(http_requests=3, uptime_s=5.0):
-            return serve_entry.run(argv=["--store", store])
+            return serve_entry.run(argv=["--store", store, "--task", task])
 
 
 #: The pinned golden registry: one entry per serialized combo.

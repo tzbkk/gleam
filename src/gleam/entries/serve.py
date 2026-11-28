@@ -4,55 +4,63 @@
 # entry module.
 """serve - run the task scheduler and its read-only web panel
 
-Run scheduled investigate/check tasks from the store's task registry
-(`<store>/gleam-sigma.tasks.json`, authored per docs/serve.md) and
-serve a read-only HTML panel of the evidence store at
-http://127.0.0.1:8090. The command stays in the foreground; stop it
-with Ctrl-C (SIGINT) or SIGTERM, or from another terminal with
-`gleam serve --stop`.
+Run the task files named with --task (YAML, one task each, authored
+per docs/serve.md) and serve a read-only HTML panel of the evidence
+store at http://127.0.0.1:8090. A task is a clock-aligned period
+(`every`), an optional Starlark `pre-run` snippet, a `run` list of
+steps (each one module with its flags as parameters, plus an
+optional `post-run` snippet), and variables that persist across
+cycles. The command stays in the foreground; stop it with Ctrl-C
+(SIGINT) or SIGTERM, or from another terminal with `gleam serve
+--stop`.
 
 Scheduling semantics:
-  - every task runs on a fixed interval measured from its last
-    completion;
-  - a failed run consumes its slot (the next attempt is a full
-    interval later);
+  - `every` is aligned to clock boundaries (`1h` = each full hour);
+  - the next run is the first boundary after a cycle finishes, so a
+    cycle is never overlapped and a failed one is not retried early;
   - missed time after downtime catches up (overdue tasks run first);
-  - at most one task subprocess runs at any instant.
+  - at most one task subprocess runs at any instant, and every child
+    is killed after --kill-after.
 
 Usage: gleam serve [flags]
 
 Flags:
-  --store DIR        evidence store root to schedule over and serve
-                     (default runs)
-  --bind ADDRESS     address to bind the panel to (default 127.0.0.1)
-  --port N           port to serve the panel on, 1..65535 (default
-                     8090)
-  --stop             stop the serve process recorded for this store;
-                     combines only with --store
-  --status           report whether serve is running for this store
-                     (exit 0 running, 1 not running); combines only
-                     with --store
-   --json             print the machine-readable Result envelope (the
-                       shutdown summary; run mode only)
-   --verbose          narrate progress to stderr (mutually exclusive
+  --task FILE         task file (YAML); repeatable, at least one
+  --store DIR         evidence store root to schedule over and serve
+                      (default runs)
+  --kill-after DURATION
+                      kill a child that runs longer (a number followed
+                      by one of s, m, h, d, w; default 1h)
+  --bind ADDRESS      address to bind the panel to (default 127.0.0.1)
+  --port N            port to serve the panel on, 1..65535 (default
+                      8090)
+  --stop              stop the serve process recorded for this store;
+                      combines only with --store
+  --status            report whether serve is running for this store
+                      (exit 0 running, 1 not running); combines only
+                      with --store
+  --json              print the machine-readable Result envelope (the
+                      shutdown summary; run mode only)
+  --verbose           narrate progress to stderr (mutually exclusive
                       with --json; allowed with --stop/--status)
 
 There is no --start: serve has no external runner to hand the
 process to, so backgrounding belongs to the operating system (nohup,
-tmux, systemd — see docs/serve.md).
+tmux, systemd; see docs/serve.md).
 
 Output and exit codes: run mode prints its Result when it stops (a
-clean stop is status ok). Usage, registry, and state validation
+clean stop is status ok). Usage, task-file, and state validation
 errors exit 2 with a stderr diagnostic and no Result; a bind failure
 exits 1; a second Ctrl-C/SIGTERM during shutdown exits 130/143.
 
 Storage: writes only flat store-root scheduler files (the pid file
-`gleam-sigma.pid` and the history `gleam-sigma.state.json`); run
-evidence still lands only in per-run directories.
+`gleam-sigma.pid` and the history and variables file
+`gleam-sigma.state.json`); run evidence still lands only in per-run
+directories.
 
 Examples:
-  python -m gleam serve --store runs
-  python -m gleam serve --store runs --port 9000 --json
+  python -m gleam serve --task store-check.yml --store runs
+  python -m gleam serve --task a.yml --task b.yml --kill-after 30m --json
   python -m gleam serve --status --store runs
   python -m gleam serve --stop --store runs
 """
@@ -77,7 +85,7 @@ Examples:
 # wrapper around ServeState.record_cycle (single writer: the
 # scheduler thread). Bind failure raises the module-private
 # _BindFailure: one stderr line, exit 1, no Result (S6). Exit codes:
-# usage/registry/state -> 2; clean stop -> 0; bind failure -> 1;
+# usage/task-file/state -> 2; clean stop -> 0; bind failure -> 1;
 # second signal -> 130/143.
 
 from __future__ import annotations
@@ -96,8 +104,9 @@ from gleam.core.result import (
     exit_code_for,
     finalize,
 )
+from gleam.core.serve.duration import parse_duration
 from gleam.core.serve.http import make_panel_server
-from gleam.core.serve.registry import load_registry
+from gleam.core.serve.registry import load_tasks
 from gleam.core.serve.scheduler import (
     STOP_WAIT_S,
     Scheduler,
@@ -179,7 +188,7 @@ def run(
     **overrides: object,
 ) -> Result:
     """Function API for RUN MODE with the same capability as
-    :func:`main`: loads the registry and state, binds the panel,
+    :func:`main`: loads the task files and state, binds the panel,
     runs the scheduler, and returns the finalized serve-stopped
     :class:`gleam.core.result.Result` once shutdown completes (the
     caller renders it and maps the exit code). Blocking: it returns
@@ -278,9 +287,11 @@ def _execute(config: BoundConfig,
     raises :class:`_BindFailure` (no Result is possible)."""
     store = config.store
     started = time.time()
-    tasks = load_registry(store)
+    kill_after_s = parse_duration(config.kill_after,
+                                  where="flag --kill-after", minimum_s=1)
+    tasks = load_tasks(config.task)
     state = load_state(store, [task.name for task in tasks])
-    verbose(f"registry: {len(tasks)} task(s) in {store}")
+    verbose(f"tasks: {len(tasks)} loaded; kill-after {kill_after_s}s")
     try:
         server = make_panel_server(store, tasks, state,
                                    bind=config.bind, port=config.port)
@@ -298,7 +309,8 @@ def _execute(config: BoundConfig,
 
     state.record_cycle = _counting_record
     scheduler = Scheduler(store, tasks, state,
-                          runner=_tracking_runner(counters))
+                          runner=_tracking_runner(counters),
+                          kill_after_s=kill_after_s)
     scheduler_thread = threading.Thread(
         target=scheduler.run, name="gleam-serve-scheduler", daemon=True)
     http_thread = threading.Thread(
@@ -494,8 +506,9 @@ def _discover(store: str) -> tuple[int | None, str, int]:
 
 def _action_usage_error(argv: Sequence[str], action: str) -> None:
     """Refuse every flag an action cannot combine with (S6): --bind,
-    --port, and --json in either spelling; --store is the one allowed
-    companion and --verbose is permitted (stderr narration only)."""
+    --port, --json, --task, and --kill-after in either spelling; --store
+    is the one allowed companion and --verbose is permitted (stderr
+    narration only)."""
     clashes = []
     for token in argv:
         if token == "--json":
@@ -504,6 +517,11 @@ def _action_usage_error(argv: Sequence[str], action: str) -> None:
             clashes.append("--bind")
         elif token == "--port" or token.startswith("--port="):
             clashes.append("--port")
+        elif token == "--task" or token.startswith("--task="):
+            clashes.append("--task")
+        elif (token == "--kill-after"
+              or token.startswith("--kill-after=")):
+            clashes.append("--kill-after")
     if clashes:
         raise UsageError(
             f"serve: --{action} combines only with --store (and "

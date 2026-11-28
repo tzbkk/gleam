@@ -331,7 +331,7 @@ class ModuleFlagSurfaceTest(unittest.TestCase):
         # nothing from .env; --stop/--status are terminal actions.
         self.assertEqual(self.flags["serve"], {
             "--stop", "--status", "--bind", "--port", "--store",
-            "--json", "--verbose",
+            "--task", "--kill-after", "--json", "--verbose",
         })
 
     def test_investigate_uses_fetch_prefixed_flags(self):

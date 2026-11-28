@@ -605,6 +605,11 @@ _SERVE_PARAMS: tuple[ParamSpec, ...] = (
               help="port to serve the panel on (1..65535)"),
     ParamSpec("store", "str", flag="--store", default="runs",
               help="evidence store root to schedule over and serve"),
+    ParamSpec("task", "str", flag="--task", repeatable=True, default=(),
+              help="task file (YAML); repeatable, at least one"),
+    ParamSpec("kill_after", "str", flag="--kill-after", default="1h",
+              help="kill a child that runs longer than this "
+                   "duration (number + s/m/h/d/w)"),
     _JSON_PARAM,
     _VERBOSE_PARAM,
 )
