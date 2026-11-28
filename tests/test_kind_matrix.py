@@ -404,13 +404,15 @@ class InvestigateMatrix(MatrixTestCase):
         self.assertCombo(code, payload, "failed", KIND_NO_FINAL_REPORT)
 
     def test_investigate_failed_invalid_report(self):
-        # Three forged finishes exceed the default repair budget (2).
+        # Five forged finishes exceed the default repair budget (4).
         script = ScriptedModel([
             tool_call_turn("c-1", "fetch_udd",
                            {"action": "fetch", "datasets": ["sources"]}),
             forged_finish_turn("c-2"),
             forged_finish_turn("c-3"),
             forged_finish_turn("c-4"),
+            forged_finish_turn("c-5"),
+            forged_finish_turn("c-6"),
         ])
         code, payload = _inv_main_json(script)
         self.assertCombo(code, payload, "failed", KIND_INVALID_REPORT)

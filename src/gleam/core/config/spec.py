@@ -528,7 +528,7 @@ _INVESTIGATE_PARAMS: tuple[ParamSpec, ...] = _UDD_QUERY_PARAMS + (
               minimum=1, maximum=2000,
               help="fetch_udd exposed-rows budget; CLI/function-arg only"),
     ParamSpec("max_report_repairs", "int", flag="--max-report-repairs",
-              default=2, minimum=0,
+              default=4, minimum=0,
               help="bounded final-report repair attempts"),
     ParamSpec("origin", "str", flag="--origin",
               help="provenance free text recorded verbatim as the "

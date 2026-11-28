@@ -207,7 +207,7 @@ class FakeFetcher:
     """Deterministic fetcher double (no network, fixed outcome)."""
 
     def __init__(self, body: bytes, url="http://example.org/x",
-                 content_type="text/plain"):
+                 content_type="text/plain", status=200):
         self.policy = {"max_bytes": 262144, "timeout_s": 15.0,
                        "max_redirects": 3, "max_requests": 12,
                        "min_interval_s": 1.0, "user_agent": "test"}
@@ -216,13 +216,14 @@ class FakeFetcher:
         self._url = url
         self._body = body
         self._content_type = content_type
+        self._status = status
 
     def fetch(self, url, headers=None):
         self.request_count += 1
-        hop = HopResult(url=self._url, status=200,
+        hop = HopResult(url=self._url, status=self._status,
                         headers={"content-type": [self._content_type]},
                         body=self._body)
-        return FetchOutcome(ok=True, status=200, final_url=self._url,
+        return FetchOutcome(ok=True, status=self._status, final_url=self._url,
                             redirect_chain=[], body=self._body,
                             hops=[hop])
 
@@ -465,7 +466,7 @@ class InvestigateTerminals(unittest.TestCase):
             self.assertEqual(result.data["status_detail"], "model-error")
             self.assertEqual(result.errors[0].code, "model-error")
 
-    def test_invalid_report_two_repairs_then_terminal(self):
+    def test_invalid_report_four_repairs_then_terminal(self):
         with tempfile.TemporaryDirectory() as store:
             with udd_patch() as udd_cls:
                 udd_cls.return_value.query.return_value = make_udd_result()
@@ -476,6 +477,8 @@ class InvestigateTerminals(unittest.TestCase):
                     forged_finish_turn("c-2"),
                     forged_finish_turn("c-3"),
                     forged_finish_turn("c-4"),
+                    forged_finish_turn("c-5"),
+                    forged_finish_turn("c-6"),
                 ])
                 with model_patch(script):
                     result = inv.run(**run_kwargs(store))
@@ -487,17 +490,17 @@ class InvestigateTerminals(unittest.TestCase):
                                   list)
             summary = read_run_json(only_run_dir(store))
             self.assertEqual(summary["status"], "invalid-report")
-            self.assertEqual(summary["counts"]["rounds"], 4)
+            self.assertEqual(summary["counts"]["rounds"], 6)
             finish_rounds = [r for r in summary["rounds"]
                              if any(tc["name"] == "finish_investigation"
                                     for tc in r["tool_calls"])]
-            self.assertEqual(len(finish_rounds), 3)
-            # the first two rejections were fed back as tool results
+            self.assertEqual(len(finish_rounds), 5)
+            # the default budget's four rejections were fed back
             tool_contents = [m["content"] for m in script.seen_messages[-1]
                              if m.get("role") == "tool"]
             self.assertEqual(
                 sum('"accepted": false' in content
-                    for content in tool_contents), 2)
+                    for content in tool_contents), 4)
             self.assertFalse(any('"accepted": true' in content
                                  for content in tool_contents))
 
@@ -1817,11 +1820,13 @@ class DismissedLinksGate(unittest.TestCase):
                                      "repository"}]), ctx), [])
 
     def test_dismissal_without_reason_rejected(self):
-        search = FakeSearchClient(search_result_with_github(self.TOPIC))
+        url = "https://github.com/some/fork"
+        search = FakeSearchClient(search_result_with_github(url))
         with gate_ctx(search_client=search) as ctx:
             payload = ctx.tool_search_web({"query": "ncdu fork"})
-            problems = inv.validate_report(self._report(
-                payload, [{"url": self.TOPIC, "reason": " "}]), ctx)
+            report = report_citing_search(payload, url=url, quote=url)
+            report["dismissed_links"] = [{"url": url, "reason": " "}]
+            problems = inv.validate_report(report, ctx)
         self.assertTrue(any("dismissed_links[0].reason must be a "
                             "non-empty string" in p for p in problems))
         self.assertTrue(any(p.startswith("uncovered GitHub repository")
@@ -1854,8 +1859,7 @@ class DismissedLinksGate(unittest.TestCase):
         with gate_ctx(search_client=search) as ctx:
             payload = ctx.tool_search_web({"query": "ncdu fork"})
             state = ctx.tool_inspect_report_state({})
-            self.assertEqual(state["uncovered_repositories"],
-                             ["github.com/topics/yoran-heling"])
+            self.assertEqual(state["uncovered_repositories"], [])
             self.assertEqual(state["github_links"][0], {
                 "repository": "topics/yoran-heling",
                 "url": "github.com/topics/yoran-heling",
@@ -1895,6 +1899,38 @@ class DismissedLinksGate(unittest.TestCase):
                 payload, self.TOPIC), ctx)
         self.assertTrue(any("dismissed_links must be an array" in p
                             for p in problems))
+
+
+class UrlGateNormalization(unittest.TestCase):
+    """The URL gate compares spelling-insensitively for a trailing
+    slash and scheme/host case, and a rejection names the spellings the
+    cited observations actually exposed."""
+
+    OBSERVED = "https://example.org/Path/"
+
+    def _problems(self, candidate, quote=None):
+        with gate_ctx(search_client=FakeSearchClient(
+                search_result_with_github(self.OBSERVED))) as ctx:
+            payload = ctx.tool_search_web({"query": "ncdu"})
+            report = report_citing_search(
+                payload, url=candidate, quote=quote or candidate)
+            return inv.validate_report(report, ctx)
+
+    def test_trailing_slash_and_host_case_accepted(self):
+        for candidate in ("https://example.org/Path",
+                          "https://EXAMPLE.org/Path",
+                          "HTTPS://Example.org/Path/"):
+            with self.subTest(candidate=candidate):
+                self.assertEqual(
+                    self._problems(candidate, quote=self.OBSERVED), [])
+
+    def test_different_path_still_rejected_and_hint_names_observed(self):
+        problems = self._problems("https://example.org/Other",
+                                  quote=self.OBSERVED)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("not among the URLs observed", problems[0])
+        self.assertIn("observed spellings there:", problems[0])
+        self.assertIn("https://example.org/Path", problems[0])
 
 
 class QuoteVerbatimValidation(unittest.TestCase):
@@ -1987,6 +2023,113 @@ class QuoteVerbatimValidation(unittest.TestCase):
         self.assertEqual(self._problems("disk usage"), [])
 
 
+class DiscoverySurfaceGate(unittest.TestCase):
+    """Which links the repository gate may ever see: only a 2xx page
+    contributes, and GitHub site pages never become anybody's duty."""
+
+    def test_error_page_links_are_not_discovered(self):
+        page = (b'<html><body><a href="https://github.com/features/'
+                b'copilot">Copilot</a></body></html>')
+        fetcher = FakeFetcher(page, url="https://github.com/yorhel/ncdu",
+                              content_type="text/html", status=404)
+        with gate_ctx(fetcher=fetcher) as ctx:
+            payload = ctx.tool_fetch_url({"url": "https://github.com/"
+                                                 "yorhel/ncdu"})
+            self.assertEqual(payload["status"], 404)
+            self.assertEqual(ctx.discovered_github_repos, {})
+
+    def test_success_page_links_are_discovered(self):
+        page = (b'<html><body><a href="https://github.com/dundee/gdu">'
+                b"gdu</a></body></html>")
+        fetcher = FakeFetcher(page, url="https://dev.yorhel.nl/ncdu",
+                              content_type="text/html")
+        with gate_ctx(fetcher=fetcher) as ctx:
+            ctx.tool_fetch_url({"url": "https://dev.yorhel.nl/ncdu"})
+            self.assertEqual(ctx.discovered_github_repos,
+                             {"dundee/gdu": "github.com/dundee/gdu"})
+
+    def test_site_pages_stay_in_the_ledger_but_do_not_gate(self):
+        page = (b'<html><body>'
+                b'<a href="https://github.com/topics/disk-usage">topic</a>'
+                b'<a href="https://github.com/dundee/gdu">gdu</a>'
+                b'</body></html>')
+        fetcher = FakeFetcher(page, url="https://example.org/x",
+                              content_type="text/html")
+        with gate_ctx(fetcher=fetcher) as ctx:
+            ctx.tool_fetch_url({"url": "https://example.org/x"})
+            state = ctx.tool_inspect_report_state({})
+        self.assertEqual(state["uncovered_repositories"],
+                         ["github.com/dundee/gdu"])
+        self.assertEqual([link["repository"]
+                          for link in state["github_links"]],
+                         ["dundee/gdu", "topics/disk-usage"])
+
+    def test_reserved_segments_are_site_pages_but_real_owners_are_not(self):
+        self.assertTrue(inv._is_github_site_path("topics/disk-usage"))
+        self.assertTrue(inv._is_github_site_path("features/copilot"))
+        self.assertTrue(inv._is_github_site_path("contact/report-content"))
+        self.assertFalse(inv._is_github_site_path("github/roadmap"))
+        self.assertFalse(inv._is_github_site_path("yorhel/ncdu"))
+
+
+class FetchErrorStatus(unittest.TestCase):
+    """A 4xx page is an unknown, not a finding: the payload says so and
+    the run records the call as an error."""
+
+    def test_404_payload_carries_the_error(self):
+        page = b"<html><body><p>Not Found</p></body></html>"
+        fetcher = FakeFetcher(page, url="https://github.com/yorhel/ncdu",
+                              content_type="text/html", status=404)
+        with gate_ctx(fetcher=fetcher) as ctx:
+            payload = ctx.tool_fetch_url(
+                {"url": "https://github.com/yorhel/ncdu"})
+        self.assertEqual(payload["status"], 404)
+        self.assertEqual(payload["error"]["kind"], "http-404")
+        self.assertIn("unknown", payload["note"])
+        self.assertIn("Not Found", payload["body_text"])
+
+    def test_404_call_is_recorded_as_an_error_in_the_run(self):
+        page = b"<html><body><p>Not Found</p></body></html>"
+        fetcher = FakeFetcher(page, url="https://github.com/yorhel/ncdu",
+                              content_type="text/html", status=404)
+
+        def finish(messages):
+            for message in reversed(messages):
+                if message.get("role") != "tool":
+                    continue
+                payload = json.loads(message["content"])
+                if payload.get("requested_url"):
+                    return tool_call_turn(
+                        "f-2", "finish_investigation",
+                        report_citing_search(
+                            payload,
+                            url="https://github.com/yorhel/ncdu",
+                            quote="Not Found"))
+            raise AssertionError("no fetch result in messages")
+
+        with tempfile.TemporaryDirectory() as store:
+            script = ScriptedModel([
+                tool_call_turn("f-1", "fetch_url",
+                               {"url": "https://github.com/yorhel/ncdu"}),
+                finish,
+            ])
+            with patch("gleam.entries.investigate.Fetcher",
+                       return_value=fetcher), model_patch(script):
+                result = inv.run(**run_kwargs(store))
+            self.assertEqual(result.status, "ok", result.data["detail"])
+            run_dir = only_run_dir(store)
+            summary = read_run_json(run_dir)
+            with open(os.path.join(run_dir, "rounds", "0001.json"),
+                      encoding="utf-8") as fh:
+                round_doc = json.load(fh)
+        self.assertEqual(round_doc["tool_calls"][0]["result_kind"], "error")
+        self.assertEqual(round_doc["tool_calls"][0]["error"]["kind"],
+                         "http-404")
+        self.assertTrue(summary["errors"][0].startswith(
+            "round 1/fetch_url: http-404:"))
+        self.assertEqual(summary["counts"]["tool_calls"], 1)
+
+
 class UncoveredRepoGateRepairLoop(unittest.TestCase):
     def test_rejection_reaches_repair_loop_then_fixed_report_passes(self):
         """End to end: the gate rejection is fed back as a repair tool
@@ -2049,13 +2192,68 @@ class UncoveredRepoGateRepairLoop(unittest.TestCase):
                 summary["final_report"]["candidates"][0]["url"],
                 "https://github.com/BratishkaErik/ncdu")
 
+    def test_rejection_ledger_applies_the_drafts_own_dismissals(self):
+        """A rejected draft's ledger subtracts its valid dismissals, so
+        problems and ledger.uncovered_repositories agree (the round-30
+        contradiction: 19 problems against 28 ledger entries)."""
+
+        dismissed_url = "https://github.com/some/fork"
+        remaining_url = "https://github.com/other/project"
+
+        def finish(call_id):
+            def build(messages):
+                for message in reversed(messages):
+                    if message.get("role") != "tool":
+                        continue
+                    payload = json.loads(message["content"])
+                    if payload.get("engine") == inv.SEARCH_ENGINE:
+                        report = report_citing_search(
+                            payload, url=dismissed_url,
+                            quote=dismissed_url)
+                        report["dismissed_links"] = [{
+                            "url": dismissed_url,
+                            "reason": "unrelated project named on the "
+                                      "same search result page"}]
+                        return tool_call_turn(
+                            call_id, "finish_investigation", report)
+                raise AssertionError("no search tool result in messages")
+            return build
+
+        with tempfile.TemporaryDirectory() as store:
+            search = FakeSearchClient(search_result_with_github(
+                dismissed_url, remaining_url))
+            script = ScriptedModel([
+                tool_call_turn("f-1", "search_web", {"query": "ncdu"}),
+                finish("f-2"),
+                tool_call_turn("f-3", "github",
+                               {"action": "repo", "owner": "other",
+                                "repo": "project"}),
+                finish("f-4"),
+            ])
+            with patch("gleam.entries.investigate.SearxngClient",
+                       return_value=search), \
+                    patch("gleam.entries.investigate.GithubClient",
+                          return_value=FakeGithubClient(
+                              github_ok_result())), \
+                    model_patch(script):
+                result = inv.run(**run_kwargs(store))
+            self.assertEqual(result.status, "ok", result.data["detail"])
+            feedback = json.loads(script.seen_messages[2][-1]["content"])
+        self.assertEqual(len(feedback["problems"]), 1)
+        self.assertIn("github.com/other/project", feedback["problems"][0])
+        self.assertEqual(feedback["ledger"]["uncovered_repositories"],
+                         ["github.com/other/project"])
+        self.assertEqual(feedback["ledger"]["dismissed_repositories"],
+                         ["some/fork"])
+
     def test_dismissal_after_rejection_is_accepted(self):
-        """The run9 shape: a topic URL the model cannot engage is
+        """The run9 shape: a repository URL the model cannot engage is
         declared with a reason after the gate rejects the first
         submission; the resubmitted report is accepted and the reason
         lands in run.json."""
 
-        topic = "https://github.com/topics/yoran-heling"
+        topic = "https://github.com/some/fork"
+        reason = "A fork without original code"
 
         def finish(call_id, dismissed):
             def build(messages):
@@ -2068,10 +2266,7 @@ class UncoveredRepoGateRepairLoop(unittest.TestCase):
                             payload, url=topic, quote=topic)
                         if dismissed:
                             report["dismissed_links"] = [{
-                                "url": topic,
-                                "reason": "GitHub topic page listing "
-                                          "repositories, not a "
-                                          "repository"}]
+                                "url": topic, "reason": reason}]
                         return tool_call_turn(call_id,
                                               "finish_investigation",
                                               report)
@@ -2092,9 +2287,7 @@ class UncoveredRepoGateRepairLoop(unittest.TestCase):
             summary = read_run_json(only_run_dir(store))
             self.assertEqual(
                 summary["final_report"]["dismissed_links"],
-                [{"url": topic,
-                  "reason": "GitHub topic page listing repositories, "
-                            "not a repository"}])
+                [{"url": topic, "reason": reason}])
 
     def test_covered_dismissal_is_removed_after_feedback(self):
         topic = "https://github.com/topics/yoran-heling"

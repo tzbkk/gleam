@@ -74,7 +74,7 @@ Flags, grouped:
                             one request per second)
     --repology-timeout SECONDS   Repology request timeout (default 15)
     --max-report-repairs N  repair attempts for a rejected final
-                            report (default 2)
+                            report (default 4)
 
   Fetch policy:
     --fetch-max-bytes N     per-fetch byte cap (default 300000)
@@ -450,20 +450,51 @@ def _quote_verbatim(quote: str, exposed: str) -> bool:
 
 
 def _norm_url(url: str) -> str:
-    """Minimal normalization (fragment strip) for candidate-URL vs
-    evidence-URL comparison."""
+    """Comparison normalization: fragment strip, lowercase scheme and
+    host, and no trailing slash on a non-root path.
+
+    A trailing slash is a spelling difference, not an identity
+    difference, so ``/x`` and ``/x/`` compare equal; the path case and
+    the query stay significant (both are identity-bearing)."""
 
     try:
         parsed = urllib.parse.urlsplit(url)
     except ValueError:
         return url
+    path = parsed.path
+    if path == "/":
+        path = ""
+    elif path.endswith("/"):
+        path = path.rstrip("/")
     return urllib.parse.urlunsplit(
-        (parsed.scheme, parsed.netloc, parsed.path, parsed.query, ""))
+        (parsed.scheme.lower(), parsed.netloc.lower(), path,
+         parsed.query, ""))
 
 
 #: GitHub owner/repo segment shape for the uncovered-repository gate
 #: (kept simple by design: no length bounds, no single-dot exclusions).
 _GITHUB_REPO_SEGMENT = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+#: GitHub first-path segments that are site pages, never repository
+#: owners. Deliberately conservative: real organisations such as
+#: ``github`` stay out. Discovery still records these links (a dismissal
+#: keeps working); only the uncovered-repository gate skips them.
+_GITHUB_SITE_OWNERS = frozenset({
+    "about", "apps", "blog", "changelog", "codespaces", "collections",
+    "contact", "customer-stories", "education", "enterprise", "events",
+    "features", "join", "login", "marketplace", "mobile", "new",
+    "notifications", "open-source", "orgs", "organizations", "pricing",
+    "pro", "readme", "resources", "security", "settings", "signup",
+    "site", "solutions", "sponsors", "topics", "users",
+})
+
+
+def _is_github_site_path(key: str) -> bool:
+    return key.split("/", 1)[0].lower() in _GITHUB_SITE_OWNERS
+
+
+def _is_2xx(status: object) -> bool:
+    return isinstance(status, int) and 200 <= status < 300
 
 
 def github_repo_of_url(url: object) -> tuple[str, str] | None:
@@ -501,10 +532,14 @@ def github_repo_of_url(url: object) -> tuple[str, str] | None:
 def uncovered_github_repos(discovered: dict[str, str],
                            covered: set[str]) -> list[str]:
     """Display forms (in discovery order) of GitHub repositories
-    observed on the discovery surfaces but never engaged this run."""
+    observed on the discovery surfaces but never engaged this run.
+
+    GitHub site pages (``topics/...``, ``features/...``) parse like a
+    repository, so they stay in ``discovered`` for dismissing, but they
+    are nobody's duty in this report and never gate it."""
 
     return [display for key, display in discovered.items()
-            if key not in covered]
+            if key not in covered and not _is_github_site_path(key)]
 
 
 def _error_dict(item: DiagnosticItem) -> dict:
@@ -824,16 +859,24 @@ class InvestigationContext:
             case _:
                 return "ok"
 
-    def report_state(self) -> dict:
-        """Return the current GitHub discovery and coverage ledger."""
+    def report_state(self, dismissed: set[str] | None = None) -> dict:
+        """Return the current GitHub discovery and coverage ledger.
+
+        ``dismissed`` is a draft's valid dismissal keys: subtracting
+        them keeps a rejection payload (and a draft preview) agreeing
+        with its own ``problems`` instead of claiming repositories the
+        draft already handled are still uncovered.
+        """
+
+        excluded = self.covered_github_repos | set(dismissed or ())
         uncovered = uncovered_github_repos(
-            self.discovered_github_repos, self.covered_github_repos)
+            self.discovered_github_repos, excluded)
         links = [
             {"repository": repo, "url": display,
              "covered": repo in self.covered_github_repos}
             for repo, display in sorted(self.discovered_github_repos.items())
         ]
-        return {
+        state = {
             "github_links": links,
             "covered_repositories": sorted(self.covered_github_repos),
             "uncovered_repositories": uncovered,
@@ -841,6 +884,9 @@ class InvestigationContext:
                 "Only an observed, uncovered link may be dismissed with a "
                 "reason. If a repository is already covered, remove it from "
                 "dismissed_links.")}
+        if dismissed:
+            state["dismissed_repositories"] = sorted(dismissed)
+        return state
 
     def tool_inspect_report_state(self, args: dict) -> dict:
         """Expose the current report-relevant ledger without ending a run."""
@@ -856,7 +902,8 @@ class InvestigationContext:
                     "ledger": self.report_state()}
         problems = validate_report(draft, self)
         return {"accepted": not problems, "problems": problems,
-                "ledger": self.report_state(),
+                "ledger": self.report_state(
+                    dismissed=_collect_dismissals(draft, self)),
                 "message": ("draft is ready for finish_investigation"
                              if not problems else
                              "revise the draft and validate it again; this "
@@ -1141,9 +1188,13 @@ class InvestigationContext:
             shown, hidden = links[:link_cap], len(links) - link_cap
             # Discovery surface: the links slice actually shown
             # (hidden overflow links were never exposed; the anchors
-            # array carries the same absolute URLs, no separate pass).
-            for link in shown:
-                self._discover_github_repo(link)
+            # array carries the same absolute URLs, no separate pass),
+            # and only from a 2xx page: an error page's navigation says
+            # nothing about this project (a 404 used to inject a whole
+            # site menu into the repository gate).
+            if _is_2xx(result.status):
+                for link in shown:
+                    self._discover_github_repo(link)
             payload.update({
                 "links": shown,
                 "content_type": content_type,
@@ -1171,6 +1222,13 @@ class InvestigationContext:
                 payload["links_note"] = f"{hidden} more links not shown"
         if result.error:
             payload["error"] = result.error
+        elif result.ok and isinstance(result.status, int) \
+                and 400 <= result.status < 500:
+            payload["error"] = {
+                "kind": f"http-{result.status}",
+                "message": (f"the server answered status {result.status}: "
+                            f"an error page, not the resource")}
+        if payload.get("error"):
             payload["note"] = ("error means unknown, never proof of "
                                "absence or death")
         # Full text kept for read_evidence paging; the exposed segment is
@@ -2051,6 +2109,87 @@ def _string_list(value, what: str, *, allow_empty: bool = False) \
     return value, None
 
 
+def _observed_urls_hint(urls: set[str], limit: int = 8) -> str:
+    """Actionable tail for the URL-gate rejection: the spellings the
+    cited observations actually exposed, so the model can copy one
+    instead of guessing."""
+
+    if not urls:
+        return ("the cited observations exposed no eligible URL, so cite "
+                "an observation that actually showed this URL")
+    ordered = sorted(urls)[:limit]
+    shown = ", ".join(repr(url) for url in ordered)
+    hidden = len(urls) - len(ordered)
+    suffix = f" (+{hidden} more)" if hidden > 0 else ""
+    return f"observed spellings there: {shown}{suffix}"
+
+
+def _collect_dismissals(report: dict, ctx: InvestigationContext,
+                        problems: list[str] | None = None) -> set[str]:
+    """Valid dismissed GitHub repository keys of one draft.
+
+    ``problems`` collects every rejection reason (the finish-time
+    validation); ``None`` collects silently (the rejection ledger and
+    the free draft preview, which must never invent problems).
+    """
+
+    def note(message: str) -> None:
+        if problems is not None:
+            problems.append(message)
+
+    dismissed: set[str] = set()
+    dismissed_links = report.get("dismissed_links")
+    if dismissed_links is None:
+        return dismissed
+    if not isinstance(dismissed_links, list):
+        note("dismissed_links must be an array")
+        return dismissed
+    for i, item in enumerate(dismissed_links):
+        if not isinstance(item, dict):
+            note(f"dismissed_links[{i}] must be an "
+                 f"object with url and reason")
+            continue
+        extra = sorted(set(item) - DISMISSED_LINK_KEYS)
+        if extra:
+            note(f"dismissed_links[{i}] has unknown keys {extra} "
+                 f"(allowed: {sorted(DISMISSED_LINK_KEYS)})")
+        url = item.get("url")
+        reason = item.get("reason")
+        if not isinstance(url, str) or not url.strip():
+            note(f"dismissed_links[{i}].url must be "
+                 f"a non-empty string")
+            continue
+        parsed = github_repo_of_url(url)
+        if parsed is None:
+            note(
+                f"dismissed_links[{i}].url {url!r} is not a "
+                f"GitHub repository URL (use the exact "
+                f"https://github.com/... link a tool result "
+                f"showed)")
+            continue
+        if parsed[0] in ctx.covered_github_repos:
+            note(
+                f"dismissed_links[{i}].url {url!r} is already "
+                f"covered by this run; remove this dismissal entry "
+                f"instead of changing the URL")
+            continue
+        if parsed[0] not in ctx.discovered_github_repos:
+            note(
+                f"dismissed_links[{i}].url {url!r} was not "
+                f"observed in tool results of this run; only "
+                f"links a tool result actually showed may be "
+                f"dismissed")
+            continue
+        if not isinstance(reason, str) or not reason.strip():
+            note(
+                f"dismissed_links[{i}].reason must be a "
+                f"non-empty string: state why this link is not "
+                f"a repository to engage")
+            continue
+        dismissed.add(parsed[0])
+    return dismissed
+
+
 def validate_report(report, ctx: InvestigationContext) -> list[str]:
     problems: list[str] = []
     if not isinstance(report, dict):
@@ -2106,7 +2245,9 @@ def validate_report(report, ctx: InvestigationContext) -> list[str]:
                 problems.append(
                     f"candidates[{i}].url {url!r} is not among the URLs "
                     f"observed by the cited supporting observations "
-                    f"(their fetched URLs / extracted links); "
+                    f"(their fetched URLs / extracted links); matching "
+                    f"ignores a trailing slash and scheme/host case; "
+                    f"{_observed_urls_hint(cited_urls_norm)}; "
                     f"memory-only or unrelated-observation URLs are "
                     f"rejected")
         if not isinstance(cand.get("why"), str) \
@@ -2152,56 +2293,7 @@ def validate_report(report, ctx: InvestigationContext) -> list[str]:
     # declares it in dismissed_links with a reason and the declaration
     # stays visible in the report. Only links a tool result actually
     # showed may be dismissed -- memory URLs stay forbidden.
-    dismissed: set[str] = set()
-    dismissed_links = report.get("dismissed_links")
-    if dismissed_links is not None:
-        if not isinstance(dismissed_links, list):
-            problems.append("dismissed_links must be an array")
-        else:
-            for i, item in enumerate(dismissed_links):
-                if not isinstance(item, dict):
-                    problems.append(f"dismissed_links[{i}] must be an "
-                                    f"object with url and reason")
-                    continue
-                extra = sorted(set(item) - DISMISSED_LINK_KEYS)
-                if extra:
-                    problems.append(
-                        f"dismissed_links[{i}] has unknown keys {extra} "
-                        f"(allowed: {sorted(DISMISSED_LINK_KEYS)})")
-                url = item.get("url")
-                reason = item.get("reason")
-                if not isinstance(url, str) or not url.strip():
-                    problems.append(f"dismissed_links[{i}].url must be "
-                                    f"a non-empty string")
-                    continue
-                parsed = github_repo_of_url(url)
-                if parsed is None:
-                    problems.append(
-                        f"dismissed_links[{i}].url {url!r} is not a "
-                        f"GitHub repository URL (use the exact "
-                        f"https://github.com/... link a tool result "
-                        f"showed)")
-                    continue
-                if parsed[0] in ctx.covered_github_repos:
-                    problems.append(
-                        f"dismissed_links[{i}].url {url!r} is already "
-                        f"covered by this run; remove this dismissal entry "
-                        f"instead of changing the URL")
-                    continue
-                if parsed[0] not in ctx.discovered_github_repos:
-                    problems.append(
-                        f"dismissed_links[{i}].url {url!r} was not "
-                        f"observed in tool results of this run; only "
-                        f"links a tool result actually showed may be "
-                        f"dismissed")
-                    continue
-                if not isinstance(reason, str) or not reason.strip():
-                    problems.append(
-                        f"dismissed_links[{i}].reason must be a "
-                        f"non-empty string: state why this link is not "
-                        f"a repository to engage")
-                    continue
-                dismissed.add(parsed[0])
+    dismissed = _collect_dismissals(report, ctx, problems)
     # Every GitHub repository observed on a discovery surface
     # (search result entries, fetched-page links) must have been
     # engaged by this run -- any github call, or a
@@ -2613,7 +2705,9 @@ def _run_loop(*, ctx: InvestigationContext, store: RunStore,
                         final_validation = problems
                         result_payload = {"accepted": False,
                                            "problems": problems,
-                                           "ledger": ctx.report_state()}
+                                           "ledger": ctx.report_state(
+                                               dismissed=_collect_dismissals(
+                                                   args, ctx))}
                         if finish_repairs > int(
                                 limits["max_report_repairs"]):
                             status, status_detail = "invalid-report", (
@@ -2624,7 +2718,10 @@ def _run_loop(*, ctx: InvestigationContext, store: RunStore,
                         else:
                             result_payload["message"] = (
                                 "report rejected; fix these problems and "
-                                "call finish_investigation again")
+                                "call finish_investigation again — keep "
+                                "the dismissed_links you already stated "
+                                "and add the rest (the ledger below "
+                                "already subtracts them)")
                 else:
                     try:
                         result_payload = ctx.execute(tc.name, args)
