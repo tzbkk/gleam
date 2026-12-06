@@ -273,21 +273,85 @@ def _is_fresh(run_dir: str, now: datetime) -> bool:
     return _in_flight_mtime(run_dir) >= _epoch(now) - STALE_AFTER_S
 
 
-def _in_flight_row(run_id: str, fresh: bool) -> dict:
-    """The C4 row of an in-flight directory: running while fresh,
+def _scheduler_record(store: str, run_id: str, package: str,
+                      started: str | None) -> tuple[str, str] | None:
+    """The scheduler's verdict on a run directory without ``run.json``,
+    as ``(task, status)``, or None when ``gleam-sigma.state.json``
+    does not speak about it.
+
+    The scheduler keeps the task's in-flight item and, per finished
+    cycle, every child's status; a stopped child carries no run_id (a
+    killed child prints no Result), so a directory is matched by its
+    package and by the cycle window its start stamp falls in. A
+    directory started in the cycle the task is on is running however
+    long its files sit still; one inside a finished cycle takes that
+    ``investigate`` child's recorded status, where ``interrupted``
+    stays interrupted and any other token (a child killed by a
+    timeout or crashed before its close-out) reads as failed.
+    """
+    doc = _load_json(os.path.join(store, "gleam-sigma.state.json"))
+    tasks = doc.get("tasks") if doc is not None else None
+    if not isinstance(tasks, dict):
+        return None
+    for task, state in tasks.items():
+        if not isinstance(state, Mapping):
+            continue
+        child = state.get("in_flight")
+        if isinstance(child, Mapping) and child.get("item") == package:
+            began = _stamp(child.get("started_at"))
+            if began is not None and started is not None \
+                    and began <= started:
+                return task, RUNNING_STATUS
+        cycles = state.get("cycles")
+        if not isinstance(cycles, list) or started is None:
+            continue
+        for cycle in cycles:
+            if not isinstance(cycle, Mapping):
+                continue
+            began = _stamp(cycle.get("started_at"))
+            ended = _stamp(cycle.get("finished_at"))
+            if began is None or ended is None \
+                    or not began <= started <= ended:
+                continue
+            for entry in cycle.get("children") or ():
+                if not isinstance(entry, Mapping):
+                    continue
+                if entry.get("module") != "investigate" \
+                        or entry.get("item") != package:
+                    continue
+                recorded = _stamp(entry.get("run_id"))
+                if recorded is not None and recorded != run_id:
+                    continue
+                status = _text(entry, "status")
+                if status:
+                    return task, status
+    return None
+
+
+def _in_flight_row(run_id: str, store: str, now: datetime) -> dict:
+    """The C4 row of an in-flight directory: the scheduler's record
+    when it speaks about the directory, else running while fresh and
     interrupted once it fell silent."""
     package, started = parse_run_id(run_id)
+    record = _scheduler_record(store, run_id, package, started)
+    if record is None:
+        task = ""
+        status = (RUNNING_STATUS
+                  if _is_fresh(os.path.join(store, run_id), now)
+                  else _INTERRUPTED)
+    else:
+        task, status = record
     return {
         "run_id": run_id,
         "package": package,
-        "task": "",
-        "status": RUNNING_STATUS if fresh else _INTERRUPTED,
+        "task": task,
+        "status": status,
         "status_detail": None,
         "started_at": started,
         "finished_at": None,
         "origin": "",
         "summary": "",
-        "running": fresh,
+        "running": status == RUNNING_STATUS,
     }
 
 
@@ -304,15 +368,17 @@ def _in_flight_rows(store: str, now: datetime) -> list[dict]:
         if (name.startswith(".") or not os.path.isdir(run_dir)
                 or not _is_in_flight(run_dir)):
             continue
-        rows.append(_in_flight_row(name, _is_fresh(run_dir, now)))
+        rows.append(_in_flight_row(name, store, now))
     return _newest_first(rows)
 
 
 def scan_running(store: str, *, now: datetime | None = None) -> list[dict]:
-    """The C4 rows of the RUNNING runs: in-flight directories whose
-    latest file is no older than :data:`STALE_AFTER_S` at ``now``,
-    newest first. A silent directory is not here -- :func:`scan_rows`
-    lists it as ``interrupted``."""
+    """The C4 rows of the RUNNING runs: in-flight directories the
+    scheduler's record calls running (the task is on the package in
+    its current cycle) or, without a record, whose latest file is no
+    older than :data:`STALE_AFTER_S` at ``now``, newest first. A
+    silent directory the scheduler settled is not here --
+    :func:`scan_rows` lists it with its recorded status."""
     return [row for row in _in_flight_rows(store, _clock(now))
             if row["running"]]
 
@@ -659,16 +725,17 @@ def _run_log(run_dir: str) -> list[dict]:
 
 
 def run_view(run_dir: str, run_id: str, doc: Mapping[str, Any] | None,
-             now: datetime) -> dict:
+             now: datetime, *, store: str | None = None) -> dict:
     """The run page's data for one run directory (C4).
 
     ``doc`` is the run's ``run.json`` document, or None while it has
     not landed (the package and start then come from the run id).
-    Without ``run.json`` the run is IN FLIGHT and the same silence
-    rule as the rows applies at ``now``: ``running`` while fresh,
-    ``interrupted`` once silent for :data:`STALE_AFTER_S` --
-    whatever status a synthesized document claims. ``raw_report``
-    tells whether ``run.json`` exists.
+    Without ``run.json`` the run is IN FLIGHT and the same rule as the
+    rows applies at ``now``: the scheduler's record when it speaks
+    about the directory (``store``, default the directory's parent),
+    else ``running`` while fresh and ``interrupted`` once silent for
+    :data:`STALE_AFTER_S` -- whatever status a synthesized document
+    claims. ``raw_report`` tells whether ``run.json`` exists.
 
     ``summary`` and ``uncertainties`` exist only for a validated
     report (None otherwise), as do ``observations``; ``errors`` is
@@ -681,16 +748,23 @@ def run_view(run_dir: str, run_id: str, doc: Mapping[str, Any] | None,
         doc = {"package": package, "started_at": started}
     raw_report = os.path.isfile(os.path.join(run_real, "run.json"))
     status = _text(doc, "status")
+    task = _task_of(doc.get("origin"))
     if not raw_report:
-        status = (RUNNING_STATUS if _is_fresh(run_real, now)
-                  else _INTERRUPTED)
+        record = _scheduler_record(
+            store if store is not None else os.path.dirname(run_real),
+            run_id, _text(doc, "package"), _stamp(doc.get("started_at")))
+        if record is None:
+            status = (RUNNING_STATUS if _is_fresh(run_real, now)
+                      else _INTERRUPTED)
+        else:
+            task, status = record
     valid = report_is_valid(doc)
     report = doc["final_report"] if valid else {}
     errors = doc.get("errors")
     return {
         "run_id": run_id,
         "package": _text(doc, "package") or "-",
-        "task": _task_of(doc.get("origin")),
+        "task": task,
         "status": status,
         "status_detail": _stamp(doc.get("status_detail")),
         "started_at": _stamp(doc.get("started_at")),

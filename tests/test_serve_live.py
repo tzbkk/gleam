@@ -426,6 +426,143 @@ class InFlightTest(unittest.TestCase):
                          ("scratch", "-", None, "running"))
 
 
+class SchedulerRecordTest(unittest.TestCase):
+    """An in-flight directory takes the scheduler's record first: the
+    task's in-flight child keeps its run running, a finished cycle's
+    child settles the run without waiting out the silence rule."""
+
+    def state(self, store, *, in_flight=None, cycle=None, task="wnpp"):
+        write_json(os.path.join(store, "gleam-sigma.state.json"), {
+            "version": 2,
+            "tasks": {task: {"variables": {}, "in_flight": in_flight,
+                             "cycles": [cycle] if cycle else []}}})
+
+    def cycle(self, children, *, finished="2026-01-02T03:30:00Z"):
+        return {"started_at": "2026-01-02T03:00:00Z",
+                "finished_at": finished, "status": "interrupted",
+                "duration_s": 1800.0, "children": children}
+
+    def child(self, *, status="interrupted", item="wizznic", run_id=None):
+        return {"exit_code": None, "item": item, "module": "investigate",
+                "run_id": run_id, "status": status, "step": 4}
+
+    def test_a_stopped_child_settles_the_run_without_the_silence_wait(self):
+        with tempfile.TemporaryDirectory() as store:
+            run_id, _ = make_running_dir(store, rounds=2)
+            self.state(store, cycle=self.cycle([self.child()]))
+            row = live.scan_rows(store, now=NOW)[0]
+            running = live.scan_running(store, now=NOW)
+        self.assertEqual(row, {
+            "run_id": run_id, "package": "wizznic", "task": "wnpp",
+            "status": "interrupted", "status_detail": None,
+            "started_at": STAMP_ISO, "finished_at": None, "origin": "",
+            "summary": "", "running": False})
+        self.assertEqual(running, [])
+
+    def test_the_in_flight_child_keeps_a_silent_run_running(self):
+        with tempfile.TemporaryDirectory() as store:
+            run_id, run_dir = make_running_dir(store, rounds=1)
+            age(run_dir, 3600)
+            self.state(store, in_flight={
+                "item": "wizznic", "started_at": "2026-01-02T03:00:00Z",
+                "step": 4})
+            rows = live.scan_rows(store, now=NOW)
+            running = live.scan_running(store, now=NOW)
+        self.assertEqual([(row["run_id"], row["status"], row["running"])
+                          for row in rows],
+                         [(run_id, "running", True)])
+        self.assertEqual([row["run_id"] for row in running], [run_id])
+
+    def test_a_timed_out_child_reads_as_failed_naming_its_token(self):
+        for token in ("timeout", "crashed"):
+            with self.subTest(token=token), \
+                    tempfile.TemporaryDirectory() as store:
+                _run_id, _ = make_running_dir(store, rounds=1)
+                self.state(store, cycle=self.cycle(
+                    [self.child(status=token)]))
+                row = live.scan_rows(store, now=NOW)[0]
+            self.assertEqual((row["status"], row["running"],
+                              live.state_of(row["status"])),
+                             (token, False, "failed"))
+
+    def test_a_child_of_another_package_does_not_claim_the_run(self):
+        with tempfile.TemporaryDirectory() as store:
+            _run_id, run_dir = make_running_dir(store, rounds=1)
+            self.state(store, cycle=self.cycle(
+                [self.child(item="other-package")]))
+            fresh = live.scan_rows(store, now=NOW)[0]
+            age(run_dir, 31 * 60)
+            stale = live.scan_rows(store, now=NOW)[0]
+        self.assertEqual((fresh["status"], fresh["running"]),
+                         ("running", True))
+        self.assertEqual((stale["status"], stale["running"]),
+                         ("interrupted", False))
+
+    def test_a_record_of_another_run_id_does_not_claim_the_directory(self):
+        with tempfile.TemporaryDirectory() as store:
+            run_id, run_dir = make_running_dir(store, rounds=1)
+            age(run_dir, 31 * 60)
+            self.state(store, cycle=self.cycle([self.child(
+                run_id=f"{STAMP}-other-{UUID_C}")]))
+            row = live.scan_rows(store, now=NOW)[0]
+        self.assertEqual((row["run_id"], row["status"]),
+                         (run_id, "interrupted"))
+
+    def test_a_run_started_before_the_in_flight_cycle_falls_back(self):
+        with tempfile.TemporaryDirectory() as store:
+            run_id, run_dir = make_running_dir(
+                store, rounds=1, uuid=UUID_C)
+            age(run_dir, 31 * 60)
+            self.state(store, in_flight={
+                "item": "wizznic", "started_at": "2026-01-02T03:10:00Z",
+                "step": 4})
+            row = live.scan_rows(store, now=NOW)[0]
+        self.assertEqual((row["run_id"], row["status"], row["running"]),
+                         (run_id, "interrupted", False))
+
+    def test_an_older_stopped_run_and_a_newer_live_run_of_one_package(self):
+        with tempfile.TemporaryDirectory() as store:
+            old_id, old_dir = make_running_dir(store, rounds=1)
+            new_id, _ = make_running_dir(store, stamp="20260102T031000Z",
+                                         uuid=UUID_B, rounds=1)
+            age(old_dir, 31 * 60)
+            self.state(store, cycle=self.cycle(
+                [self.child()], finished="2026-01-02T03:09:00Z"),
+                in_flight={"item": "wizznic",
+                           "started_at": "2026-01-02T03:10:00Z",
+                           "step": 4})
+            rows = {row["run_id"]: row for row in live.scan_rows(
+                store, now=NOW)}
+        self.assertEqual((rows[old_id]["status"], rows[old_id]["running"]),
+                         ("interrupted", False))
+        self.assertEqual((rows[new_id]["status"], rows[new_id]["running"]),
+                         ("running", True))
+
+    def test_an_unreadable_state_file_falls_back_to_the_silence_rule(self):
+        with tempfile.TemporaryDirectory() as store:
+            _run_id, run_dir = make_running_dir(store, rounds=1)
+            with open(os.path.join(store, "gleam-sigma.state.json"),
+                      "w", encoding="utf-8") as fh:
+                fh.write("{not json")
+            fresh = live.scan_rows(store, now=NOW)[0]
+            age(run_dir, 31 * 60)
+            stale = live.scan_rows(store, now=NOW)[0]
+        self.assertEqual((fresh["status"], stale["status"]),
+                         ("running", "interrupted"))
+
+    def test_the_run_page_takes_the_same_record(self):
+        with tempfile.TemporaryDirectory() as store:
+            run_id, run_dir = make_running_dir(store, rounds=1)
+            self.state(store, cycle=self.cycle([self.child()]))
+            view = live.run_view(run_dir, run_id, None, NOW)
+            explicit = live.run_view(run_dir, run_id, None, NOW,
+                                     store=store)
+        self.assertEqual((view["task"], view["status"], view["running"]),
+                         ("wnpp", "interrupted", False))
+        self.assertEqual((explicit["task"], explicit["status"]),
+                         ("wnpp", "interrupted"))
+
+
 class StateAndReportTest(unittest.TestCase):
     """``state_of`` and ``report_is_valid``."""
 

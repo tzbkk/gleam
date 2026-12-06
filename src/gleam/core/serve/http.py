@@ -269,7 +269,8 @@ class PanelHandler(BaseHTTPRequestHandler):
             doc = None
         now = _now()
         self._send_html(200, render_run(
-            live.run_view(run_real, run_id, doc, now),
+            live.run_view(run_real, run_id, doc, now,
+                          store=self.server.store),
             live.status_payload(self.server.store, now)))
 
     def _file_view(self, run_id: str, query: str) -> None:

@@ -173,7 +173,7 @@ Below the boxes, every matching run is one solid status band, newest first, at m
 
 ### The run page (`GET /runs/{run_id}`)
 
-A status band in the run's state colour shows `<task>/<run_id>` and the state (`Completed`, `Running`, `Failed` or `Interrupted`; a stored status other than `completed`, `running` or `interrupted` shows as `Failed`). Below it, three sections:
+A status band in the run's state colour shows `<task>/<run_id>` and the state (`Completed`, `Running`, `Failed` or `Interrupted`; any status token other than `completed`, `running` or `interrupted` shows as `Failed`). Below it, three sections:
 
 - SUMMARY: Package, Started at and Ended at (omitted while the run is running); Summary and Uncertainties, only when the final report is validated (`final_report_validation` is `ok`: an invalid or draft report never renders as a summary); Errors, whenever the run recorded errors; and a Raw report link to `run.json`.
 - OBSERVATIONS, only for a validated report that has candidates: one box per candidate with its target, quote and uncertainty, the raw link to each supporting observation (`observations/<id>.json`) and, beside it, the raw link to that observation's source document (`—` where no such file exists inside the run directory).
@@ -181,7 +181,7 @@ A status band in the run's state colour shows `<task>/<run_id>` and the state (`
 
 Every raw link opens the file view of the route table: the file as plain text, jailed to the run directory (a path outside it is refused), capped at 256 KB with a truncation marker.
 
-A run directory without `run.json` is in flight: `running` while a file under it (or the directory itself) changed within the last 30 minutes, `interrupted` once it has been silent longer. That rule is a heuristic on filesystem activity, not proof that the process died: a live process that writes nothing for 30 minutes is shown as interrupted, and the next file it writes makes it running again.
+A run directory without `run.json` is in flight. When `<store>/gleam-sigma.state.json` speaks about such a directory, its record decides: a directory whose package the task's in-flight child is on, started in that cycle, is `running` however long its files sit still, and one whose start stamp falls in a finished cycle takes that `investigate` child's recorded status — `interrupted` when a stop brought the child down, and failed under the child's own token (`timeout`, `crashed`) when it died before its close-out. Without such a record — a manual run, a state file that was reset, a serve killed outright — the directory is in flight by silence: `running` while a file under it (or the directory itself) changed within the last 30 minutes, `interrupted` once it has been silent longer. That rule is a heuristic on filesystem activity, not proof that the process died: a live process that writes nothing for 30 minutes is shown as interrupted, and the next file it writes makes it running again.
 
 ### The live stream (`GET /events`)
 
