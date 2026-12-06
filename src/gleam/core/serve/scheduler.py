@@ -4,10 +4,15 @@ A cycle runs a task's steps in order. The task's ``pre-run`` declares
 its variables; right before each step its ``!starlark`` parameters are
 evaluated over them (exactly one list-valued expression fans the step
 out, one child per element); after every child the step's ``post-run``
-sees ``result``/``ok``/``item`` and may rebind declared variables. Each
-successful snippet is saved to the state file at once. A failing
+sees ``result``/``ok``/``item``/``status`` and may rebind declared
+variables. Every snippet may call ``now()`` for the scheduler clock.
+Each successful snippet is saved to the state file at once. A failing
 parameter, child or snippet fails the cycle and the next step does not
-run; variables already changed stay changed.
+run; variables already changed stay changed. A child that did not
+exit 0 fails the step unless its ``post-run`` calls
+``tolerate(reason)``: the child's history row then carries the reason,
+the step goes on and the output tail of a failed cycle skips it. An
+interrupted child is never tolerated and stops the cycle at once.
 
 Due times sit on the ``every_s`` grid of the Unix epoch strictly after
 ``last_completion`` (:func:`gleam.core.serve.duration.next_due_epoch`);
@@ -184,18 +189,21 @@ def _parse_result_line(
 
 def _first_failed_tail(children: Sequence[dict],
                        outputs: Sequence[str]) -> dict | None:
-    """Last :data:`TAIL_BYTES` of the FIRST failed child's output."""
+    """Last :data:`TAIL_BYTES` of the first failed child's output that
+    its ``post-run`` did not tolerate."""
     for child, output in zip(children, outputs):
-        if child["exit_code"] != 0:
+        if child["exit_code"] != 0 and "tolerated" not in child:
             return {"step": child["step"], "item": child["item"],
                     "text": output[-TAIL_BYTES:]}
     return None
 
 
-def _evaluate(step: StepSpec, variables: Mapping[str, Any]) -> dict[str, Any]:
+def _evaluate(step: StepSpec, variables: Mapping[str, Any],
+              *, now: Callable[[], float]) -> dict[str, Any]:
     """The step's values: plain ones as authored, ``Expr`` ones evaluated."""
     return {
-        name: eval_expr(value, variables) if isinstance(value, Expr) else value
+        name: (eval_expr(value, variables, now=now)
+               if isinstance(value, Expr) else value)
         for name, value in step.params.items()
     }
 
@@ -272,7 +280,7 @@ class Scheduler:
         error: str | None = None
         if task.pre_run is not None:
             try:
-                assigned = run_snippet(task.pre_run, variables)
+                assigned = run_snippet(task.pre_run, variables, now=self.clock)
             except SnippetError as exc:
                 error = exc.message
             else:
@@ -306,7 +314,7 @@ class Scheduler:
                    outputs: list[str]) -> str | None:
         for index, step in enumerate(task.steps, start=1):
             try:
-                values = _evaluate(step, variables)
+                values = _evaluate(step, variables, now=self.clock)
             except SnippetError as exc:
                 return exc.message
             expanding = [
@@ -336,6 +344,7 @@ class Scheduler:
         else:
             runs = [(None, values)]
         error: str | None = None
+        blamed: dict | None = None  # the child whose failure set `error`
         for item, run_values in runs:
             if self._stop_event.is_set():
                 stopped = f"{step.where}: stopped before child"
@@ -346,20 +355,30 @@ class Scheduler:
             children.append(child)
             outputs.append(output)
             failed = child["exit_code"] != 0
+            interrupted = child["status"] == "interrupted"
             if failed and error is None:
                 error = (f"{step.where}: child {step.module} {item!r} "
                          f"finished with status {child['status']!r}")
+                blamed = child
             if step.post_run is not None:
                 ok = not failed and child["status"] not in _NOT_OK
+                tolerated: list[str] = []
                 try:
                     assigned = run_snippet(
                         step.post_run, variables, result=envelope, ok=ok,
-                        item=item, allowed=declared)
+                        item=item, status=child["status"], allowed=declared,
+                        now=self.clock,
+                        tolerate=(tolerated.append
+                                  if failed and not interrupted else None))
                 except SnippetError as exc:
                     return error or exc.message
                 variables.update(assigned)
                 self._save_variables(task.name, variables)
-            if child["status"] == "interrupted":
+                if tolerated:
+                    if blamed is child:
+                        error = None
+                    child["tolerated"] = tolerated[0]
+            if interrupted:
                 return error
         return error
 

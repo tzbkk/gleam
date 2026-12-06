@@ -244,10 +244,10 @@ class SchedulerHarness(unittest.TestCase):
         return self.task(steps or [self.fan_out(post_run)],
                          pre_run=pre_run, **task_kwargs)
 
-    def post_task(self, post_run) -> TaskSpec:
+    def post_task(self, post_run, steps=None) -> TaskSpec:
         """A fan-out task whose ``post-run`` may touch seen/flags/last."""
         return self.fan_task(
-            post_run,
+            post_run, steps=steps,
             extra_pre="seen = []\nflags = []\nlast = None\n")
 
     def seed(self, sched: Scheduler, name: str, iso: str) -> None:
@@ -470,6 +470,27 @@ class CycleTest(SchedulerHarness):
         self.assertEqual(self.cycle(sched)["status"], "completed")
         self.assertEqual(self.variables(sched), {"count": 1})
 
+    def test_now_reads_the_scheduler_clock_in_every_snippet(self):
+        """``now()`` is the scheduler's clock, read live at each call and
+        truncated to whole seconds, in pre-run, a parameter expression
+        and post-run."""
+        base = int(T0)
+        self.set_at(T0 + 0.75)
+        self.runner.on_call = lambda: self.clock.advance(10.5)
+        post_run = compile_snippet("seen = seen + [now()]\n", post_where(1))
+        second = self.investigate(
+            "ncdu", index=2, post_run=post_run,
+            limit=compile_expr("now()", param_where(2, "limit")))
+        pre_run = compile_snippet("started = now()\nseen = []\n", PRE_RUN)
+        sched = self.make_sched([self.task(
+            [self.investigate(post_run=post_run), second],
+            pre_run=pre_run)])
+        sched.tick()
+        argv = self.runner.argvs[1]
+        self.assertEqual(argv[argv.index("--limit") + 1], str(base + 11))
+        self.assertEqual(self.on_disk_variables(),
+                         {"started": base, "seen": [base + 11, base + 21]})
+
     def test_kill_after_s_is_the_runner_timeout(self):
         sched = self.make_sched([self.task([self.investigate()])],
                                 kill_after_s=120)
@@ -515,6 +536,13 @@ class PreRunTest(SchedulerHarness):
         sched.state.set_variables("orphans", {"seen": ["x"]})
         sched.tick()
         self.assertEqual(self.on_disk_variables(), {"seen": []})
+
+    def test_status_is_none_in_pre_run(self):
+        pre_run = compile_snippet("seen = [status]\n", PRE_RUN)
+        sched = self.make_sched([self.task([self.investigate()],
+                                           pre_run=pre_run)])
+        sched.tick()
+        self.assertEqual(self.on_disk_variables(), {"seen": [None]})
 
     def test_pre_run_failure_fails_the_cycle_and_runs_nothing(self):
         pre_run = compile_snippet("x = nope\n", PRE_RUN)
@@ -740,6 +768,55 @@ class PostRunTest(SchedulerHarness):
             f"{where(1)}: child investigate None finished with status "
             f"'failed'")
 
+    def test_post_run_sees_the_status_the_scheduler_recorded(self):
+        """``status`` is the cycle history's own status string, from
+        every source it can come from."""
+        post_run = compile_snippet("flags = flags + [status]\n", post_where(1))
+        pre_run = compile_snippet("flags = []\n", PRE_RUN)
+        for label, key, step, outcome in (
+                ("completed", "wizznic", self.investigate(post_run=post_run),
+                 {"returncode": 0, "stdout": real_investigate_line()}),
+                ("ok", "-", self.step("check", {}, post_run),
+                 {"returncode": 0, "stdout": real_check_line()}),
+                ("timeout", "wizznic", self.investigate(post_run=post_run),
+                 ("timeout", 4242, "out", "err")),
+                ("interrupted", "wizznic", self.investigate(post_run=post_run),
+                 ("interrupted", "part-out", "part-err")),
+                ("crashed", "wizznic", self.investigate(post_run=post_run),
+                 {"returncode": 0, "stdout": "plain text, no JSON\n"})):
+            with self.subTest(status=label):
+                self.new_store()
+                sched = self.make_sched([self.task([step], pre_run=pre_run)],
+                                        runner=FakeRunner({key: outcome}))
+                sched.tick()
+                self.assertEqual(
+                    (self.cycle(sched)["children"][0]["status"],
+                     self.on_disk_variables()["flags"]),
+                    (label, [label]))
+
+    def test_assigning_to_status_follows_the_rule_for_ok(self):
+        """The predeclared ``ok``/``status`` hide variables of those
+        names, and assigning them is an ordinary assignment: a post-run
+        may do it only for a name the pre-run declared."""
+        post_run = compile_snippet("ok = ok\nstatus = status\n", post_where(1))
+        declared = compile_snippet("ok = None\nstatus = None\n", PRE_RUN)
+        sched = self.make_sched([self.task(
+            [self.investigate(post_run=post_run)], pre_run=declared)])
+        sched.tick()
+        self.assertEqual(self.cycle(sched)["status"], "completed")
+        self.assertEqual(self.on_disk_variables(),
+                         {"ok": True, "status": "completed"})
+
+        self.new_store()
+        undeclared = compile_snippet("ok = None\n", PRE_RUN)
+        sched = self.make_sched([self.task(
+            [self.investigate(post_run=post_run)], pre_run=undeclared)])
+        sched.tick()
+        self.assertEqual(
+            self.cycle(sched)["error"],
+            f"{post_where(1)}: variable 'status' is not declared in pre-run")
+        self.assertEqual(self.on_disk_variables(), {"ok": None})
+
 
 class FailureTest(SchedulerHarness):
     def test_failed_child_lets_siblings_finish_then_stops_before_next_step(
@@ -875,7 +952,296 @@ class FailureTest(SchedulerHarness):
         children = self.cycle(sched)["children"]
         self.assertEqual([(child["run_id"], child["status"])
                           for child in children],
-                         [("run-9", "completed"), (None, "ok")])
+                          [("run-9", "completed"), (None, "ok")])
+
+
+class TolerateTest(SchedulerHarness):
+    """``tolerate(reason)`` in a ``post-run``: the failed child it is
+    called for stops failing the step and its history row carries the
+    reason. Only a child that did not exit 0 and was not interrupted
+    can be tolerated, and only a snippet that then succeeds counts."""
+
+    FAILED_A = {"returncode": 1, "stdout": result_line("failed", "run-pkg-a")}
+    FAILED_B = {"returncode": 1, "stdout": result_line("failed", "run-pkg-b")}
+    FRESH = {"pkgs": ["pkg-a", "pkg-b"], "seen": [], "flags": [],
+             "last": None}
+
+    def assert_nothing_counted(self, sched: Scheduler,
+                               error: str) -> dict:
+        """The cycle failed with ``error`` and nothing from the snippet
+        counts: no child is tolerated, the variables are the pre-run's
+        on disk and in memory, and the failure is counted; returns the
+        cycle."""
+        cycle = self.cycle(sched)
+        self.assertEqual((cycle["status"], cycle["error"]),
+                         ("failed", error))
+        self.assertFalse(any("tolerated" in child
+                             for child in cycle["children"]))
+        self.assertEqual(self.variables(sched), self.FRESH)
+        self.assertEqual(self.on_disk_variables(), self.FRESH)
+        entry = sched.state.snapshot()["tasks"]["orphans"]
+        self.assertEqual(entry["consecutive_failures"], 1)
+        return cycle
+
+    def test_tolerated_child_completes_the_cycle_and_keeps_its_reason(self):
+        """A failed child whose post-run tolerates it no longer fails
+        the step: the next child and the next step run, the cycle
+        completes without an error or a tail, the post-run's variables
+        are saved, and the row records the reason next to the real
+        exit code and status."""
+        self.runner.script["pkg-a"] = self.FAILED_A
+        post_run = compile_snippet(
+            'if not ok:\n'
+            '    tolerate("planned")\n'
+            'seen = seen + [item]\n', post_where(1))
+        sched = self.make_sched([self.post_task(
+            post_run, steps=[self.fan_out(post_run),
+                             self.investigate("ncdu", index=2)])])
+        sched.tick()
+        self.assertEqual(self.runner.packages, ["pkg-a", "pkg-b", "ncdu"])
+        cycle = self.cycle(sched)
+        self.assertEqual((cycle["status"], cycle["error"], cycle["tail"]),
+                         ("completed", None, None))
+        self.assertEqual(cycle["children"][:2], [
+            {"step": 1, "module": "investigate", "item": "pkg-a",
+             "run_id": "run-pkg-a", "exit_code": 1, "status": "failed",
+             "tolerated": "planned"},
+            {"step": 1, "module": "investigate", "item": "pkg-b",
+             "run_id": "run-pkg-b", "exit_code": 0, "status": "completed"},
+        ])
+        self.assertEqual(self.on_disk_variables(), {
+            **self.FRESH, "seen": ["pkg-a", "pkg-b"]})
+        on_disk = read_state_file(self.store)["tasks"]["orphans"]
+        self.assertEqual((on_disk["last_status"],
+                          on_disk["consecutive_failures"]),
+                         ("completed", 0))
+        self.assertEqual(on_disk["cycles"][0]["children"][0]["tolerated"],
+                         "planned")
+
+    def test_a_later_untolerated_failure_is_the_one_reported(self):
+        self.runner.script["pkg-a"] = self.FAILED_A
+        self.runner.script["pkg-b"] = {**self.FAILED_B, "stderr": "late"}
+        post_run = compile_snippet(
+            'seen = seen + [item]\n'
+            'if not ok and item == "pkg-a":\n'
+            '    tolerate("planned")\n', post_where(1))
+        sched = self.make_sched([self.post_task(post_run)])
+        sched.tick()
+        cycle = self.cycle(sched)
+        self.assertEqual(cycle["status"], "failed")
+        self.assertEqual(
+            cycle["error"],
+            f"{where(1)}: child investigate 'pkg-b' finished with status "
+            f"'failed'")
+        self.assertEqual(cycle["tail"], {
+            "step": 1, "item": "pkg-b",
+            "text": result_line("failed", "run-pkg-b") + "late"})
+        first, second = cycle["children"]
+        self.assertEqual(first["tolerated"], "planned")
+        self.assertNotIn("tolerated", second)
+        self.assertEqual(self.on_disk_variables()["seen"],
+                         ["pkg-a", "pkg-b"])
+
+    def test_an_untolerated_failure_is_kept_when_a_later_one_is_tolerated(
+            self):
+        self.runner.script["pkg-a"] = self.FAILED_A
+        self.runner.script["pkg-b"] = self.FAILED_B
+        post_run = compile_snippet(
+            'seen = seen + [item]\n'
+            'if not ok and item == "pkg-b":\n'
+            '    tolerate("planned")\n', post_where(1))
+        sched = self.make_sched([self.post_task(post_run)])
+        sched.tick()
+        cycle = self.cycle(sched)
+        self.assertEqual(cycle["status"], "failed")
+        self.assertEqual(
+            cycle["error"],
+            f"{where(1)}: child investigate 'pkg-a' finished with status "
+            f"'failed'")
+        self.assertEqual(cycle["tail"], {
+            "step": 1, "item": "pkg-a",
+            "text": result_line("failed", "run-pkg-a")})
+        first, second = cycle["children"]
+        self.assertNotIn("tolerated", first)
+        self.assertEqual(second["tolerated"], "planned")
+
+    def test_equal_items_are_told_apart_by_the_child_not_the_message(self):
+        """Two fan-out items with the same value give the two children
+        the same error message; which one the post-run tolerated still
+        decides the outcome, the tail and the row."""
+        for tolerated_item, condition, tail_text in (
+                ("first", "len(seen) == 1", "second-out\n"),
+                ("second", "len(seen) == 2", "first-out\n")):
+            with self.subTest(tolerated=tolerated_item):
+                self.new_store()
+                outputs = iter(["first-out\n", "second-out\n"])
+
+                def fail_in_turn():
+                    return {"returncode": 1, "stdout": next(outputs)}
+
+                post_run = compile_snippet(
+                    'seen = seen + [item]\n'
+                    f'if not ok and {condition}:\n'
+                    f'    tolerate("{tolerated_item}")\n', post_where(1))
+                runner = FakeRunner({"a": fail_in_turn})
+                sched = self.make_sched(
+                    [self.fan_task(post_run, source='["a", "a"]',
+                                   extra_pre="seen = []\n")],
+                    runner=runner)
+                sched.tick()
+                cycle = self.cycle(sched)
+                self.assertEqual(cycle["status"], "failed")
+                self.assertEqual(
+                    cycle["error"],
+                    f"{where(1)}: child investigate 'a' finished with "
+                    f"status 'crashed'")
+                self.assertEqual(cycle["tail"],
+                                 {"step": 1, "item": "a", "text": tail_text})
+                marked = ["tolerated" in child
+                          for child in cycle["children"]]
+                self.assertEqual(marked, [tolerated_item == "first",
+                                          tolerated_item == "second"])
+
+    def test_tolerate_on_a_child_that_exited_zero_fails_the_cycle(self):
+        """A child that exits 0 is not failed, with or without a
+        Result, so its post-run has nothing to tolerate."""
+        for label, outcome in (
+                ("completed", None),
+                ("crashed", {"returncode": 0,
+                             "stdout": "plain text, no JSON\n"})):
+            with self.subTest(status=label):
+                self.new_store()
+                runner = FakeRunner()
+                if outcome is not None:
+                    runner.script["pkg-a"] = outcome
+                post_run = compile_snippet(
+                    'tolerate("x")\nseen = seen + [item]\n', post_where(1))
+                sched = self.make_sched([self.post_task(post_run)],
+                                        runner=runner)
+                sched.tick()
+                cycle = self.assert_nothing_counted(
+                    sched, f"{post_where(1)}: name 'tolerate' is not defined")
+                self.assertEqual(runner.packages, ["pkg-a"])
+                self.assertEqual(cycle["tail"], None)
+
+    def test_tolerate_on_an_interrupted_child_is_refused_and_stops_at_once(
+            self):
+        def interrupt_mid_child():
+            sched.request_stop()
+            return ("interrupted", "part-out", "part-err")
+
+        self.runner.script["pkg-b"] = interrupt_mid_child
+        post_run = compile_snippet(
+            'if not ok:\n'
+            '    tolerate("x")\n'
+            'seen = seen + [item]\n', post_where(1))
+        sched = self.make_sched([self.post_task(post_run)])
+        self.assertEqual(sched.tick(), "orphans")
+        cycle = self.cycle(sched)
+        self.assertEqual(cycle["status"], "failed")
+        self.assertEqual(
+            cycle["error"],
+            f"{where(1)}: child investigate 'pkg-b' finished with status "
+            f"'interrupted'")
+        self.assertEqual(cycle["children"], [
+            {"step": 1, "module": "investigate", "item": "pkg-a",
+             "run_id": "run-pkg-a", "exit_code": 0, "status": "completed"},
+            {"step": 1, "module": "investigate", "item": "pkg-b",
+             "run_id": None, "exit_code": None, "status": "interrupted"},
+        ])
+        self.assertEqual(self.runner.packages, ["pkg-a", "pkg-b"])
+        self.assertEqual(cycle["tail"],
+                         {"step": 1, "item": "pkg-b",
+                          "text": "part-outpart-err"})
+        self.assertEqual(self.on_disk_variables()["seen"], ["pkg-a"])
+        self.assertIsNone(sched.tick())
+
+    def test_a_timeout_child_is_tolerated_like_any_failed_child(self):
+        self.runner.script["pkg-a"] = ("timeout", 4242, "out", "err")
+        post_run = compile_snippet(
+            'if not ok:\n    tolerate("slow")\n', post_where(1))
+        sched = self.make_sched([self.post_task(post_run)])
+        sched.tick()
+        cycle = self.cycle(sched)
+        self.assertEqual((cycle["status"], cycle["error"], cycle["tail"]),
+                         ("completed", None, None))
+        self.assertEqual(cycle["children"][0],
+                         {"step": 1, "module": "investigate",
+                          "item": "pkg-a", "run_id": None, "exit_code": None,
+                          "status": "timeout", "tolerated": "slow"})
+
+    def test_a_bad_reason_or_a_second_call_fails_the_cycle(self):
+        """The reason must be a non-blank string and tolerate() is
+        called at most once per snippet (the positioned snippet errors
+        are pinned in test_serve_scripts). At the cycle level nothing
+        counts, the variables of the snippet included: the child's own
+        failure is what the cycle reports."""
+        child_error = (f"{where(1)}: child investigate 'pkg-a' finished "
+                       f"with status 'failed'")
+        for label, body in (
+                ("empty", 'tolerate("")'),
+                ("blank", 'tolerate(" \\t ")'),
+                ("not a string", "tolerate(1)"),
+                ("twice", 'tolerate("first")\n    tolerate("second")')):
+            with self.subTest(reason=label):
+                self.new_store()
+                runner = FakeRunner({"pkg-a": self.FAILED_A})
+                post_run = compile_snippet(
+                    f"if not ok:\n    {body}\nseen = seen + [item]\n",
+                    post_where(1))
+                sched = self.make_sched([self.post_task(post_run)],
+                                        runner=runner)
+                sched.tick()
+                cycle = self.assert_nothing_counted(sched, child_error)
+                self.assertEqual(runner.packages, ["pkg-a"])
+                self.assertEqual(cycle["tail"], {
+                    "step": 1, "item": "pkg-a",
+                    "text": result_line("failed", "run-pkg-a")})
+
+    def test_a_post_run_failing_after_tolerate_counts_for_nothing(self):
+        """The tolerance counts only with the whole snippet: a later
+        statement that fails leaves the child's failure in place (the
+        first error wins, as for any post-run failure after a failed
+        child) and the child still provides the output tail."""
+        self.runner.script["pkg-a"] = self.FAILED_A
+        post_run = compile_snippet(
+            'if not ok:\n'
+            '    tolerate("planned")\n'
+            'seen = seen + [item]\n'
+            'last = nope\n', post_where(1))
+        sched = self.make_sched([self.post_task(post_run)])
+        sched.tick()
+        cycle = self.assert_nothing_counted(
+            sched,
+            f"{where(1)}: child investigate 'pkg-a' finished with status "
+            f"'failed'")
+        self.assertEqual(self.runner.packages, ["pkg-a"])
+        self.assertEqual(cycle["tail"], {
+            "step": 1, "item": "pkg-a",
+            "text": result_line("failed", "run-pkg-a")})
+
+    def test_tolerate_is_undefined_in_pre_run_and_in_a_parameter(self):
+        pre_run = compile_snippet('tolerate("x")\n', PRE_RUN)
+        sched = self.make_sched([self.task([self.investigate()],
+                                           pre_run=pre_run)])
+        sched.tick()
+        cycle = self.cycle(sched)
+        self.assertEqual(
+            (cycle["status"], cycle["error"]),
+            ("failed", f"{PRE_RUN}: name 'tolerate' is not defined"))
+        self.assertEqual((cycle["children"], cycle["tail"],
+                          self.runner.calls), ([], None, []))
+        self.assertEqual(self.on_disk_variables(), {})
+
+        self.new_store()
+        step = self.investigate(
+            compile_expr('tolerate("x")', param_where(1, "package")))
+        sched = self.make_sched([self.task([step])])
+        sched.tick()
+        self.assertEqual(
+            self.cycle(sched)["error"],
+            f"{param_where(1, 'package')}: name 'tolerate' is not defined")
+        self.assertEqual(self.runner.calls, [])
 
 
 class InterruptTest(SchedulerHarness):

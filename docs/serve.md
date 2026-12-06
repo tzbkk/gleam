@@ -55,6 +55,12 @@ Snippets read variables as read-only values. Change one by assigning a new value
 
 `post-run` may only assign variables declared by `pre-run`. A misspelled name fails the cycle instead of creating a stray variable.
 
+`result`, `ok`, `item` and `status` are provided by serve after the variables are loaded, so inside a snippet they hide a variable of the same name. Assigning to one of them is an ordinary assignment: a `post-run` may do it only when `pre-run` declared that name, like any other variable.
+
+`now()` returns the scheduler clock's current time as integer Unix seconds, truncated rather than rounded. It is available in every snippet: `pre-run`, a `!starlark` parameter expression and `post-run`. Each call reads the clock again.
+
+`tolerate(reason)` exists only in the `post-run` of a child that failed (did not exit 0) and was not interrupted. It says that this failure is expected: the child no longer fails the step, so the cycle goes on, and the child's row in the cycle history carries the reason as text. The reason must be a non-blank string (an empty or whitespace-only reason is refused and fails the snippet) and is recorded verbatim; a snippet calls `tolerate()` at most once. Everywhere else — `pre-run`, a parameter expression, and the `post-run` of a child that exited 0 — the name is undefined, so a call there fails the snippet with `name 'tolerate' is not defined`. A tolerance counts only when the whole `post-run` succeeds: when a later statement fails, the child stays failed, the variables stay unchanged and the row carries no reason. An `interrupted` child is never tolerated (serve is stopping): its cycle is recorded as failed exactly as without the call.
+
 The Starlark dialect: no `while`, no recursion, no `**`, no f-strings (use `%`), no `set()` over strings (use lists and `in`), no function definitions at the top level. Loop variables of a `for` are not variables. `print()` goes to serve's stderr. Each snippet is limited to 1,000,000 steps and 16 MiB; reaching a limit is a snippet failure.
 
 Syntax errors are reported when the task file is loaded (`<file>: <where>: line <N>, column <N>`). A misspelled variable name is only detected when the snippet first runs.
@@ -127,9 +133,10 @@ A statement keeps at most `max_rows` rows (1000 by default). The child exits 1 w
 
 - Steps run in order. A step finishes all its children before the next one starts, and tasks run one at a time, most-overdue first.
 - When one `!starlark` parameter evaluates to a list, the step runs once per element with that parameter bound to the element. Two list-valued parameters in one step is a failure. An empty list means the step does not run and counts as success. A plain YAML list is never expanded: it belongs to a repeatable flag such as `datasets`.
-- `post-run` runs once after each child, whatever the outcome. It sees `result` (the child's Result envelope, the `--json` shape of [result-json.md](result-json.md), or `None` when there is none), `ok` (true when the child exited 0) and `item` (the current element, or `None`).
+- `post-run` runs once after each child, whatever the outcome. It sees `result` (the child's Result envelope, the `--json` shape of [result-json.md](result-json.md), or `None` when there is none), `ok` (true when the child exited 0 and did not crash), `item` (the current element, or `None`) and `status` (the child's status exactly as the scheduler records it in the cycle history, such as `completed`, `ok`, `failed`, `timeout`, `interrupted` or `crashed`; it is `None` in `pre-run` and in parameter expressions).
 - Each child is killed after `--kill-after`.
-- A child fails when it does not exit 0 (timeout, kill, crash). A step fails when a parameter fails to evaluate, two parameters expand, any child fails, or its `post-run` fails.
+- A child fails when it does not exit 0 (timeout, kill, crash). A child that exits 0 without a Result is `crashed`, not failed: it does not fail the step and needs no tolerance. A step fails when a parameter fails to evaluate, two parameters expand, a child fails and its `post-run` does not tolerate it, or its `post-run` fails.
+- A failed cycle reports the first failed child that was not tolerated, and the output tail on the panel comes from that same child; a cycle whose only failures were tolerated is completed and has no tail.
 - When a step fails, later steps do not run and the cycle is recorded as failed. Variables already changed are not rolled back. If `pre-run` fails, the cycle fails and nothing runs. A cycle is completed only when every step succeeded.
 
 ## Scheduling semantics
@@ -149,7 +156,7 @@ The panel (`gleam sigma`; the command that serves it stays `gleam serve`) is rea
 |---|---|
 | `GET /` | Runs landing: a pinned `running now` section for in-flight runs (live), then every run in the store, newest first, with the package name per row, capped at 200. |
 | `GET /tasks` | Tasks: one section per task (status, on/off, `every`, next due / overdue, consecutive failures). |
-| `GET /tasks/{name}` | The task page: its definition (`every`, `enabled`, and the steps with their parameters and snippets), its current variables, its cycle history (one row per child: step, module, item, run link, exit code, status, and the error that stopped a failed cycle), and its package sections with run counts. |
+| `GET /tasks/{name}` | The task page: its definition (`every`, `enabled`, and the steps with their parameters and snippets), its current variables, its cycle history (one row per child: step, module, item, run link, exit code, status, the reason when its `post-run` tolerated the child, and the error that stopped a failed cycle), and its package sections with run counts. |
 | `GET /tasks/{name}/{package}` | All runs of that package in the store — manual runs included; the `origin` line distinguishes scheduled (`serve/<task>/<step>[/<item>]`) from manual. |
 | `GET /packages` | Packages: every package found in the store, sorted by name, each with its run count and last run (time + status). |
 | `GET /packages/{package}` | All runs of one package across every origin (manual + scheduled mixed), newest first, capped at 200. |

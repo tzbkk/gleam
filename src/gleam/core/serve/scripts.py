@@ -3,10 +3,21 @@
 ``pre-run`` / ``post-run`` are STATEMENT snippets (:func:`compile_snippet`,
 :func:`run_snippet`): they read task variables by name as read-only
 values, may call ``var("name", default)``, and write a variable by
-assigning it at the snippet's top level; a ``post-run`` also sees
+assigning it at the snippet's top level. A ``post-run`` also sees
 ``result`` (the child's JSON Result envelope or None), ``ok`` and
-``item``. A ``!starlark`` step parameter is an EXPRESSION
-(:func:`compile_expr`, :func:`eval_expr`) over the variables.
+``item``. Every snippet sees ``status``: the child's status exactly as
+the scheduler recorded it, ``None`` outside ``post-run``; like ``ok`` it
+is a predeclared name, so it shadows a variable of that name and an
+assignment to it is an ordinary assignment. A ``!starlark`` step
+parameter is an EXPRESSION (:func:`compile_expr`, :func:`eval_expr`)
+over the variables. ``now()`` is the clock's whole seconds, truncated;
+the caller passes the clock with ``now=`` and without one the name is
+undefined. ``tolerate(reason)`` likewise exists only when the caller
+passes a callback with ``tolerate=`` (the scheduler does so for the
+``post-run`` of a child that failed and was not interrupted): the
+reason must be a non-blank string, it reaches the callback verbatim
+and at most once per snippet, and the caller counts it only when the
+snippet succeeds.
 
 Syntax errors are ``UsageError`` (every error with its line and
 column); every run-time failure is :class:`SnippetError` and nothing
@@ -129,7 +140,9 @@ def _execute(where: str, action: Callable[[], _T]) -> _T:
 
 
 def _injection(
-    variables: Mapping[str, Any], result: Any, ok: bool | None, item: Any
+    variables: Mapping[str, Any], result: Any, ok: bool | None, item: Any,
+    *, status: str | None = None, now: Callable[[], float] | None = None,
+    tolerate: Callable[[str], None] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     def var(name: str, default: Any = None) -> Any:
         if name in variables:
@@ -142,7 +155,27 @@ def _injection(
     predeclared["result"] = starlark.to_value(result)
     predeclared["ok"] = starlark.to_value(ok)
     predeclared["item"] = starlark.to_value(item)
-    return predeclared, {"var": starlark.BuiltinFunction("var", var)}
+    predeclared["status"] = starlark.to_value(status)
+    universal: dict[str, Any] = {"var": starlark.BuiltinFunction("var", var)}
+    if now is not None:
+        universal["now"] = starlark.BuiltinFunction("now", lambda: int(now()))
+    if tolerate is not None:
+        called = False
+
+        def _tolerate(reason: Any) -> None:
+            nonlocal called
+            if not isinstance(reason, str) or not reason.strip():
+                raise ValueError(
+                    "tolerate() takes a non-blank reason string")
+            if called:
+                raise ValueError(
+                    "tolerate() was already called in this snippet")
+            called = True
+            tolerate(reason)
+
+        universal["tolerate"] = starlark.BuiltinFunction(
+            "tolerate", _tolerate)
+    return predeclared, universal
 
 
 def _from_starlark(where: str, value: Any) -> Any:
@@ -207,14 +240,24 @@ def run_snippet(
     result: Any = None,
     ok: bool | None = None,
     item: Any = None,
+    status: str | None = None,
     allowed: Iterable[str] | None = None,
+    now: Callable[[], float] | None = None,
+    tolerate: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """Run a snippet; returns the names it assigned as JSON data."""
+    """Run a snippet; returns the names it assigned as JSON data.
+
+    ``tolerate`` receives the reason of a ``tolerate(reason)`` call, at
+    most one per snippet. The callback may have been called before a
+    later statement fails, so the caller counts it only on success.
+    """
     where = snippet.where
     declared = None if allowed is None else frozenset(allowed)
 
     def action() -> dict[str, Any]:
-        predeclared, universal = _injection(variables, result, ok, item)
+        predeclared, universal = _injection(
+            variables, result, ok, item, status=status, now=now,
+            tolerate=tolerate)
         module = snippet.program.exec(
             predeclared=predeclared,
             universal=universal,
@@ -242,12 +285,14 @@ def run_snippet(
     return _execute(where, action)
 
 
-def eval_expr(expr: Expr, variables: Mapping[str, Any]) -> Any:
+def eval_expr(expr: Expr, variables: Mapping[str, Any],
+              *, now: Callable[[], float] | None = None) -> Any:
     """Evaluate an expression over ``variables``; returns JSON data."""
     where = expr.where
 
     def action() -> Any:
-        predeclared, universal = _injection(variables, None, None, None)
+        predeclared, universal = _injection(
+            variables, None, None, None, now=now)
         value = expr.program.eval(
             predeclared=predeclared,
             universal=universal,

@@ -1,7 +1,9 @@
 """serve Starlark host: compile, bounded execution, fail-closed results.
 
 Snippets read stored variables as frozen values (rebind, never
-mutate), see ``result``/``ok``/``item`` and ``var()``; syntax errors
+mutate), see ``result``/``ok``/``item``/``status`` and ``var()``, and
+call ``now()`` only when the caller passes a clock and ``tolerate()``
+only when the caller passes a callback; syntax errors
 are UsageError with line and column; every run-time failure is a
 SnippetError that yields nothing; resource limits stop a runaway
 snippet; values leaving a snippet are JSON data only.
@@ -159,6 +161,64 @@ class RunSnippetTest(SnippetHarness):
         out = self.output("x = [ok, item, result]\n", {})
         self.assertEqual(out, {"x": [None, None, None]})
 
+    def test_status_is_passed_through_or_none(self):
+        self.assertEqual(self.output("x = status\n", status="completed"),
+                         {"x": "completed"})
+        self.assertEqual(self.output("x = status\n"), {"x": None})
+
+    def test_now_is_the_clock_truncated_to_whole_seconds(self):
+        out = self.output("x = now()\n", now=lambda: 1700000000.75)
+        self.assertEqual(out, {"x": 1700000000})
+
+    def test_now_without_a_clock_is_an_undefined_name(self):
+        error = self.failure("x = now()\n")
+        self.assertEqual(error.message, f"{WHERE}: name 'now' is not defined")
+        source = 'def helper():\n    return now()\nx = helper()\n'
+        error = self.failure(source)
+        self.assertEqual(
+            error.message,
+            f"{WHERE}: line 3, column 5: name 'now' is not defined")
+
+    def test_now_with_an_argument_is_a_snippet_error(self):
+        error = self.failure("x = now(1)\n", now=lambda: 1.0)
+        self.assertEqual(
+            error.message,
+            f"{WHERE}: takes 0 positional arguments but 1 was given",
+        )
+
+    def test_tolerate_forwards_the_reason_verbatim_and_the_snippet_goes_on(
+            self):
+        reasons = []
+        out = self.output('tolerate("  planned <&>  ")\nx = 1\n',
+                          tolerate=reasons.append)
+        self.assertEqual(out, {"x": 1})
+        self.assertEqual(reasons, ["  planned <&>  "])
+
+    def test_tolerate_without_a_callback_is_an_undefined_name(self):
+        error = self.failure('tolerate("x")\n')
+        self.assertEqual(error.message,
+                         f"{WHERE}: name 'tolerate' is not defined")
+
+    def test_tolerate_reason_must_be_a_non_blank_string(self):
+        for reason in ('""', '" \\t "', "None", "1", "[]"):
+            with self.subTest(reason=reason):
+                error = self.failure(f"tolerate({reason})\n",
+                                     tolerate=lambda reason: None)
+                self.assertEqual(
+                    error.message,
+                    f"{WHERE}: line 1, column 1: ValueError: tolerate() "
+                    f"takes a non-blank reason string",
+                )
+
+    def test_a_second_tolerate_in_one_snippet_is_a_snippet_error(self):
+        error = self.failure('tolerate("first")\ntolerate("second")\n',
+                             tolerate=lambda reason: None)
+        self.assertEqual(
+            error.message,
+            f"{WHERE}: line 2, column 1: ValueError: tolerate() was already "
+            f"called in this snippet",
+        )
+
     def test_undefined_name_yields_nothing(self):
         error = self.failure("x = 1\ny = nope\n")
         self.assertEqual(error.message, f"{WHERE}: name 'nope' is not defined")
@@ -315,6 +375,23 @@ class EvalExprTest(SnippetHarness):
     def test_result_ok_and_item_are_none(self):
         self.assertEqual(self.evaluate("[result, ok, item]"),
                          [None, None, None])
+
+    def test_status_is_none(self):
+        self.assertIsNone(self.evaluate("status"))
+
+    def test_now_is_the_clock_truncated_to_whole_seconds(self):
+        expr = compile_expr("now()", WHERE)
+        self.assertEqual(eval_expr(expr, {}, now=lambda: 1700000000.75),
+                         1700000000)
+
+    def test_now_without_a_clock_is_an_undefined_name(self):
+        error = self.failure("now()")
+        self.assertEqual(error.message, f"{WHERE}: name 'now' is not defined")
+
+    def test_tolerate_is_an_undefined_name(self):
+        error = self.failure('tolerate("x")')
+        self.assertEqual(error.message,
+                         f"{WHERE}: name 'tolerate' is not defined")
 
     def test_undefined_name_is_a_snippet_error(self):
         error = self.failure("nope")

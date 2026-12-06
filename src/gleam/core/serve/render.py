@@ -1269,7 +1269,8 @@ def _variables_section(entry: Mapping[str, Any] | None) -> str:
 def _child_row(child: Mapping[str, Any]) -> str:
     """One history child row: step · module · item (``-`` when
     none) · run id (linked when present) · exit code · dot+word
-    status."""
+    status, then ``tolerated: <reason>`` when the child's
+    ``post-run`` tolerated its failure."""
     run_id = child.get("run_id")
     exit_code = child.get("exit_code")
     item = child.get("item")
@@ -1282,6 +1283,9 @@ def _child_row(child: Mapping[str, Any]) -> str:
         "-" if exit_code is None else esc(exit_code),
         status_pair(str(child["status"])),
     ]
+    tolerated = child.get("tolerated")
+    if tolerated is not None:
+        cells.append(f"tolerated: {esc(tolerated)}")
     return "<li>" + " · ".join(cells) + "</li>"
 
 

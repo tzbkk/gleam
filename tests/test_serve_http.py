@@ -97,11 +97,16 @@ def task_entry(last_completion: str | None = None,
 
 def child(step: int, module: str = "investigate", item=None,
           run_id: str | None = None, exit_code: int | None = 0,
-          status: str = "ok") -> dict:
+          status: str = "ok", tolerated: str | None = None) -> dict:
     """One recorded child (the fixed v2 shape): ``status`` is the
-    child's own Result status, so a success reads ``ok``."""
-    return {"step": step, "module": module, "item": item,
-            "run_id": run_id, "exit_code": exit_code, "status": status}
+    child's own Result status, so a success reads ``ok``; a child
+    whose ``post-run`` tolerated its failure carries the reason as
+    ``tolerated``."""
+    row = {"step": step, "module": module, "item": item,
+           "run_id": run_id, "exit_code": exit_code, "status": status}
+    if tolerated is not None:
+        row["tolerated"] = tolerated
+    return row
 
 
 def make_run(store: str, run_id: str, package: str = "wizznic",
@@ -690,6 +695,28 @@ class TaskPageTest(PanelCase):
         self.assertIn("<summary>output tail</summary>"
                       "<pre>ERR &lt;boom&gt; &amp; out</pre></details>"
                       "</li>", text)
+
+    def test_tolerated_child_row_shows_its_reason_as_text(self):
+        """A tolerated child keeps its real exit code and status and
+        gains a text cell with the reason (escaped); other rows carry
+        no such cell."""
+        state = SnapshotState({"daily": task_entry(
+            last_completion="2026-01-02T03:01:00Z", last_status="completed",
+            cycles=[cycle(children=[
+                child(1, item="wizznic", run_id="r1", exit_code=1,
+                      status="model-error",
+                      tolerated="expected <budget> & nothing more"),
+                child(2, module="check")])])})
+        self.start_panel(tasks=(make_task("daily"),), state=state)
+        code, _, body, _ = self.fetch("/tasks/daily")
+        self.assertEqual(code, 200)
+        text = self.assert_html_page(body, "task daily", tab="tasks")
+        self.assertIn(
+            "<li>1 · investigate · wizznic · <a href=\"/runs/r1\">r1</a>"
+            " · 1 · 🟡 model-error · tolerated: expected &lt;budget&gt;"
+            " &amp; nothing more</li>\n"
+            "<li>2 · check · - · - · 0 · 🟢 ok</li>", text)
+        self.assertEqual(text.count("tolerated"), 1)
 
     def test_recorded_item_without_store_runs_renders_no_runs_yet(self):
         state = SnapshotState({"daily": task_entry(
