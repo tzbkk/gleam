@@ -2520,6 +2520,7 @@ def _user_task(package: str, *, limits: dict, request_cap: int,
 
 def _round_document(*, round_no: int, record: dict,
                     tools_payload: list,
+                    requested_at: str, received_at: str,
                     error: dict | None) -> dict:
     """Map one audit-captured model record into the uniform per-round
     document.
@@ -2529,11 +2530,14 @@ def _round_document(*, round_no: int, record: dict,
     with ``tool_calls: []`` and their error/safety fields set). The
     audit record's flat response fields fold into the ``response``
     subobject; identity, prompt hash and safety fields stay flat; the
+    request/received window brackets the model call in UTC; the
     round-level ``error`` mirrors the run.json round summary.
     """
     return {
         "round": round_no,
         "kind": "investigate-round",
+        "requested_at": requested_at,
+        "received_at": received_at,
         "finish_reason": record.get("finish_reason"),
         "request": record.get("request"),
         "response": {
@@ -2589,6 +2593,7 @@ def _run_loop(*, ctx: InvestigationContext, store: RunStore,
         return store.write_round(round_no, _round_document(
             round_no=round_no,
             record=round_call["record"], tools_payload=tools_payload,
+            requested_at=requested_at, received_at=received_at,
             error=round_entry.get("error")))
 
     def staged_round_document() -> dict | None:
@@ -2602,6 +2607,7 @@ def _run_loop(*, ctx: InvestigationContext, store: RunStore,
         return _round_document(
             round_no=round_no, record=record,
             tools_payload=tools_payload,
+            requested_at=requested_at, received_at=received_at,
             error=round_entry.get("error"))
 
     for round_no in range(1, int(limits["max_rounds"]) + 1):
@@ -2631,7 +2637,9 @@ def _run_loop(*, ctx: InvestigationContext, store: RunStore,
         # The audit callback captures the per-turn model record while
         # chat() is in flight; it is read back at flush time.
         tools_payload: list[dict] = []
+        requested_at = utc_now()
         result: ChatResult = model_client.chat(messages)
+        received_at = utc_now()
         # Round-trip line (§4): "chars in" serializes the audit
         # request DICT (a bare len() would count keys); inherently
         # post-cap_context -- one read point, no double-counting.
@@ -2700,6 +2708,7 @@ def _run_loop(*, ctx: InvestigationContext, store: RunStore,
         for tc in turn.tool_calls:
             raw_args = tc.arguments_raw
             entry = {"id": tc.id, "name": tc.name,
+                     "started_at": utc_now(),
                      "arguments_raw": (raw_args if isinstance(raw_args, str)
                                        else json.dumps(raw_args)),
                      "executed": False, "result_kind": None, "error": None}

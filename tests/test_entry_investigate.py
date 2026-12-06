@@ -12,12 +12,14 @@ storage path (RunStore) is exercised for real.
 from __future__ import annotations
 
 import base64
+import calendar
 import hashlib
 import io
 import json
 import os
 import re
 import tempfile
+import time
 import unittest
 from contextlib import chdir, contextmanager, redirect_stderr, redirect_stdout
 from unittest.mock import patch
@@ -315,6 +317,98 @@ def read_run_json(run_dir):
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
+
+STAMP_PATTERN = r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$"
+
+
+def stamp_clock(start="2026-01-01T00:00:00Z"):
+    """Deterministic ``utc_now`` replacement: each call hands out the
+    next whole-second UTC stamp, starting at ``start``."""
+
+    moment = calendar.timegm(time.strptime(start, "%Y-%m-%dT%H:%M:%SZ"))
+
+    def tick():
+        nonlocal moment
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(moment))
+        moment += 1
+        return stamp
+
+    return tick
+
+
+class InvestigateRoundStamps(unittest.TestCase):
+    """Every round document carries requested_at/received_at captured
+    around the model call, and every tool-call entry a started_at
+    taken at the top of its iteration."""
+
+    def test_round_and_tool_call_stamps_on_completed_run(self):
+        with tempfile.TemporaryDirectory() as store:
+            with completed_script() as (_script, _udd_cls):
+                with patch("gleam.entries.investigate.utc_now",
+                           side_effect=stamp_clock()):
+                    result = inv.run(**run_kwargs(store))
+            self.assertEqual(result.status, "ok")
+            rounds_dir = os.path.join(only_run_dir(store), "rounds")
+            with open(os.path.join(rounds_dir, "0001.json"),
+                      encoding="utf-8") as fh:
+                doc = json.load(fh)
+            # write_round stores canonical sorted-key JSON, so the
+            # key PLACEMENT contract (stamps immediately after
+            # "kind", before "finish_reason") is pinned on the
+            # builder's insertion order, the only order it controls
+            builder = inv._round_document(
+                round_no=1, record={"finish_reason": None},
+                tools_payload=[],
+                requested_at="2026-01-01T00:00:00Z",
+                received_at="2026-01-01T00:00:01Z", error=None)
+            self.assertEqual(list(builder)[:5],
+                             ["round", "kind", "requested_at",
+                              "received_at", "finish_reason"])
+            self.assertRegex(doc["requested_at"], STAMP_PATTERN)
+            self.assertRegex(doc["received_at"], STAMP_PATTERN)
+            self.assertLess(doc["requested_at"], doc["received_at"])
+            # sequential deterministic clock: adjacent captures prove
+            # the stamps are taken immediately around the chat call
+            self.assertEqual(doc["requested_at"],
+                             "2026-01-01T00:00:00Z")
+            self.assertEqual(doc["received_at"],
+                             "2026-01-01T00:00:01Z")
+            entries = doc["tool_calls"]
+            self.assertTrue(entries)
+            for entry in entries:
+                self.assertRegex(entry["started_at"], STAMP_PATTERN)
+                self.assertLess(doc["received_at"], entry["started_at"])
+            # third capture of the run: the stamp is taken at the top
+            # of the tool iteration, before any processing
+            self.assertEqual(entries[0]["started_at"],
+                             "2026-01-01T00:00:02Z")
+
+    def test_transport_error_round_still_stamped(self):
+        with tempfile.TemporaryDirectory() as store:
+            script = ScriptedModel([transport_error_result()])
+            with patch("gleam.entries.investigate.utc_now",
+                       side_effect=stamp_clock()), model_patch(script):
+                result = inv.run(**run_kwargs(store))
+            self.assertEqual(result.status, "failed")
+            self.assertEqual(result.kind, "model-error")
+            rounds_dir = os.path.join(only_run_dir(store), "rounds")
+            with open(os.path.join(rounds_dir, "0001.json"),
+                      encoding="utf-8") as fh:
+                doc = json.load(fh)
+            self.assertIn("requested_at", doc)
+            self.assertIn("received_at", doc)
+            self.assertRegex(doc["requested_at"], STAMP_PATTERN)
+            self.assertRegex(doc["received_at"], STAMP_PATTERN)
+            self.assertLessEqual(doc["requested_at"],
+                                 doc["received_at"])
+            self.assertEqual(doc["requested_at"],
+                             "2026-01-01T00:00:00Z")
+            self.assertEqual(doc["received_at"],
+                             "2026-01-01T00:00:01Z")
+            self.assertIsNotNone(doc["error"])
+            self.assertEqual(doc["error"]["kind"], "connection-error")
+            self.assertEqual(doc["tool_calls"], [])
+
 
 class InvestigateCompletedPath(unittest.TestCase):
     def test_completed_full_path(self):
