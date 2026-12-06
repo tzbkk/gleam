@@ -49,6 +49,8 @@ Flags, grouped:
                             max 65536)
     --model-timeout SECONDS per-round model timeout (default 120,
                             max 600)
+    --model-retries N       retries of a failed model request in the
+                            same round (default 2, max 10)
     --search-timeout SECONDS  SearXNG query timeout (default 10,
                             max 60)
 
@@ -152,6 +154,7 @@ import hashlib
 import json
 import re
 import sys
+import time
 import urllib.parse
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -2518,9 +2521,32 @@ def _user_task(package: str, *, limits: dict, request_cap: int,
     )
 
 
+def _attempt_document(*, attempt: int, record: dict,
+                      requested_at: str, received_at: str) -> dict:
+    """Map one earlier, failed request of a round into its record.
+
+    The stamps bracket that request's model call in UTC; every other
+    value comes from its audit record. The request payload is not
+    repeated: it is identical across the round's requests and the
+    round document stores it once.
+    """
+    return {
+        "attempt": attempt,
+        "requested_at": requested_at,
+        "received_at": received_at,
+        "response_status": record.get("response_status"),
+        "response_body_raw": record.get("response_body_raw"),
+        "error": record.get("error"),
+        "finish_reason": record.get("finish_reason"),
+        "validation": record.get("validation"),
+        "duration_s": record.get("duration_s"),
+    }
+
+
 def _round_document(*, round_no: int, record: dict,
                     tools_payload: list,
                     requested_at: str, received_at: str,
+                    attempt: int, attempts: list,
                     error: dict | None) -> dict:
     """Map one audit-captured model record into the uniform per-round
     document.
@@ -2532,6 +2558,10 @@ def _round_document(*, round_no: int, record: dict,
     subobject; identity, prompt hash and safety fields stay flat; the
     request/received window brackets the model call in UTC; the
     round-level ``error`` mirrors the run.json round summary.
+    ``attempt`` is the 1-based ordinal of the request whose record the
+    document carries and ``attempts`` holds one
+    :func:`_attempt_document` per earlier failed request of the same
+    round, in order (empty when the round needed one request).
     """
     return {
         "round": round_no,
@@ -2556,13 +2586,15 @@ def _round_document(*, round_no: int, record: dict,
         "safety_error": record.get("safety_error"),
         "error": error,
         "tool_calls": tools_payload,
+        "attempt": attempt,
+        "attempts": attempts,
     }
 
 
 def _run_loop(*, ctx: InvestigationContext, store: RunStore,
               model_client: ModelClient,
               limits: dict, truncation: dict,
-              round_call: dict) -> dict:
+              round_call: list, model_retries: int) -> dict:
     messages: list[dict] = [
         {"role": "system", "content": INVESTIGATE_SYSTEM_PROMPT},
         {"role": "user", "content": _user_task(
@@ -2582,6 +2614,7 @@ def _run_loop(*, ctx: InvestigationContext, store: RunStore,
     fallback_prose = None
     finish_repairs = 0
     tool_calls_used = 0
+    retries = 0
 
     def flush_round() -> str:
         # One round document per round: the
@@ -2592,8 +2625,9 @@ def _run_loop(*, ctx: InvestigationContext, store: RunStore,
         # call site runs inside the iteration that set it.
         return store.write_round(round_no, _round_document(
             round_no=round_no,
-            record=round_call["record"], tools_payload=tools_payload,
+            record=round_call[-1], tools_payload=tools_payload,
             requested_at=requested_at, received_at=received_at,
+            attempt=attempt, attempts=attempts,
             error=round_entry.get("error")))
 
     def staged_round_document() -> dict | None:
@@ -2601,13 +2635,13 @@ def _run_loop(*, ctx: InvestigationContext, store: RunStore,
         # entry's failure handler) invokes it when a write fails
         # mid-round, before the storage-error close-out seals the run.
         # Nothing presentable exists while the chat has not completed.
-        record = round_call.get("record")
-        if record is None:
+        if not round_call:
             return None
         return _round_document(
-            round_no=round_no, record=record,
+            round_no=round_no, record=round_call[-1],
             tools_payload=tools_payload,
             requested_at=requested_at, received_at=received_at,
+            attempt=attempt, attempts=attempts,
             error=round_entry.get("error"))
 
     for round_no in range(1, int(limits["max_rounds"]) + 1):
@@ -2634,16 +2668,34 @@ def _run_loop(*, ctx: InvestigationContext, store: RunStore,
         round_entry = {"round": round_no,
                        "finish_reason": None, "tool_calls": []}
         rounds.append(round_entry)
-        # The audit callback captures the per-turn model record while
-        # chat() is in flight; it is read back at flush time.
+        # The audit callback captures one record per model request
+        # while chat() is in flight; the round's records are read back
+        # at flush time.
+        round_call.clear()
         tools_payload: list[dict] = []
-        requested_at = utc_now()
-        result: ChatResult = model_client.chat(messages)
-        received_at = utc_now()
+        attempts: list[dict] = []
+        result: ChatResult
+        for attempt in range(1, model_retries + 2):
+            requested_at = utc_now()
+            result = model_client.chat(messages)
+            received_at = utc_now()
+            if result.error is None or attempt > model_retries:
+                break
+            attempts.append(_attempt_document(
+                attempt=attempt, record=round_call[-1],
+                requested_at=requested_at, received_at=received_at))
+            retries += 1
+            errors.append(f"round {round_no} attempt {attempt}: "
+                          f"{result.error['kind']}: "
+                          f"{result.error.get('message', '')} (retried)")
+            delay = min(5 * 2 ** (attempt - 1), 60)
+            ctx.verbose(f"round {round_no}: attempt {attempt} failed "
+                        f"({result.error['kind']}); retrying in {delay}s")
+            time.sleep(delay)
         # Round-trip line (§4): "chars in" serializes the audit
         # request DICT (a bare len() would count keys); inherently
         # post-cap_context -- one read point, no double-counting.
-        record = round_call["record"]
+        record = round_call[-1]
         chars_in = len(json.dumps(record["request"], ensure_ascii=False,
                                   sort_keys=True))
         calls = result.turn.tool_calls if result.turn is not None else ()
@@ -2666,6 +2718,7 @@ def _run_loop(*, ctx: InvestigationContext, store: RunStore,
                           f"{result.error.get('message', '')}")
             status, status_detail = "model-error", (
                 f"model request failed at round {round_no} "
+                f"after {attempt} attempt(s) "
                 f"({result.error['kind']}); partial trajectory preserved")
             flush_round()
             break
@@ -2844,6 +2897,7 @@ def _run_loop(*, ctx: InvestigationContext, store: RunStore,
         "context_truncations": truncations,
         "fact_citation_index": ctx.fact_citation_index,
         "errors": errors,
+        "model_retries": retries,
     }
 
 
@@ -3047,14 +3101,14 @@ def _execute(config: BoundConfig, env_file: str | None) -> Result:
         robots_exempt_hosts=config.robots_exempt_hosts,
         verbose=verbose,
     )
-    # The audit callback captures the full per-turn model record; the
-    # loop merges it with that round's tool results into ONE
-    # rounds/NNNN.json document written once per round (call id tracked
-    # by the loop).
-    round_call = {"record": None}
+    # The audit callback captures the full record of every model
+    # request (one per attempt, retries included); the loop merges a
+    # round's records with that round's tool results into ONE
+    # rounds/NNNN.json document written once per round.
+    round_call: list[dict] = []
 
     def _audit(record: dict) -> None:
-        round_call["record"] = record
+        round_call.append(record)
 
     model_client = ModelClient(
         base=config.model_base, model=config.model, audit=_audit,
@@ -3068,7 +3122,8 @@ def _execute(config: BoundConfig, env_file: str | None) -> Result:
         outcome = _run_loop(ctx=ctx, store=store,
                             model_client=model_client,
                             limits=limits, truncation=truncation,
-                            round_call=round_call)
+                            round_call=round_call,
+                            model_retries=config.model_retries)
     except (StorageError, OSError) as exc:
         # Managed storage failed mid-run: the half-written
         # directory stays; land the pending round first (a store
@@ -3103,6 +3158,7 @@ def _execute(config: BoundConfig, env_file: str | None) -> Result:
         "observations": len(ctx.records),
         "by_outcome": outcome_counts,
         "model_errors": sum(1 for r in outcome["rounds"] if r.get("error")),
+        "model_retries": outcome["model_retries"],
     }
     summary_fields = {
         "kind": _MODULE,
@@ -3205,7 +3261,8 @@ def _execute(config: BoundConfig, env_file: str | None) -> Result:
             where=_MODULE,
             details={"rounds": counts["rounds"],
                      "tool_calls": counts["tool_calls"],
-                     "model_errors": counts["model_errors"]}))
+                     "model_errors": counts["model_errors"],
+                     "model_retries": counts["model_retries"]}))
     return finalize(Result(
         status=result_status,
         kind=kind,

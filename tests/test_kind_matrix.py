@@ -456,7 +456,7 @@ class InvestigateMatrix(MatrixTestCase):
 
     def test_investigate_failed_model_error(self):
         script = ScriptedModel([transport_error_result()])
-        code, payload = _inv_main_json(script)
+        code, payload = _inv_main_json(script, ["--model-retries", "0"])
         self.assertCombo(code, payload, "failed", KIND_MODEL_ERROR)
 
 class HelpVersionMatrix(unittest.TestCase):

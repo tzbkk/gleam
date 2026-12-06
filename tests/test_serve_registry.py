@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import tempfile
 import unittest
 
@@ -105,6 +106,25 @@ class HappyPathTest(Harness):
         self.assertIs(type(step.post_run), Snippet)
         self.assertEqual(step.post_run.source, POST_RUN)
         self.assertEqual(step.post_run.where, f"{path}: run[1] post-run")
+
+    def test_investigate_model_retries_loads_and_renders_its_flag(
+            self) -> None:
+        self.write("retries.yml", """\
+every: 1h
+run:
+  - investigate:
+      package: ncdu
+      model_retries: 3
+""")
+        step, = self.load("retries.yml")[0].steps
+        self.assertIs(type(step.params["model_retries"]), int)
+        self.assertEqual(step.params["model_retries"], 3)
+        self.assertEqual(
+            model.render_argv(step, dict(step.params), store="runs",
+                              task="retries", step_index=1),
+            [sys.executable, "-m", "gleam", "investigate", "--json",
+             "--store", "runs", "--origin", "serve/retries/1",
+             "--package", "ncdu", "--model-retries", "3"])
 
     def test_minimal_task(self) -> None:
         path = self.write("audit.yml", MINIMAL)
@@ -507,6 +527,8 @@ class StepTest(Harness):
             ("investigate: {store: elsewhere}",
              "parameter 'store' is serve-owned and may not be set in a "
              "task file"),
+            ("investigate: {model_retries: 11}",
+             "parameter 'model_retries': must be at most 10, got 11"),
             ("check: {run: [a]}",
              "parameter 'run': expected a single value, got a list"),
             ("udd: {source: {a: 1}}",

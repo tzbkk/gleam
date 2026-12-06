@@ -517,10 +517,12 @@ def _result_kind(call: Mapping[str, Any]) -> str:
 
 def round_log_entries(rel: str, doc: Mapping[str, Any]) -> list[dict]:
     """The LOG entries of one round document, in this order: the
-    prompt (round 1 only), the model's response, one entry per tool
-    call, the round's error. ``kind`` is ``prompt`` / ``response`` /
-    ``tool`` / ``error``; ``at`` is the round's ``requested_at``
-    (prompt) or ``received_at`` (response, error), a tool call's own
+    prompt (round 1 only), one error entry per earlier failed request
+    of the round that was retried (``attempts``), the model's
+    response, one entry per tool call, the round's error. ``kind`` is
+    ``prompt`` / ``response`` / ``tool`` / ``error``; ``at`` is the
+    round's ``requested_at`` (prompt) or ``received_at`` (response,
+    error), a retried request's own ``received_at``, a tool call's own
     ``started_at`` when it has one, else the round's ``received_at``
     -- read by NAME, and None for a round that predates the stamps;
     ``raw`` is ``rel``. Every text is one line.
@@ -532,8 +534,10 @@ def round_log_entries(rel: str, doc: Mapping[str, Any]) -> list[dict]:
     the round or nested in its ``response``) has no response entry.
     The error entry comes last and reads the round's own error
     first, the nested ``response.error`` only when the round has
-    none.
+    none. A retried request's entry reads ``round N attempt K: kind:
+    message (retried)``.
     """
+    number = _round_number(rel)
     received = _stamp(doc.get("received_at"))
 
     def entry(kind: str, at: str | None, text: str, *,
@@ -548,9 +552,19 @@ def round_log_entries(rel: str, doc: Mapping[str, Any]) -> list[dict]:
     if error_text is None and response is not None:
         error_text = _error_text(response)
     entries: list[dict] = []
-    if _round_number(rel) == 1:
+    if number == 1:
         entries.append(entry("prompt", _stamp(doc.get("requested_at")),
                              "Initial prompt"))
+    attempts = doc.get("attempts")
+    for failed in attempts if isinstance(attempts, list) else ():
+        if not isinstance(failed, Mapping):
+            continue
+        attempt_error = _error_text(failed)
+        if attempt_error is not None:
+            entries.append(entry(
+                "error", _stamp(failed.get("received_at")),
+                f"round {number} attempt {failed.get('attempt')}: "
+                f"{attempt_error} (retried)", error=True))
     if doc.get("finish_reason") is not None or error_text is None:
         body = _response_body(doc, response)
         message = parse_completion(body)[0] if body is not None else None

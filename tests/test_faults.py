@@ -420,7 +420,7 @@ class TransportFaults(unittest.TestCase):
             with patch("gleam.core.model.http.client") as http_client:
                 http_client.HTTPConnection.side_effect = (
                     ConnectionRefusedError("injected connection refusal"))
-                result = inv.run(**run_kwargs(store))
+                result = inv.run(model_retries=0, **run_kwargs(store))
             summary = read_run_json(only_run_dir(store))
         self.assertEqual(result.status, "failed")
         self.assertEqual(result.kind, "model-error")

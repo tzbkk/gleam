@@ -363,6 +363,22 @@ class BinderValidationTest(EnvFileSandbox):
         with self.assertRaises(UsageError):
             bind("investigate", env_file=zero_timeout)
 
+    def test_model_retries_key_binds_within_its_range(self):
+        self.assertEqual(bind("investigate").model_retries, 2)
+        for value in (0, 10):
+            env_path = self.write_env(f"GLEAM_MODEL_RETRIES={value}\n")
+            self.assertEqual(
+                bind("investigate", env_file=env_path).model_retries, value)
+        env_path = self.write_env("GLEAM_MODEL_RETRIES=3\n")
+        self.assertEqual(
+            bind("investigate", argv=["--model-retries", "1"],
+                 env_file=env_path).model_retries, 1)
+        for bad in ("-1", "11", "many", "1.5"):
+            with self.subTest(value=bad):
+                env_path = self.write_env(f"GLEAM_MODEL_RETRIES={bad}\n")
+                with self.assertRaises(UsageError):
+                    bind("investigate", env_file=env_path)
+
     def test_url_key_rejects_non_http_scheme(self):
         env_path = self.write_env("GLEAM_SEARCH_BASE=ftp://127.0.0.1:8888\n")
         with self.assertRaises(UsageError):

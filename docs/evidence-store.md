@@ -5,7 +5,7 @@ Each `investigate` run gets its own directory, created only after all budget and
 ```text
 <store>/<UTC-stamp>-<package>-<uuid4>/
   run.json                     # close-out summary: run id, package, status, per-round entries, observation ids
-  rounds/NNNN.json             # one self-contained document per model round: request, response, and tool calls with embedded results (each round carries `requested_at`/`received_at`, UTC stamps around the model call; each tool call carries `started_at`)
+  rounds/NNNN.json             # one self-contained document per model round: request, response, and tool calls with embedded results (each round carries `requested_at`/`received_at`, UTC stamps around the model call; each tool call carries `started_at`; a round whose failed model request was retried carries `attempt` and an `attempts` list with one record per earlier request of that round)
   observations/<sha256>.json   # one file per observation; the file name IS the observation id
   fetch_url/<sha256>.json      # normalized per-source documents, one directory per source
   search_web/<sha256>.json

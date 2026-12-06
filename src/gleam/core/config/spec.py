@@ -19,7 +19,7 @@ layers; this module expresses only the first two.
 
 The investigate group lists the investigation policy keys
 (``GLEAM_INVESTIGATE_STORE`` .. ``GLEAM_MIN_QUOTE_CHARS``), so the
-closed table holds 6 + 8 + 10 + 4 + 32 + 1 = 61 keys. Where hard ranges
+closed table holds 6 + 8 + 10 + 4 + 33 + 1 = 62 keys. Where hard ranges
 are frozen (budgets, ``per_page``, model token/timeout caps) they are
 transcribed exactly; where only a default is frozen, the range is the
 minimal safe bound (positive/non-negative) and is documented per key.
@@ -230,6 +230,8 @@ _KEY_TABLE: tuple[KeySpec, ...] = (
     KeySpec("GLEAM_MODEL_TIMEOUT", "float", default=120.0, minimum=0.0,
             exclusive_minimum=True, maximum=600.0,
             maps="investigate.model_timeout"),
+    KeySpec("GLEAM_MODEL_RETRIES", "int", default=2, minimum=0, maximum=10,
+            maps="investigate.model_retries"),
     KeySpec("GLEAM_MODEL_TEMPERATURE", "float", default=0.0, minimum=0.0,
             maximum=2.0, maps="investigate.temperature"),
     KeySpec("GLEAM_MODEL_RESPONSE_MAX_BYTES", "int", default=1024 * 1024,
@@ -447,6 +449,9 @@ _INVESTIGATE_PARAMS: tuple[ParamSpec, ...] = (
     ParamSpec("model_timeout", "float", flag="--model-timeout",
               env_key="GLEAM_MODEL_TIMEOUT",
               help="per-round model timeout seconds (0..600]"),
+    ParamSpec("model_retries", "int", flag="--model-retries",
+              env_key="GLEAM_MODEL_RETRIES",
+              help="retries per round after a failed model request (0..10)"),
     ParamSpec("temperature", "float", env_key="GLEAM_MODEL_TEMPERATURE",
               help="sampling temperature (0..2); env/function-arg only"),
     ParamSpec("model_response_max_bytes", "int",

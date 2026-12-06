@@ -3,8 +3,8 @@
 The closed ``GLEAM_*`` key table below is a verbatim transcription of
 the authoritative key list. The tests assert set equality in both
 directions: a missing key or an extra key both fail. The table holds
-61 keys in six groups: 6 shared + 8 udd policy + 10 bts policy +
-4 repology policy + 32 investigate + 1 check.
+62 keys in six groups: 6 shared + 8 udd policy + 10 bts policy +
+4 repology policy + 33 investigate + 1 check.
 
 Also pins the nine modules' CLI flag surfaces, the object reuse of
 udd query specs by investigate, the budget defaults and hard ranges,
@@ -65,6 +65,7 @@ INVESTIGATE_KEYS = frozenset({
     "GLEAM_INVESTIGATE_STORE",
     "GLEAM_MODEL_MAX_TOKENS",
     "GLEAM_MODEL_TIMEOUT",
+    "GLEAM_MODEL_RETRIES",
     "GLEAM_MODEL_TEMPERATURE",
     "GLEAM_MODEL_RESPONSE_MAX_BYTES",
     "GLEAM_MODEL_PROXY",
@@ -126,10 +127,10 @@ class ClosedKeyTableTest(unittest.TestCase):
         self.assertEqual(set(ENV_KEYS), CLOSED_KEY_TABLE)
         self.assertEqual(CLOSED_KEY_TABLE, set(ALL_ENV_KEYS))
 
-    def test_table_size_is_61(self):
-        # 6 shared + 8 udd + 10 bts + 4 repology + 32 investigate
-        # + 1 check = 61 total.
-        self.assertEqual(len(ENV_KEYS), 61)
+    def test_table_size_is_62(self):
+        # 6 shared + 8 udd + 10 bts + 4 repology + 33 investigate
+        # + 1 check = 62 total.
+        self.assertEqual(len(ENV_KEYS), 62)
 
     def test_groups_are_disjoint(self):
         groups = (SHARED_KEYS, UDD_POLICY_KEYS, BTS_POLICY_KEYS,
@@ -246,6 +247,18 @@ class BudgetDefaultsAndRangesTest(unittest.TestCase):
         timeout = ENV_KEYS["GLEAM_MODEL_TIMEOUT"]
         self.assertEqual(timeout.default, 120.0)
         self.assertEqual(timeout.maximum, 600.0)
+
+    def test_model_retries_cap(self):
+        spec = ENV_KEYS["GLEAM_MODEL_RETRIES"]
+        self.assertEqual(spec.kind, "int")
+        self.assertEqual(spec.default, 2)
+        self.assertEqual(spec.minimum, 0)
+        self.assertEqual(spec.maximum, 10)
+        param = next(p for p in MODULE_SPECS["investigate"]
+                     if p.name == "model_retries")
+        self.assertEqual(param.flag, "--model-retries")
+        self.assertEqual(param.env_key, "GLEAM_MODEL_RETRIES")
+        self.assertIsNone(param.default)
 
     def test_policy_defaults(self):
         expected = {

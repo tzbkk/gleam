@@ -159,8 +159,8 @@ class MainDumpTests(unittest.TestCase):
         # terminal error item is the run's only structured item
         self.assertEqual(lines[-1], (
             '[investigate 12:34:56] ! {"code": "no-final-report", '
-            '"details": {"model_errors": 0, "rounds": 1, '
-            '"tool_calls": 0}, "message": "model stopped with prose '
+            '"details": {"model_errors": 0, "model_retries": 0, '
+            '"rounds": 1, "tool_calls": 0}, "message": "model stopped with prose '
             'instead of calling finish_investigation; prose preserved '
             'but not accepted as a discovered report", '
             '"where": "investigate"}'))

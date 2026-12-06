@@ -43,6 +43,7 @@ from tests.test_entry_investigate import (
     prose_result,
     repology_transport_patch,
     tool_call_turn,
+    transport_error_result,
     udd_patch,
 )
 from tests.test_verbose import FIXED_TIME
@@ -277,6 +278,39 @@ class InvestigateVerboseSmokeTests(VerbosePinnedClock):
                     result = inv.run(entry_argv(store, verbose=False))
             self.assertEqual(result.status, "ok")
             self.assertEqual(self.err.getvalue(), "")
+
+    def test_retry_narrates_the_failed_attempt_and_its_backoff(self):
+        script = RecordingModel([
+            transport_error_result("timeout"),
+            prose_result("nothing found"),
+        ])
+        with tempfile.TemporaryDirectory() as store, \
+                patch("gleam.entries.investigate.time.sleep") as sleep:
+            with redirect_stderr(self.err), model_patch(script):
+                result = inv.run(entry_argv(store))
+            run_id = os.path.basename(only_run_dir(store))
+        self.assertEqual(result.kind, "no-final-report")
+        sleep.assert_called_once_with(5)
+        expected = [
+            f"run dir {store}/{run_id}",
+            "round 1: attempt 1 failed (timeout); retrying in 5s",
+            f"round 1: {expected_model_line(script.records[1], 0)}",
+        ]
+        self.assertEqual(
+            [PREFIX + line for line in expected],
+            self.err.getvalue().splitlines())
+
+    def test_retry_is_silent_without_verbose(self):
+        script = RecordingModel([
+            transport_error_result("timeout"),
+            prose_result("nothing found"),
+        ])
+        with tempfile.TemporaryDirectory() as store, \
+                patch("gleam.entries.investigate.time.sleep"):
+            with redirect_stderr(self.err), model_patch(script):
+                result = inv.run(entry_argv(store, verbose=False))
+        self.assertEqual(result.kind, "no-final-report")
+        self.assertEqual(self.err.getvalue(), "")
 
 
 def inv_prose_turn(text):

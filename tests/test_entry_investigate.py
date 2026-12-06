@@ -22,7 +22,7 @@ import tempfile
 import time
 import unittest
 from contextlib import chdir, contextmanager, redirect_stderr, redirect_stdout
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from gleam.core.model import (
     AssistantTurn,
@@ -128,6 +128,16 @@ def transport_error_result(kind="connection-error"):
                       status=None, body="", turn=None,
                       error={"kind": kind,
                              "message": "endpoint unreachable in test"},
+                      duration_s=0.0)
+
+
+def http_error_result(status=503):
+    return ChatResult(model="q",
+                      endpoint="http://127.0.0.1:1/chat/completions",
+                      status=status, body="", turn=None,
+                      error={"kind": "http-error",
+                             "message": f"status {status}",
+                             "http_status": status},
                       duration_s=0.0)
 
 
@@ -314,6 +324,12 @@ def read_run_json(run_dir):
         return json.load(fh)
 
 
+def read_round_doc(run_dir, number):
+    with open(os.path.join(run_dir, "rounds", f"{number:04d}.json"),
+              encoding="utf-8") as fh:
+        return json.load(fh)
+
+
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
@@ -360,7 +376,8 @@ class InvestigateRoundStamps(unittest.TestCase):
                 round_no=1, record={"finish_reason": None},
                 tools_payload=[],
                 requested_at="2026-01-01T00:00:00Z",
-                received_at="2026-01-01T00:00:01Z", error=None)
+                received_at="2026-01-01T00:00:01Z",
+                attempt=1, attempts=[], error=None)
             self.assertEqual(list(builder)[:5],
                              ["round", "kind", "requested_at",
                               "received_at", "finish_reason"])
@@ -388,7 +405,7 @@ class InvestigateRoundStamps(unittest.TestCase):
             script = ScriptedModel([transport_error_result()])
             with patch("gleam.entries.investigate.utc_now",
                        side_effect=stamp_clock()), model_patch(script):
-                result = inv.run(**run_kwargs(store))
+                result = inv.run(model_retries=0, **run_kwargs(store))
             self.assertEqual(result.status, "failed")
             self.assertEqual(result.kind, "model-error")
             rounds_dir = os.path.join(only_run_dir(store), "rounds")
@@ -567,7 +584,7 @@ class InvestigateTerminals(unittest.TestCase):
         with tempfile.TemporaryDirectory() as store:
             script = ScriptedModel([transport_error_result()])
             with model_patch(script):
-                result = inv.run(**run_kwargs(store))
+                result = inv.run(model_retries=0, **run_kwargs(store))
             self.assertEqual(result.status, "failed")
             self.assertEqual(result.kind, "model-error")
             self.assertEqual(result.data["status_detail"], "model-error")
@@ -660,6 +677,247 @@ class InvestigateTerminals(unittest.TestCase):
                           json.dumps(second_turn_input))
             # zero tools executed in round 1: exactly one udd query total
             udd_cls.return_value.query.assert_called_once()
+
+
+class InvestigateModelRetries(unittest.TestCase):
+    """A failed model request is retried inside its own round: at
+    most ``1 + model_retries`` attempts, each a fresh chat call with
+    the same messages, a backoff before every retry, and every attempt
+    audited in the round document. The backoff seam is always patched,
+    so no test here ever really sleeps."""
+
+    def run_script(self, store, script, **overrides):
+        """Run one scripted investigation; returns ``(result, sleep)``
+        with the retry backoff patched."""
+        with model_patch(script), \
+                patch("gleam.entries.investigate.time.sleep") as sleep:
+            result = inv.run(**run_kwargs(store), **overrides)
+        return result, sleep
+
+    def test_timeout_then_success_completes_the_round_on_the_retry(self):
+        with tempfile.TemporaryDirectory() as store:
+            script = ScriptedModel([
+                transport_error_result("timeout"),
+                tool_call_turn("c-finish", "finish_investigation",
+                               {"summary": "s", "candidates": [],
+                                "uncertainties": "none"}),
+            ])
+            with patch("gleam.entries.investigate.utc_now",
+                       side_effect=stamp_clock()):
+                result, sleep = self.run_script(store, script, max_rounds=1)
+            self.assertEqual(result.status, "ok")
+            self.assertEqual(result.kind, "completed")
+            sleep.assert_called_once_with(5)
+            self.assertEqual(len(script.seen_messages), 2)
+            self.assertEqual(script.seen_messages[0],
+                             script.seen_messages[1])
+            run_dir = only_run_dir(store)
+            self.assertEqual(os.listdir(os.path.join(run_dir, "rounds")),
+                             ["0001.json"])
+            doc = read_round_doc(run_dir, 1)
+            self.assertEqual(doc["attempt"], 2)
+            self.assertEqual(doc["requested_at"], "2026-01-01T00:00:02Z")
+            self.assertEqual(doc["received_at"], "2026-01-01T00:00:03Z")
+            self.assertIsNone(doc["error"])
+            self.assertEqual(doc["attempts"], [{
+                "attempt": 1,
+                "requested_at": "2026-01-01T00:00:00Z",
+                "received_at": "2026-01-01T00:00:01Z",
+                "response_status": None,
+                "response_body_raw": "",
+                "error": {"kind": "timeout",
+                          "message": "endpoint unreachable in test"},
+                "finish_reason": None,
+                "validation": "error",
+                "duration_s": 0.0,
+            }])
+            summary = read_run_json(run_dir)
+            self.assertEqual(summary["status"], "completed")
+            self.assertEqual(summary["counts"]["rounds"], 1)
+            self.assertEqual(summary["counts"]["model_retries"], 1)
+            self.assertEqual(summary["counts"]["model_errors"], 0)
+            self.assertEqual(summary["errors"], [
+                "round 1 attempt 1: timeout: endpoint unreachable in "
+                "test (retried)"])
+            self.assertEqual(sorted(summary["rounds"][0]),
+                             ["finish_reason", "round", "tool_calls"])
+            self.assertEqual(summary["rounds"][0]["round"], 1)
+            self.assertEqual(result.data["counts"]["model_retries"], 1)
+            self.assertEqual(result.data["errors"], summary["errors"])
+
+    def test_every_attempt_failing_ends_in_model_error(self):
+        last = transport_error_result("timeout")
+        with tempfile.TemporaryDirectory() as store:
+            script = ScriptedModel([
+                transport_error_result("connection-error"),
+                http_error_result(503),
+                transport_error_result("connection-error"),
+                last,
+            ])
+            result, sleep = self.run_script(store, script, model_retries=3)
+            self.assertEqual(result.status, "failed")
+            self.assertEqual(result.kind, "model-error")
+            self.assertEqual(result.data["status_detail"], "model-error")
+            self.assertEqual(result.data["detail"],
+                             "model request failed at round 1 "
+                             "after 4 attempt(s) (timeout); partial "
+                             "trajectory preserved")
+            self.assertEqual(len(script.seen_messages), 4)
+            self.assertEqual(sleep.call_args_list,
+                             [call(5), call(10), call(20)])
+            doc = read_round_doc(only_run_dir(store), 1)
+            self.assertEqual(doc["attempt"], 4)
+            self.assertEqual([failed["attempt"] for failed in doc["attempts"]],
+                             [1, 2, 3])
+            self.assertEqual([failed["error"]["kind"]
+                              for failed in doc["attempts"]],
+                             ["connection-error", "http-error",
+                              "connection-error"])
+            self.assertEqual(doc["attempts"][1]["response_status"], 503)
+            self.assertEqual(doc["attempts"][1]["error"],
+                             {"kind": "http-error", "message": "status 503",
+                              "http_status": 503})
+            self.assertEqual(doc["error"], last.error)
+            self.assertEqual(doc["response"]["error"], last.error)
+            summary = read_run_json(only_run_dir(store))
+            self.assertEqual(summary["status"], "model-error")
+            self.assertEqual(summary["rounds"][0]["error"], last.error)
+            self.assertEqual(summary["counts"]["model_errors"], 1)
+            self.assertEqual(summary["counts"]["model_retries"], 3)
+            retried = [
+                "round 1 attempt 1: connection-error: endpoint "
+                "unreachable in test (retried)",
+                "round 1 attempt 2: http-error: status 503 (retried)",
+                "round 1 attempt 3: connection-error: endpoint "
+                "unreachable in test (retried)",
+            ]
+            self.assertEqual(summary["errors"], retried + [
+                "round 1: timeout: endpoint unreachable in test"])
+            self.assertEqual(result.data["errors"], summary["errors"])
+
+    def test_zero_retries_is_exactly_one_attempt(self):
+        with tempfile.TemporaryDirectory() as store:
+            script = ScriptedModel([transport_error_result()])
+            result, sleep = self.run_script(store, script, model_retries=0)
+            self.assertEqual(result.status, "failed")
+            self.assertEqual(result.kind, "model-error")
+            self.assertEqual(result.data["detail"],
+                             "model request failed at round 1 "
+                             "after 1 attempt(s) (connection-error); "
+                             "partial trajectory preserved")
+            self.assertEqual(len(script.seen_messages), 1)
+            sleep.assert_not_called()
+            doc = read_round_doc(only_run_dir(store), 1)
+            self.assertEqual(doc["attempt"], 1)
+            self.assertEqual(doc["attempts"], [])
+            summary = read_run_json(only_run_dir(store))
+            self.assertEqual(summary["counts"]["model_retries"], 0)
+            self.assertEqual(summary["counts"]["model_errors"], 1)
+            self.assertEqual(summary["errors"], [
+                "round 1: connection-error: endpoint unreachable in test"])
+
+    def test_backoff_doubles_to_sixty_seconds_and_stops_at_the_last_attempt(
+            self):
+        with tempfile.TemporaryDirectory() as store:
+            script = ScriptedModel([transport_error_result()
+                                    for _ in range(9)])
+            result, sleep = self.run_script(store, script, model_retries=8)
+            self.assertEqual(result.kind, "model-error")
+            self.assertEqual(len(script.seen_messages), 9)
+            self.assertEqual(sleep.call_args_list,
+                             [call(5), call(10), call(20), call(40),
+                              call(60), call(60), call(60), call(60)])
+
+    def test_http_connection_and_malformed_body_errors_are_retried(self):
+        finish = tool_call_turn("c-finish", "finish_investigation",
+                                {"summary": "s", "candidates": [],
+                                 "uncertainties": "none"})
+        malformed = {"kind": "malformed-json",
+                     "message": "completion body missing non-empty "
+                                "choices array"}
+        cases = (
+            ("http-error", http_error_result(503), 503),
+            ("connection-error", transport_error_result("connection-error"),
+             None),
+            ("malformed-json", _chat_result(None, status=200, error=malformed),
+             200),
+        )
+        for kind, failing, status in cases:
+            with self.subTest(kind=kind):
+                with tempfile.TemporaryDirectory() as store:
+                    script = ScriptedModel([failing, finish])
+                    result, sleep = self.run_script(store, script)
+                    self.assertEqual(result.kind, "completed")
+                    self.assertEqual(len(script.seen_messages), 2)
+                    sleep.assert_called_once_with(5)
+                    doc = read_round_doc(only_run_dir(store), 1)
+                    self.assertEqual(doc["attempt"], 2)
+                    self.assertEqual(
+                        [(failed["error"]["kind"], failed["response_status"])
+                         for failed in doc["attempts"]],
+                        [(kind, status)])
+                    self.assertEqual(read_run_json(only_run_dir(store))
+                                     ["counts"]["model_retries"], 1)
+
+    def test_invalid_retry_flag_is_a_usage_error_before_any_run_directory(
+            self):
+        for bad in ("-1", "11", "many"):
+            with self.subTest(value=bad):
+                with tempfile.TemporaryDirectory() as tmp:
+                    store = os.path.join(tmp, "runs")
+                    out, err = io.StringIO(), io.StringIO()
+                    with chdir(tmp), redirect_stdout(out), \
+                            redirect_stderr(err):
+                        code = inv.main([
+                            "--package", "wizznic", "--store", store,
+                            "--model-base", "http://127.0.0.1:1",
+                            "--model", "q", "--model-retries", bad,
+                            "--json"])
+                    self.assertEqual(code, 2)
+                    self.assertEqual(out.getvalue(), "")
+                    self.assertIn("flag --model-retries", err.getvalue())
+                    self.assertFalse(os.path.exists(store))
+
+    def test_env_key_sets_the_retry_count_of_the_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = os.path.join(tmp, "gleam.env")
+            with open(env_file, "w", encoding="utf-8") as fh:
+                fh.write("GLEAM_MODEL_RETRIES=1\n")
+            store = os.path.join(tmp, "runs")
+            unused = prose_result("never reached")
+            script = ScriptedModel([transport_error_result(),
+                                    transport_error_result(), unused])
+            with model_patch(script), \
+                    patch("gleam.entries.investigate.time.sleep") as sleep:
+                result = inv.run(argv=[
+                    "--package", "wizznic", "--store", store,
+                    "--model-base", "http://127.0.0.1:1", "--model", "q",
+                    "--env-file", env_file])
+            self.assertEqual(result.kind, "model-error")
+            self.assertEqual(len(script.seen_messages), 2)
+            self.assertEqual(script.turns, [unused])
+            sleep.assert_called_once_with(5)
+            summary = read_run_json(only_run_dir(store))
+            self.assertEqual(summary["counts"]["model_retries"], 1)
+
+    def test_check_accepts_round_documents_carrying_attempts(self):
+        with tempfile.TemporaryDirectory() as store:
+            script = ScriptedModel([
+                transport_error_result("timeout"),
+                prose_result("nothing found"),
+            ])
+            self.run_script(store, script)
+            run_dir = only_run_dir(store)
+            self.assertEqual(len(read_round_doc(run_dir, 1)["attempts"]), 1)
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = check_entry.main(["--store", store, "--json"])
+            self.assertEqual(code, 0)
+            report = json.loads(out.getvalue())
+            self.assertEqual(report["kind"], "store-valid")
+            self.assertEqual(report["status"], "ok")
+            self.assertEqual(report["data"]["run_count"], 1)
+            self.assertEqual(report["data"]["valid_count"], 1)
 
 
 class InvestigateStorage(unittest.TestCase):

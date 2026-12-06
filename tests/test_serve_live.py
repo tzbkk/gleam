@@ -873,6 +873,28 @@ class LogEntryTest(unittest.TestCase):
             "text": "timeout: timed out", "thinking": "", "error": True,
             "raw": "rounds/0001.json"})
 
+    def test_retried_attempts_are_error_entries_before_the_response(self):
+        doc = round_doc(7, body=completion("Answer."),
+                        requested=REQUESTED, received=RECEIVED,
+                        attempt=2,
+                        attempts=[{
+                            "attempt": 1,
+                            "requested_at": REQUESTED,
+                            "received_at": RECEIVED,
+                            "response_status": None,
+                            "response_body_raw": "",
+                            "error": {"kind": "timeout",
+                                      "message": "timed out"},
+                            "finish_reason": None,
+                            "validation": "error",
+                            "duration_s": 120.0}])
+        entries = live.round_log_entries("rounds/0007.json", doc)
+        self.assertEqual(kinds(entries), ["error", "response"])
+        self.assertEqual(entries[0], {
+            "at": RECEIVED, "kind": "error",
+            "text": "round 7 attempt 1: timeout: timed out (retried)",
+            "thinking": "", "error": True, "raw": "rounds/0007.json"})
+
     def test_prompt_entry_only_for_round_one(self):
         self.assertEqual(kinds(live.round_log_entries(
             "rounds/0002.json", round_doc(2))), ["response"])
