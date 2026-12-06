@@ -1,6 +1,6 @@
 # Serve: declarative scheduler + read-only panel
 
-`gleam serve` is a single-process daemon that (1) loads the task files named with `--task`, (2) runs each task's steps on a fixed period (`every` or `interval`) via child processes (`python -m gleam ...`), one task at a time, most-overdue-first, and (3) serves `gleam sigma`, a read-only HTTP panel of the evidence store. It stays in the foreground; lifecycle is signals plus `--stop`/`--status` action flags backed by a pid file.
+`gleam serve` is a single-process daemon that (1) loads the task files named with `--task`, (2) runs each task's steps on a fixed period (`every` or `interval`) via child processes (`python -m gleam ...`), one task at a time, most-overdue-first, and (3) serves `gleam sigma`, a read-only HTTP panel of the evidence store (two pages, the runs list and the run page; GET only). It stays in the foreground; lifecycle is signals plus `--stop`/`--status` action flags backed by a pid file.
 
 ## The command
 
@@ -24,8 +24,8 @@ A duration is a number followed by one unit among `s`, `m`, `h`, `d`, `w`: `90m`
 
 The top-level keys of a task file:
 
-- `every` or `interval`: required, exactly one of the two (both or neither is a usage error), a duration (at least 60 s). `every` is a fixed cadence counted from the previous cycle's start. `interval` is the pause after a cycle, counted from its finish: `interval: 90m` starts the next cycle 90 minutes after the last one finished, and the panel labels the task `interval 90m` (see Scheduling semantics).
-- `enabled`: optional boolean, default `true`. A disabled task is shown on the panel but never scheduled; enable or disable a task by editing its file (there is no UI write, ever).
+- `every` or `interval`: required, exactly one of the two (both or neither is a usage error), a duration (at least 60 s). `every` is a fixed cadence counted from the previous cycle's start. `interval` is the pause after a cycle, counted from its finish: `interval: 90m` starts the next cycle 90 minutes after the last one finished (see Scheduling semantics).
+- `enabled`: optional boolean, default `true`. A disabled task is never scheduled; enable or disable a task by editing its file (there is no UI write, ever).
 - `pre-run`: optional Starlark statements that open every cycle (see Variables and snippets).
 - `run`: required, a non-empty list of steps.
 
@@ -127,7 +127,7 @@ A statement keeps at most `max_rows` rows (1000 by default). The child exits 1 w
 - `post-run` runs once after each child, whatever the outcome. It sees `result` (the child's Result envelope, the `--json` shape of [result-json.md](result-json.md), or `None` when there is none), `ok` (true when the child exited 0 and did not crash), `item` (the current element, or `None`) and `status` (the child's status exactly as the scheduler records it in the cycle history, such as `completed`, `ok`, `failed`, `timeout`, `interrupted` or `crashed`; it is `None` in `pre-run` and in parameter expressions).
 - Each child is killed after `--kill-after`.
 - A child fails when it does not exit 0 (timeout, kill, crash). A child that exits 0 without a Result is `crashed`, not failed: it does not fail the step and needs no tolerance. A step fails when a parameter fails to evaluate, two parameters expand, a child fails and its `post-run` does not tolerate it, or its `post-run` fails.
-- A failed cycle reports the first failed child that was not tolerated, and the output tail on the panel comes from that same child; a cycle whose only failures were tolerated is completed and has no tail.
+- A failed cycle reports the first failed child that was not tolerated, and the output tail kept in its history entry comes from that same child; a cycle whose only failures were tolerated is completed and has no tail.
 - When a step fails, later steps do not run and the cycle is recorded as failed (as `interrupted` when serve is stopping). Variables already changed are not rolled back. If `pre-run` fails, the cycle fails and nothing runs. A cycle is completed only when every step succeeded.
 
 ## Scheduling semantics
@@ -137,36 +137,57 @@ A statement keeps at most `max_rows` rows (1000 by default). The child exits 1 w
 - `interval` is the pause between cycles, counted from the previous cycle's finish: the next cycle is due one interval after the previous one finished, however long it took. `interval: 90m` starts the next cycle 90 minutes after the last one finished.
 - A never-run task is due at serve start.
 - A failed cycle keeps the beat. It consumes its slot like a completed one (the anchors move to its own start and finish), counts into `consecutive_failures` (a completed cycle resets it), and is never retried early.
-- A cycle cut short by a stop is recorded as `interrupted`. It consumes no slot: it moves no anchor and does not count, so the task is due at once on restart, and a task whose only cycle was interrupted shows `interrupted` on the panel, never `never-run`. The same holds for a cycle a serve killed mid-cycle (`kill -9`, a power loss) left in flight: every cycle is noted in the state file before anything in it runs, and the next start records such a leftover cycle as `interrupted`, without a duration because its real end is unknown. After a hard kill the cycle's children may still be running, orphaned, until they end on their own or the operator ends them.
+- A cycle cut short by a stop is recorded as `interrupted`. It consumes no slot: it moves no anchor and does not count, so the task is due at once on restart. The same holds for a cycle a serve killed mid-cycle (`kill -9`, a power loss) left in flight: every cycle is noted in the state file before anything in it runs, and the next start records such a leftover cycle as `interrupted`, without a duration because its real end is unknown. After a hard kill the cycle's children may still be running, orphaned, until they end on their own or the operator ends them.
 - Tasks run one at a time, most-overdue first, so overdue tasks catch up after downtime.
-- The panel labels the period as the task file set it: `every 1h`, `interval 90m`, and `every 1m` for `every: 60s` (whole days, then whole hours, then whole minutes, else seconds).
 
 The scheduler keeps its history in `<store>/gleam-sigma.state.json` (machine-owned: per task `last_start` and `last_completion`, the start and finish of its last completed or failed cycle; `last_status`, the status of its last cycle (`completed`, `failed` or `interrupted`; null until the first); `consecutive_failures`; the `variables`; and the last 50 `cycles` with each child's outcome and, on failed and interrupted cycles, the error that stopped the cycle; while a cycle runs, `in_flight`, when it began and which child it is on, which the next start turns into an `interrupted` cycle if the serve was killed before recording it). A file written by an older gleam, without `last_start`, loads with every task due at start (each runs once). If that file is ever corrupt, serve refuses to start and says so; deleting it resets the history and the variables (tasks simply look never-run).
 
 ## The HTTP panel
 
-The panel (`gleam sigma`; the command that serves it stays `gleam serve`) is read-only, GET only, no cookies, no auth — bind it to loopback (the default) and keep it there. Pages are styled by a single inline stylesheet (system fonts, one accent, dark-first with a light scheme following the OS preference) and carry no external assets: no webfonts, nothing fetched beyond the panel's own routes. The one script is a single inline block per page (the SSE live client — vanilla, no external src): the panel updates in place instead of auto-refreshing. Every page's chrome carries the andon status strip — big tabular-nums counts `N running · M failed-today · K queued` plus a `changed Ns ago` freshness stamp, quiet accent while nominal, red on failures, amber on a stuck run — above the three-tab section nav — Runs (`/`) · Tasks (`/tasks`) · Packages (`/packages`) — with live counts in every label (`Runs · 12↑`; the arrow marks in-flight runs) and the active tab marked. Default URL: `http://127.0.0.1:8090`.
+The panel (`gleam sigma`; the command that serves it stays `gleam serve`) is read-only, GET only, no cookies, no auth. Bind it to loopback (the default) and keep it there. Default URL: `http://127.0.0.1:8090`. It has two pages, the runs page at `/` and the run page at `/runs/{run_id}`, plus the plain-text file view behind every raw link; anything else is a redirect or the error page of its status code. Pages are styled by a single inline stylesheet (system fonts, one light color scheme) and carry no external assets: no webfonts, nothing fetched beyond the panel's own routes. The one script is a single inline block per page (the SSE live client, vanilla, no external src); it updates the page in place instead of reloading it, and every feature works without JavaScript, because the filter boxes are a native GET form with native `<datalist>` suggestions. Every page opens with a crimson header that carries the white wordmark and one status line, `N running | N failed | Last activity time: <UTC stamp>`: `running` counts the runs in flight, `failed` every failed run in the store (not only today's), and the stamp is the store's latest change in UTC (`-` for an empty store).
 
 | Route | What it shows |
 |---|---|
-| `GET /` | Runs landing: a pinned `running now` section for in-flight runs (live), then every run in the store, newest first, with the package name per row, capped at 200. |
-| `GET /tasks` | Tasks: one section per task (status, on/off, the period as `every 1h` or `interval 90m`, next due / overdue, consecutive failures). |
-| `GET /tasks/{name}` | The task page: its definition (`every` or `interval`, `enabled`, and the steps with their parameters and snippets), its current variables, its cycle history (one row per child: step, module, item, run link, exit code, status, the reason when its `post-run` tolerated the child, and the error that stopped a failed or interrupted cycle), and its package sections with run counts. |
-| `GET /tasks/{name}/{package}` | All runs of that package in the store — manual runs included; the `origin` line distinguishes scheduled (`serve/<task>/<step>[/<item>]`) from manual. |
-| `GET /packages` | Packages: every package found in the store, sorted by name, each with its run count and last run (time + status). |
-| `GET /packages/{package}` | All runs of one package across every origin (manual + scheduled mixed), newest first, capped at 200. |
+| `GET /` | The runs page: every run in the store, newest first, capped at 200 rows, narrowed by the five filter boxes through the query string (`task`, `package`, `status`, `q`, `period`); see below. A malformed `period` answers the 400 page. |
 | `GET /runs` | 301 redirect to `/` (the Runs index moved up to the panel root). |
-| `GET /runs/{run_id}` | The run page — a GitHub-Actions job page: status banner (duration included), the run's `run.json` as a definition list, the rounds list (done rounds collapse to a glyph + meta/duration line, failed rounds auto-expand with error tinting, the in-progress round streams its live log), then the remaining evidence groups as file lists. In-flight runs (no `run.json` yet) render too. |
+| `GET /tasks` | 301 redirect to `/` (tasks are now the `task` filter of the runs page). |
+| `GET /packages` | 301 redirect to `/` (packages are now the `package` filter of the runs page). |
+| `GET /tasks/{task}` | 301 redirect to `/?task={task}`. |
+| `GET /packages/{package}` | 301 redirect to `/?package={package}`. |
+| `GET /tasks/{task}/{package}` | 301 redirect to `/?task={task}&package={package}` (redirect values are URL-encoded, so a space is `%20`, never `+`). |
+| `GET /runs/{run_id}` | The run page: status band, SUMMARY, OBSERVATIONS and LOG; see below. In-flight runs (no `run.json` yet) render too. |
 | `GET /runs/{run_id}/file?path=REL` | A file inside that run, as plain text (jailed to the run directory; capped at 256 KB with a truncation marker). |
 | `GET /events` | The SSE live stream (`text/event-stream`): see below. |
 
-POST/PUT/DELETE/PATCH answer `405` (including on `/events`). There is no refresh button, no trigger button, and no toggle: manual runs come from the CLI (`gleam investigate ...`), enable/disable comes from the task file's `enabled` key.
+The six redirects keep the bookmarks of the earlier Runs, Tasks and Packages pages working: those pages drilled into the runs by task and by package, and the runs page's filters express the same selection.
+
+POST/PUT/DELETE/PATCH answer `405` with `Allow: GET` (including on `/events`). There is no refresh button, no trigger button, and no toggle: manual runs come from the CLI (`gleam investigate ...`), enable/disable comes from the task file's `enabled` key.
+
+### The runs page (`GET /`)
+
+Five boxes in one native GET form, left to right: Task, Package, Status, Search summary and Time period. Task, Package, Status and Time period are text inputs with native `<datalist>` suggestions and no separate dropdown button: a box suggests the values of its field among the runs the other boxes keep, and Time period suggests `24h`, `7d` and the days the runs started on. Search summary has no suggestions. Submitting is a plain GET, so the conditions live in the URL (`/?task=wnpp&status=failed`), combine with AND, and survive a bookmark or a reload. Pressing Enter in any box applies the conditions, with or without JavaScript.
+
+A box value is stripped of surrounding whitespace and matched ignoring case. In Task, Package and Status, a complete existing value filters exactly and any other text searches by substring (Status searches its detail too). Search summary searches the summaries of validated reports. Time period accepts `Nh` or `Nd` (a positive whole number with a lower-case unit: the last N hours or days), a range of UTC days `YYYY-MM-DD..YYYY-MM-DD` (both ends included, the end not before the start), or the prefix of a UTC start stamp: `YYYY`, `YYYY-MM`, `YYYY-MM-DD`, `YYYY-MM-DDTHH` or `YYYY-MM-DDTHH:MM`. Anything else answers the 400 page. A period matches a run only through its `started_at` in the stored stamp form.
+
+Below the boxes, every matching run is one solid status band, newest first, at most 200 rows (then a note says `older runs omitted`): running yellow, completed green, failed red, interrupted grey. A band shows `<task>/<package>` as two links, then a note and the start time `[started_at]`. A link applies that exact filter in place and keeps the other active conditions; a run without a serve task shows its package link alone. The note is `Running`, `Interrupted`, the stored status token of a failed run, or the first line of the validated summary of a completed run (`Completed` when it has none).
+
+### The run page (`GET /runs/{run_id}`)
+
+A status band in the run's state colour shows `<task>/<run_id>` and the state (`Completed`, `Running`, `Failed` or `Interrupted`; a stored status other than `completed`, `running` or `interrupted` shows as `Failed`). Below it, three sections:
+
+- SUMMARY: Package, Started at and Ended at (omitted while the run is running); Summary and Uncertainties, only when the final report is validated (`final_report_validation` is `ok`: an invalid or draft report never renders as a summary); Errors, whenever the run recorded errors; and a Raw report link to `run.json`.
+- OBSERVATIONS, only for a validated report that has candidates: one box per candidate with its target, quote and uncertainty, the raw link to each supporting observation (`observations/<id>.json`) and, beside it, the raw link to that observation's source document (`—` where no such file exists inside the run directory).
+- LOG, one line per entry in chronological order, `[time] text [raw]`: the initial prompt, each model response (its thinking, then its answer), each tool call (`name arguments → result`) and each error. Errors and failed tool calls are marked, and `[raw]` opens the round file. An entry whose time was never recorded (rounds that predate the stamps) shows `[–]`.
+
+Every raw link opens the file view of the route table: the file as plain text, jailed to the run directory (a path outside it is refused), capped at 256 KB with a truncation marker.
+
+A run directory without `run.json` is in flight: `running` while a file under it (or the directory itself) changed within the last 30 minutes, `interrupted` once it has been silent longer. That rule is a heuristic on filesystem activity, not proof that the process died: a live process that writes nothing for 30 minutes is shown as interrupted, and the next file it writes makes it running again.
 
 ### The live stream (`GET /events`)
 
-The panel watches the store server-side (a cheap stat-based poll on a 1s tick; the store is local and read-only) and pushes deltas as named Server-Sent Events: `hello` on connect (the full status snapshot), `status` whenever the andon payload changes, `run` on any run-row state transition (new run, status flip, terminal close-out with duration), and `log` with appended derived lines for an active run's evidence landings and round completions. The stream sends a `retry:` hint and periodic `: keepalive` comments; reconnections resynchronize through the hello/status/run payloads (full state), not event replay — log history is never re-sent, so a page's server-rendered log can never duplicate. In-flight runs are detected structurally: a run directory with evidence layout and no `run.json` yet (it lands once, at close).
+The panel watches the store server-side (a cheap stat-based poll on a 1s tick; the store is local and read-only) and pushes deltas as named Server-Sent Events: `hello` on connect (the status counts and the last-change stamp), `status` when they change, `run` when a run row changes (a new run, a status flip, a close-out; on connect, once per running run), and `log` with the entries of one newly landed round file of a running run. The stream sends a `retry:` hint and a `: keepalive` comment every 15 seconds, and it never replays history: the client resynchronizes by fetching the page it is on. `hello` and `run` make the runs page swap in its list and the run page its band and content (the filter boxes keep what was typed); `log` appends the new lines to the open run's LOG; `status` rewrites the header line. Without JavaScript the page stays as rendered, and reloading it shows the current state. In-flight runs are detected structurally: a run directory with evidence layout and no `run.json` yet (it lands once, at close).
 
-Motion discipline: the only animation is a single pulse rhythm on non-terminal states; `prefers-reduced-motion: reduce` swaps it for a static outline; the run page's follow button (WCAG 2.2.2) pauses both the auto-scrolling log and the pulse; nothing scrolls unless the log is already at its bottom, and a resume affordance appears at the log's bottom edge when following is off.
+The only animation is a pulse on the note of a running run, and only when the browser has not asked for reduced motion. On the run page the LOG follows only while the reader is already at its bottom; otherwise the page keeps its scroll position.
 
 ## Lifecycle, exit codes
 

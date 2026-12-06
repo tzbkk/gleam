@@ -3,7 +3,8 @@ read-only HTTP panel.
 
 Every consumer imports from the submodules directly (:mod:`.model`,
 :mod:`.scripts`, :mod:`.duration`, :mod:`.registry`, :mod:`.state`,
-:mod:`.scheduler`, :mod:`.http`, :mod:`.render`, :mod:`.live`).
+:mod:`.scheduler`, :mod:`.http`, :mod:`.query`, :mod:`.render`,
+:mod:`.live`, :mod:`.style`, :mod:`.client`).
 
 The package performs no output, never terminates the process, and
 reads nothing from the process environment.

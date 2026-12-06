@@ -21,8 +21,8 @@ the load replays the writer's dump settings and a UTF-8 encoding, so
 a non-finite number, a lone surrogate or nesting too deep for the
 snapshot's copy is refused as invalid JSON. Orphan entries (names
 outside the task list) are dropped at load. The leaf rules cover
-exactly the keys the scheduler and the panel dereference and ignore
-every other key, so a file written by a newer build still loads. The
+exactly the keys serve writes and validates and ignore every other
+key, so a file written by a newer build still loads. The
 scheduler thread is the only writer and every mutation rebuilds the
 snapshot that reader threads hold without locks. ``next_due`` is
 never persisted: it is derived from ``last_start`` (an ``every``
@@ -357,22 +357,32 @@ def _is_in_flight(value: Any) -> bool:
 
 
 #: ``key -> (what it must be, whether a value fits)``, per level. The
-#: comment on a rule names the reader that needs the key; a key no
-#: reader dereferences gets no rule and is ignored.
+#: comment on a rule names who writes the key and who reads it. The
+#: scheduler dereferences the two anchors (``scheduler._next_due``),
+#: the start path the in-flight note (:func:`reconcile_in_flight`);
+#: the rest of the history (the last cycle's status and failure count,
+#: the cycle records and their children) is written by the scheduler
+#: and :meth:`ServeState.record_cycle` and validated here, so a
+#: hand-edited or foreign file is refused at load instead of being
+#: carried on. A key outside the rules is ignored, so a file written
+#: by a newer build still loads.
 _ENTRY_RULES: dict[str, _Rule] = {
-    # scheduler._next_due and live._next_due parse it (an every task's anchor)
+    # scheduler._next_due parses it as an every task's anchor (through
+    # duration.next_due_epoch); record_cycle writes it
     "last_start": (
         f"{_TIMESTAMP} or null",
         lambda v: v is None or _is_timestamp(v)),
-    # scheduler._next_due and live._next_due parse it (an interval
-    # task's anchor)
+    # scheduler._next_due parses it as an interval task's anchor
+    # (through duration.next_due_epoch); record_cycle writes it
     "last_completion": (
         f"{_TIMESTAMP} or null",
         lambda v: v is None or _is_timestamp(v)),
-    # render._task_pair
+    # record_cycle writes the last cycle's status token; nothing reads
+    # it any more (the load keeps the field to the writer's shape)
     "last_status": (f"{_TEXT} or null",
                     lambda v: v is None or _is_text(v)),
-    # record_cycle increments it; render.render_dashboard prints it
+    # record_cycle increments it and a completed cycle resets it; no
+    # page shows it any more (the load keeps the counter)
     "consecutive_failures": ("a non-negative integer",
                              lambda v: _is_int(v) and v >= 0),
     # reconcile_in_flight (the next start) reads all three of a note a
@@ -384,33 +394,34 @@ _ENTRY_RULES: dict[str, _Rule] = {
 }
 
 _CYCLE_RULES: dict[str, _Rule] = {
-    # render._history_details; record_cycle copies it into last_start
+    # the cycle's start; record_cycle copies it into last_start
     "started_at": (_TIMESTAMP, _is_timestamp),
-    # record_cycle copies it into last_completion
+    # the cycle's finish; record_cycle copies it into last_completion
     "finished_at": (_TIMESTAMP, _is_timestamp),
-    # render._history_details; null for a cycle a killed serve never
+    # the cycle's duration; null for a cycle a killed serve never
     # closed (reconcile_in_flight): its real end is unknown
     "duration_s": ("a non-negative number of seconds or null",
                    lambda v: v is None or _is_duration(v)),
-    # render._history_details; record_cycle
+    # the cycle's own status token; record_cycle keeps it in
+    # last_status
     "status": (_TEXT, _is_text),
-    # render._history_details
+    # the error that stopped a failed or interrupted cycle
     "error": ("a string or null", _is_str_or_null),
-    # render._history_details; http.recorded_items
+    # one record per child the cycle ran (see _CHILD_RULES)
     "children": ("a list", lambda v: isinstance(v, list)),
-    # render._history_details
+    # the failed child's output tail (scheduler._first_failed_tail)
     "tail": ("an object or null", lambda v: v is None or isinstance(v, dict)),
 }
 
-#: ``item`` has no rule: it is the fan-out element, any JSON value, and
-#: every reader renders it through ``render.esc`` or keeps strings only.
+#: ``item`` has no rule: it is the fan-out element, any JSON value; the
+#: scheduler copies it into each child record and nothing renders it.
 _CHILD_RULES: dict[str, _Rule] = {
-    # render._child_row
+    # the child's place in the run list (the scheduler builds it)
     "step": ("an integer", _is_int),
     "module": ("a string", lambda v: isinstance(v, str)),
-    # render._child_row builds the run link with it
+    # the child's run id (a scheduled investigate names its run)
     "run_id": ("a string or null", _is_str_or_null),
-    # render._child_row
+    # the child's process exit code (scheduler.run_child)
     "exit_code": ("an integer or null",
                   lambda v: v is None or _is_int(v)),
     "status": (_TEXT, _is_text),

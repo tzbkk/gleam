@@ -1,40 +1,45 @@
-"""serve live layer: the store watcher + SSE payloads (plan U5).
+"""serve live layer: the store read model + the SSE payloads (C4).
 
-The panel's live-update engine. ``status_payload``/``scan_running``
-build the andon strip payload (running / failed-today / queued /
-freshness, plus each enabled task's anchored next due epoch) from the
-store plus the task specs and state;
-``run_job`` derives the GitHub-Actions-style round list and log
-lines for a run page; :class:`StoreWatch` turns a store into a
-stream of ``(event-name, payload)`` deltas for one SSE connection.
+The panel's data layer: everything the two pages and the
+``/events`` stream show about the evidence store is derived here,
+read-only and stdlib-only. No scheduler internals are read -- an
+in-flight run is a run directory whose ``run.json`` has not landed
+yet (``runstore`` writes it once, at close), detected structurally:
+any :data:`LAYOUT_DIRS` child directory and no ``run.json``. Its
+package and start come from the run-id shape
+``<stamp>-<package>-<uuid>`` (fixed-width anchor segments, so dashes
+inside package names stay unambiguous).
 
-Everything here is read-only over the store and stdlib-only, and
-keeps the panel's data honesty rules: an in-flight run is a run
-directory whose ``run.json`` has not landed yet (``runstore``
-writes it once, at close), detected structurally — any
-:data:`LAYOUT_DIRS` child directory and no ``run.json`` — never by
-guessing at scheduler internals. Its package and start come from
-the run-id shape ``<stamp>-<package>-<uuid>`` (fixed-width anchor
-segments, so dashes inside package names stay unambiguous).
+Rows. :func:`scan_runs` projects every readable ``run.json`` to the
+C4 row (ten keys, always present; a missing text is ``""``, a
+missing stamp or detail ``None``, an unknown package ``-`` -- never
+an invented value), :func:`scan_running` projects the in-flight
+directories and :func:`scan_rows` is their union, newest first. A
+run directory without ``run.json`` that has been silent for
+:data:`STALE_AFTER_S` is ``interrupted``, never running: its mtime
+is the newest mtime among the directory's files (``.tmp-json-``
+ones included) and the directory's own. The clock is always
+injected: ``now=None`` reads the system clock, a naive value is
+UTC. :func:`status_payload` counts the non-stale in-flight
+directories and the ALL-TIME failed rows over one scan.
 
-Round documents: the flat store has two historical layouts —
-``rounds/NNNN.json`` (current writer) and ``models/inv-rNNN.json``
-(older writer). Both carry ``model``/``finish_reason``/``error``/
-``tool_calls``; only the older one carries ``duration_s``. One
-derivation serves both (:func:`round_lines`, :func:`run_job`);
-missing keys render as blanks, never invented values.
+The run page. :func:`run_view` reads one run directory: the
+document's fields, the errors, the validated report's observations
+(each with the raw links of its supporting observations and of
+their source documents, jailed to the run directory exactly like
+the file view) and the LOG. :func:`round_log_entries` turns one
+round file into prompt / response / tool / error entries for both
+historical layouts (``rounds/NNNN.json`` and the older
+``models/inv-rNNN.json``); the stamps are read by name
+(``requested_at``, ``received_at``, per tool call ``started_at``),
+so a round that predates them shows no time.
 
-:class:`StoreWatch` polls cheap: a stat-only generation check of
-the store's direct children plus a walk of only the ACTIVE run
-directories; full rescans happen on generation change, on round
-activity, or every :data:`FORCE_RESCAN_S` seconds. Log history is
-NEVER replayed after the initial page render — a connecting (or
-reconnecting) client seeds silently, then receives only new lines,
-so a server-rendered tail can never be duplicated. The wire format
-follows the SSE spec: named ``event:`` frames with single-line JSON
-``data:``, a ``retry:`` hint on connect, and periodic ``:
-keepalive`` comments; reconnects resynchronize through the hello /
-status / run payloads (full state), not Last-Event-ID.
+:class:`StoreWatch` turns a store into the ``(event-name,
+payload)`` frames of one SSE connection: ``hello`` first, then
+``status`` / ``run`` on change and ``log`` for every newly landed
+round file. It polls cheap (a stat-only generation check plus a
+walk of the non-stale in-flight directories) and never replays
+history after the initial page render.
 """
 
 from __future__ import annotations
@@ -46,39 +51,43 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping
 
-from gleam.core.serve.duration import next_due_epoch
-from gleam.core.serve.model import TaskSpec
-from gleam.core.serve.state import ServeState
+from gleam.core.model.parse import parse_completion
+from gleam.core.serve.query import file_href
 from gleam.core.storage.runstore import LAYOUT_DIRS
 
 __all__ = [
-    "FORCE_RESCAN_S",
     "RUNNING_STATUS",
+    "STALE_AFTER_S",
+    "SSE_TICK_S",
     "SSE_KEEPALIVE_S",
     "SSE_RETRY_MS",
-    "SSE_TICK_S",
-    "START",
-    "STUCK_AFTER_S",
-    "StoreWatch",
-    "TAIL_CAP",
+    "FORCE_RESCAN_S",
     "parse_run_id",
-    "round_lines",
-    "run_job",
-    "scan_running",
     "scan_runs",
+    "scan_running",
+    "scan_rows",
+    "state_of",
+    "report_is_valid",
     "status_payload",
+    "run_view",
+    "round_log_entries",
+    "StoreWatch",
 ]
 
-#: The status value the panel gives an in-flight run.
+#: The status the panel gives an in-flight run directory.
 RUNNING_STATUS = "running"
 
-#: Serve start (epoch; this module's import time): a never-run
-#: task is due from here.
-START = time.time()
+#: The status the panel gives an in-flight directory that fell silent
+#: for :data:`STALE_AFTER_S`.
+_INTERRUPTED = "interrupted"
 
-#: A run dir without run.json for longer than this reads as stuck
-#: (amber on the andon strip).
-STUCK_AFTER_S = 86400
+#: An in-flight directory silent for longer than this (no file under
+#: it newer than ``now - STALE_AFTER_S``) reads as interrupted: a
+#: heuristic on filesystem activity, not proof that the process died.
+STALE_AFTER_S = 1800
+
+#: Serve start (epoch; this module's import time).
+START = time.time()
 
 #: Watcher tick (seconds) — the Gitea cadence; cheap stats per tick.
 SSE_TICK_S = 1.0
@@ -89,19 +98,17 @@ SSE_KEEPALIVE_S = 15.0
 #: Client reconnect hint (milliseconds) sent at stream start.
 SSE_RETRY_MS = 2000
 
-#: Full rescan even without a generation change (date rollovers,
-#: scheduler-state due-time drift).
+#: Full rescan even without a generation change: a run that falls
+#: silent only turns interrupted when time passes.
 FORCE_RESCAN_S = 30.0
 
-#: Cap on derived tail lines kept per active run / rendered page.
-TAIL_CAP = 500
-
+#: The stored stamp format.
 _UTC_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
-#: run.json fields the panel reads from store scans (string values
-#: only; everything else stays on the run page's full <dl>).
-_READ_FIELDS = ("package", "started_at", "finished_at", "status",
-                "status_detail", "origin")
+#: The band each status token belongs to; every other token is
+#: ``failed``.
+_STATES = {"completed": "completed", "running": "running",
+           "interrupted": "interrupted"}
 
 #: Round sidecars (both layouts): rounds/0001.json,
 #: models/inv-r001.json.
@@ -116,66 +123,106 @@ _RUN_ID = re.compile(
     r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-"
     r"[0-9a-f]{12})$")
 
-#: Atomic-write temp prefix (never surfaced as log lines).
+#: Atomic-write temp prefix: never a log line, but it keeps a run
+#: directory fresh (the writer is at work).
 _TMP_PREFIX = ".tmp-json-"
 
 
 # ---------------------------------------------------------------------------
-# time helpers
+# time and json helpers
 # ---------------------------------------------------------------------------
 
-def _parse_utc(text: str | None) -> datetime | None:
-    if not isinstance(text, str):
-        return None
+def _clock(now: datetime | None) -> datetime:
+    """The injected clock, or the system clock in UTC."""
+    return datetime.now(timezone.utc) if now is None else now
+
+
+def _epoch(now: datetime) -> float:
+    """``now`` as an epoch; a naive value is UTC."""
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    return now.timestamp()
+
+
+def _load_json(path: str) -> dict | None:
+    """The JSON object at ``path``, or None when it is missing,
+    unreadable, corrupt or not an object."""
     try:
-        return datetime.strptime(text, _UTC_FORMAT).replace(
-            tzinfo=timezone.utc)
-    except ValueError:
+        with open(path, encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except (OSError, ValueError):
         return None
+    return doc if isinstance(doc, dict) else None
 
 
-def _hhmmss(epoch: float) -> str:
-    return datetime.fromtimestamp(epoch, timezone.utc).strftime(
-        "%H:%M:%S")
+def _text(doc: Mapping[str, Any], key: str) -> str:
+    """``doc[key]`` when it is a string, else ``""``."""
+    value = doc.get(key)
+    return value if isinstance(value, str) else ""
+
+
+def _stamp(value: Any) -> str | None:
+    """A stored stamp: a non-empty string, else None."""
+    return value if isinstance(value, str) and value else None
 
 
 # ---------------------------------------------------------------------------
 # store scans
 # ---------------------------------------------------------------------------
 
-def scan_runs(store: str) -> list[dict]:
-    """All TERMINAL run summaries under ``store``, newest-first by
-    ``started_at`` (lexically sortable format; missing sorts last).
+def _newest_first(rows: list[dict]) -> list[dict]:
+    """``rows`` by ``started_at`` descending (the stored stamp sorts
+    lexically), a missing stamp last."""
+    rows.sort(key=lambda row: row["started_at"] or "", reverse=True)
+    return rows
 
-    Only direct child directories carrying a readable ``run.json``
-    count (the flat-layout run predicate; a run without a readable
-    run.json has no status to render and is skipped — ``gleam
-    check`` reports it). Each record carries the directory name as
-    ``run_id`` (the URL key) plus the string fields the panel
-    renders, when present in the doc.
-    """
+
+def _task_of(origin: Any) -> str:
+    """The serve task behind a run: the second path segment of an
+    ``origin`` that starts with ``serve/``, else ``""``."""
+    if not isinstance(origin, str) or not origin.startswith("serve/"):
+        return ""
+    return origin.split("/")[1]
+
+
+def _summary_of(doc: Mapping[str, Any]) -> str:
+    """The summary of a VALIDATED report, else ``""`` (an invalid
+    report never renders a summary, whatever it says)."""
+    summary = doc["final_report"].get("summary") \
+        if report_is_valid(doc) else None
+    return summary if isinstance(summary, str) else ""
+
+
+def _stored_row(run_id: str, doc: Mapping[str, Any]) -> dict:
+    """The C4 row of one ``run.json`` document."""
+    return {
+        "run_id": run_id,
+        "package": _text(doc, "package") or "-",
+        "task": _task_of(doc.get("origin")),
+        "status": _text(doc, "status"),
+        "status_detail": _stamp(doc.get("status_detail")),
+        "started_at": _stamp(doc.get("started_at")),
+        "finished_at": _stamp(doc.get("finished_at")),
+        "origin": _text(doc, "origin"),
+        "summary": _summary_of(doc),
+        "running": False,
+    }
+
+
+def scan_runs(store: str) -> list[dict]:
+    """The C4 row of every terminal run under ``store`` -- a direct
+    child directory carrying a readable ``run.json`` object -- newest
+    first by ``started_at``, a missing stamp last. A corrupt or
+    non-object ``run.json`` has no status to render and is skipped
+    (``gleam check`` reports it)."""
     if not os.path.isdir(store):
         return []
-    records: list[dict] = []
+    rows: list[dict] = []
     for name in os.listdir(store):
-        run_json = os.path.join(store, name, "run.json")
-        if not os.path.isfile(run_json):
-            continue
-        try:
-            with open(run_json, encoding="utf-8") as fh:
-                doc = json.load(fh)
-        except (OSError, ValueError):
-            continue
-        if not isinstance(doc, dict):
-            continue
-        record = {"run_id": name}
-        for field in _READ_FIELDS:
-            value = doc.get(field)
-            if isinstance(value, str):
-                record[field] = value
-        records.append(record)
-    records.sort(key=lambda r: r.get("started_at", ""), reverse=True)
-    return records
+        doc = _load_json(os.path.join(store, name, "run.json"))
+        if doc is not None:
+            rows.append(_stored_row(name, doc))
+    return _newest_first(rows)
 
 
 def parse_run_id(name: str) -> tuple[str, str | None]:
@@ -192,36 +239,112 @@ def parse_run_id(name: str) -> tuple[str, str | None]:
     return package, started.strftime(_UTC_FORMAT)
 
 
-def scan_running(store: str) -> list[dict]:
-    """In-flight run rows: run directories with evidence layout
-    children but no ``run.json`` yet (runstore writes it at close),
-    newest-first. Package and start are derived from the run-id
-    shape; an unparseable id renders as package ``-``."""
+def _is_in_flight(run_dir: str) -> bool:
+    """A run directory without ``run.json`` and with at least one
+    evidence layout child."""
+    if os.path.isfile(os.path.join(run_dir, "run.json")):
+        return False
+    return any(os.path.isdir(os.path.join(run_dir, sub))
+               for sub in LAYOUT_DIRS)
+
+
+def _in_flight_mtime(run_dir: str) -> float:
+    """The newest mtime under an in-flight directory: its own and
+    every file's below it, ``.tmp-json-`` files included."""
+    latest = 0.0
+    for root, _dirs, names in os.walk(run_dir):
+        for fname in names:
+            try:
+                latest = max(latest, os.stat(
+                    os.path.join(root, fname)).st_mtime)
+            except OSError:
+                continue
+    try:
+        latest = max(latest, os.stat(run_dir).st_mtime)
+    except OSError:
+        pass
+    return latest
+
+
+def _is_fresh(run_dir: str, now: datetime) -> bool:
+    """An in-flight directory is fresh while its newest file is no
+    older than ``now - STALE_AFTER_S`` (exactly that old is still
+    fresh); once it is not, the directory reads as interrupted."""
+    return _in_flight_mtime(run_dir) >= _epoch(now) - STALE_AFTER_S
+
+
+def _in_flight_row(run_id: str, fresh: bool) -> dict:
+    """The C4 row of an in-flight directory: running while fresh,
+    interrupted once it fell silent."""
+    package, started = parse_run_id(run_id)
+    return {
+        "run_id": run_id,
+        "package": package,
+        "task": "",
+        "status": RUNNING_STATUS if fresh else _INTERRUPTED,
+        "status_detail": None,
+        "started_at": started,
+        "finished_at": None,
+        "origin": "",
+        "summary": "",
+        "running": fresh,
+    }
+
+
+def _in_flight_rows(store: str, now: datetime) -> list[dict]:
+    """The rows of every in-flight directory under ``store`` (running
+    and interrupted), newest first. A directory whose name starts
+    with a dot, or without any :data:`LAYOUT_DIRS` child, is not a
+    run and is ignored."""
     if not os.path.isdir(store):
         return []
     rows: list[dict] = []
     for name in os.listdir(store):
-        if name.startswith("."):
-            continue
         run_dir = os.path.join(store, name)
-        if not os.path.isdir(run_dir):
+        if (name.startswith(".") or not os.path.isdir(run_dir)
+                or not _is_in_flight(run_dir)):
             continue
-        if os.path.isfile(os.path.join(run_dir, "run.json")):
-            continue
-        if not any(os.path.isdir(os.path.join(run_dir, sub))
-                   for sub in LAYOUT_DIRS):
-            continue
-        package, started = parse_run_id(name)
-        rows.append({"run_id": name, "package": package,
-                     "started_at": started or "", "status":
-                     RUNNING_STATUS})
-    rows.sort(key=lambda r: r.get("started_at", ""), reverse=True)
-    return rows
+        rows.append(_in_flight_row(name, _is_fresh(run_dir, now)))
+    return _newest_first(rows)
+
+
+def scan_running(store: str, *, now: datetime | None = None) -> list[dict]:
+    """The C4 rows of the RUNNING runs: in-flight directories whose
+    latest file is no older than :data:`STALE_AFTER_S` at ``now``,
+    newest first. A silent directory is not here -- :func:`scan_rows`
+    lists it as ``interrupted``."""
+    return [row for row in _in_flight_rows(store, _clock(now))
+            if row["running"]]
+
+
+def scan_rows(store: str, *, now: datetime | None = None) -> list[dict]:
+    """Every run under ``store`` as a C4 row -- terminal, running and
+    interrupted -- newest first by ``started_at``."""
+    return _newest_first(scan_runs(store)
+                         + _in_flight_rows(store, _clock(now)))
 
 
 # ---------------------------------------------------------------------------
-# status payload (the andon strip)
+# report, state and the status payload
 # ---------------------------------------------------------------------------
+
+def state_of(status: str) -> str:
+    """The band a status token belongs to: ``completed``, ``running``
+    and ``interrupted`` keep their name; every other token (each
+    failed terminal status, an unknown or missing one) is
+    ``failed``."""
+    return _STATES.get(status, "failed")
+
+
+def report_is_valid(doc: Mapping[str, Any] | None) -> bool:
+    """True when ``doc`` carries a VALIDATED final report:
+    ``final_report`` is an object AND ``final_report_validation`` is
+    exactly ``"ok"``. Only then do the summary, the uncertainties
+    and the observations exist for the panel."""
+    return (isinstance(doc, Mapping)
+            and isinstance(doc.get("final_report"), dict)
+            and doc.get("final_report_validation") == "ok")
+
 
 def _store_generation(store: str) -> tuple:
     """A cheap stat fingerprint of the store's shape: root mtime,
@@ -256,7 +379,7 @@ def _store_generation(store: str) -> tuple:
 def _latest_change(store: str, running: Iterable[Mapping[str, Any]],
                    generation: tuple) -> float:
     """Epoch of the latest observed store change: max mtime over the
-    generation stats and every ACTIVE run's subtree (so evidence
+    generation stats and every RUNNING run's subtree (so evidence
     landings during a run advance the freshness stamp)."""
     latest = 0.0
     for part in generation:
@@ -281,77 +404,34 @@ def _ns_to_epoch(ns: int) -> float:
     return ns / 1_000_000_000
 
 
-def _status_from(rows: list[dict], running: list[dict],
-                 store: str, tasks: Iterable[TaskSpec],
-                 state: ServeState, now: datetime,
+def _status_from(rows: list[dict], store: str,
                  generation: tuple) -> dict:
-    stamp = now.timestamp()
-    today = now.strftime("%Y-%m-%d")
-    failed_today = sum(
-        1 for row in rows
-        if row.get("status") not in (None, "completed")
-        and row.get("started_at", "").startswith(today))
-    stuck = 0
-    for row in running:
-        started = _parse_utc(row.get("started_at"))
-        if started is not None and stamp - started.timestamp() \
-                > STUCK_AFTER_S:
-            stuck += 1
-    state_tasks = state.snapshot()["tasks"]
-    next_due = _next_due(tasks, state_tasks)
-    due = sum(1 for epoch in next_due.values()
-              if epoch is None or stamp >= epoch)
-    queued = max(0, due - len(running))
-    packages = {row.get("package") for row in rows}
-    packages.update(row.get("package") for row in running)
-    packages.discard(None)
-    packages.discard("")
+    """The status payload over one scan. ``failed`` counts ALL-TIME
+    failed rows (an interrupted directory is its own state, never a
+    failure); ``changed`` is the store's latest change epoch, 0.0
+    for a store without a single run."""
+    running = [row for row in rows if row["running"]]
     return {
         "running": len(running),
-        "failed_today": failed_today,
-        "queued": queued,
-        "stuck": stuck,
-        "changed": _latest_change(store, running, generation),
-        "runs": len(rows) + len(running),
-        "packages": len(packages),
-        "tasks": len(list(tasks)),
-        "next_due": next_due,
+        "failed": sum(1 for row in rows
+                      if state_of(row["status"]) == "failed"),
+        "changed": (_latest_change(store, running, generation)
+                    if rows else 0.0),
     }
 
 
-def _next_due(tasks: Iterable[TaskSpec],
-              state_tasks: Mapping[str, Any]) -> dict[str, float | None]:
-    """Enabled tasks' next due epoch by name (None: never-run, due
-    since :data:`START`)."""
-    due: dict[str, float | None] = {}
-    for task in tasks:
-        if not task.enabled:
-            continue
-        entry = state_tasks.get(task.name)
-        if task.interval_s is not None:
-            anchor, period_s = "last_completion", task.interval_s
-        else:
-            anchor, period_s = "last_start", task.every_s
-        last = entry[anchor] if entry else None
-        due[task.name] = (next_due_epoch(last, period_s, START)
-                          if last is not None else None)
-    return due
-
-
-def status_payload(store: str, tasks: Iterable[TaskSpec],
-                   state: ServeState, now: datetime) -> dict:
-    """The andon strip payload for a page render (one scan, one
-    stat pass). Keys: running, failed_today, queued, stuck,
-    changed (epoch), runs, packages, tasks, next_due (enabled
-    task name -> due epoch, null for never-run)."""
-    rows = scan_runs(store)
-    running = scan_running(store)
-    return _status_from(rows, running, store, tasks, state, now,
+def status_payload(store: str, now: datetime) -> dict:
+    """``{"running", "failed", "changed"}`` for a page render (one
+    scan, one stat pass): the RUNNING runs (in-flight directories
+    silent for :data:`STALE_AFTER_S` at ``now`` are not counted), the
+    all-time failed rows, and the store's latest change epoch (0.0
+    for an empty store)."""
+    return _status_from(scan_rows(store, now=now), store,
                         _store_generation(store))
 
 
 # ---------------------------------------------------------------------------
-# round documents -> summaries and log lines
+# round files -> LOG entries
 # ---------------------------------------------------------------------------
 
 def _round_files(run_dir: str) -> list[tuple[int, str, str]]:
@@ -380,13 +460,11 @@ def _round_files(run_dir: str) -> list[tuple[int, str, str]]:
     return sorted(found)
 
 
-def _load_json(path: str) -> dict | None:
-    try:
-        with open(path, encoding="utf-8") as fh:
-            doc = json.load(fh)
-    except (OSError, ValueError):
-        return None
-    return doc if isinstance(doc, dict) else None
+def _round_number(rel: str) -> int:
+    """The round number a round sidecar's run-relative path names (0
+    for a path that is no round sidecar)."""
+    match = _ROUND_FILE.match(rel)
+    return int(match.group(2) or match.group(3)) if match else 0
 
 
 def _error_text(doc: Mapping[str, Any]) -> str | None:
@@ -409,142 +487,210 @@ def _snippet(text: str, cap: int = 60) -> str:
     return flat if len(flat) <= cap else flat[:cap - 1] + "…"
 
 
-def round_lines(rel: str, doc: Mapping[str, Any],
-                mtime: float) -> list[dict]:
-    """Derived log lines for one round sidecar: a header line (round
-    · model · finish · duration when stored) plus one line per tool
-    call and the error line when the round failed. The file's mtime
-    is the only timestamp the store carries for a round."""
-    when = _hhmmss(mtime)
-    match = _ROUND_FILE.match(rel)
-    number = int(match.group(2) or match.group(3)) if match else 0
-    head = f"round {number} · {doc.get('model') or '-'} · " \
-           f"{doc.get('finish_reason') or '-'}"
-    duration = doc.get("duration_s")
-    if isinstance(duration, (int, float)):
-        head += f" · {int(duration)}s"
-    lines = [{"t": when, "text": head}]
-    calls = doc.get("tool_calls")
-    if isinstance(calls, list):
-        for call in calls:
-            if not isinstance(call, Mapping):
-                continue
-            name = call.get("name") or "-"
-            args = _snippet(str(call.get("arguments_raw") or ""))
-            if call.get("error"):
-                verdict = f"error: {call['error']}"
-            elif call.get("executed"):
-                verdict = "ok"
-            else:
-                verdict = "skipped"
-            lines.append({"t": when,
-                          "text": f"→ {name}({args}) {verdict}"})
-    error = _error_text(doc)
-    if error is not None:
-        lines.append({"t": when, "text": f"error: {error}"})
-    return lines
+def _flat(text: str) -> str:
+    """``text`` on one line: every run of whitespace is one space."""
+    return " ".join(text.split())
 
 
-def _round_summary(number: int, rel: str, doc: Mapping[str, Any],
-                   mtime: float) -> dict:
-    """The wire/render summary for one round: identity, state
-    (done/failed), meta, and the derived lines for expansion."""
-    error = _error_text(doc)
+def _response_body(doc: Mapping[str, Any],
+                   response: Mapping[str, Any] | None) -> str | None:
+    """The raw completion body of a round: ``response.body_raw``
+    (current layout) or the flat ``response_body_raw`` (older
+    layout); None when no string is stored."""
+    body = response.get("body_raw") if response is not None else None
+    if not isinstance(body, str):
+        body = doc.get("response_body_raw")
+    return body if isinstance(body, str) else None
+
+
+def _result_kind(call: Mapping[str, Any]) -> str:
+    """How a tool call ended: the stored ``result_kind`` when there is
+    one, else ``error`` when the call carries an error, ``skipped``
+    when it did not execute, ``ok``."""
+    kind = call.get("result_kind")
+    if isinstance(kind, str) and kind:
+        return kind
+    if call.get("error"):
+        return "error"
+    return "ok" if call.get("executed") else "skipped"
+
+
+def round_log_entries(rel: str, doc: Mapping[str, Any]) -> list[dict]:
+    """The LOG entries of one round document, in this order: the
+    prompt (round 1 only), the model's response, one entry per tool
+    call, the round's error. ``kind`` is ``prompt`` / ``response`` /
+    ``tool`` / ``error``; ``at`` is the round's ``requested_at``
+    (prompt) or ``received_at`` (response, error), a tool call's own
+    ``started_at`` when it has one, else the round's ``received_at``
+    -- read by NAME, and None for a round that predates the stamps;
+    ``raw`` is ``rel``. Every text is one line.
+
+    The response's ``thinking`` / ``text`` are the assistant
+    message's ``reasoning_content`` / ``content``; a body that cannot
+    be parsed reads as empty text. A round that failed before the
+    model answered (``finish_reason`` None and an error carried by
+    the round or nested in its ``response``) has no response entry.
+    The error entry comes last and reads the round's own error
+    first, the nested ``response.error`` only when the round has
+    none.
+    """
+    received = _stamp(doc.get("received_at"))
+
+    def entry(kind: str, at: str | None, text: str, *,
+              thinking: str = "", error: bool = False) -> dict:
+        return {"at": at, "kind": kind, "text": _flat(text),
+                "thinking": _flat(thinking), "error": error,
+                "raw": rel}
+
+    response = doc.get("response")
+    response = response if isinstance(response, Mapping) else None
+    error_text = _error_text(doc)
+    if error_text is None and response is not None:
+        error_text = _error_text(response)
+    entries: list[dict] = []
+    if _round_number(rel) == 1:
+        entries.append(entry("prompt", _stamp(doc.get("requested_at")),
+                             "Initial prompt"))
+    if doc.get("finish_reason") is not None or error_text is None:
+        body = _response_body(doc, response)
+        message = parse_completion(body)[0] if body is not None else None
+        entries.append(entry(
+            "response", received,
+            _text(message, "content") if message is not None else "",
+            thinking=(_text(message, "reasoning_content")
+                      if message is not None else "")))
     calls = doc.get("tool_calls")
-    tools = [str(call.get("name")) for call in calls
-             if isinstance(call, Mapping) and call.get("name")] \
-        if isinstance(calls, list) else []
-    duration = doc.get("duration_s")
+    for call in calls if isinstance(calls, list) else ():
+        if not isinstance(call, Mapping):
+            continue
+        kind = _result_kind(call)
+        entries.append(entry(
+            "tool", _stamp(call.get("started_at")) or received,
+            f"{_text(call, 'name')} {_snippet(_text(call, 'arguments_raw'))}"
+            f" → {kind}", error=kind == "error"))
+    if error_text is not None:
+        entries.append(entry("error", received, error_text, error=True))
+    return entries
+
+
+# ---------------------------------------------------------------------------
+# the run view
+# ---------------------------------------------------------------------------
+
+def _jailed_file(run_real: str, rel: Any) -> str | None:
+    """``rel`` when it is a RELATIVE path whose real path is the run
+    directory or below it and names an existing file -- the file
+    view's jail -- else None: an absolute path, a ``..`` escape and a
+    symlink leaving the run directory all read as None."""
+    if not isinstance(rel, str) or not rel or os.path.isabs(rel):
+        return None
+    target = os.path.realpath(os.path.join(run_real, rel))
+    if target != run_real and not target.startswith(run_real + os.sep):
+        return None
+    return rel if os.path.isfile(target) else None
+
+
+def _target(run_real: str, obs_rel: str) -> str | None:
+    """The STORED path of the source document behind the observation
+    file ``obs_rel``: None unless both files sit inside the run
+    directory."""
+    if _jailed_file(run_real, obs_rel) is None:
+        return None
+    observation = _load_json(os.path.join(run_real, obs_rel))
+    if observation is None:
+        return None
+    source = observation.get("source_document")
+    return _jailed_file(run_real, source.get("path")
+                        if isinstance(source, Mapping) else None)
+
+
+def _observation(run_real: str, candidate: Mapping[str, Any]) -> dict:
+    """One report candidate and its evidence: the raw link of every
+    observation it cites (``obs``) and, aligned with it, the stored
+    path of that observation's source document or None
+    (``targets``)."""
+    ids = candidate.get("supporting_obs_ids")
+    obs = [f"observations/{obs_id}.json" for obs_id in ids
+           if isinstance(obs_id, str)] if isinstance(ids, list) else []
     return {
-        "n": number,
-        "rel": rel,
-        "state": "failed" if error is not None else "done",
-        "model": doc.get("model"),
-        "finish": doc.get("finish_reason"),
-        "tools": tools,
-        "error": error,
-        "duration_s": int(duration) if isinstance(duration,
-                                                 (int, float)) else None,
-        "when": _hhmmss(mtime),
-        "lines": round_lines(rel, doc, mtime),
+        "target": _text(candidate, "url"),
+        "quote": _text(candidate, "quote"),
+        "uncertainty": _text(candidate, "uncertainty"),
+        "obs": obs,
+        "targets": [_target(run_real, rel) for rel in obs],
     }
 
 
-def run_job(run_dir: str) -> dict:
-    """The run page's job data: ``rounds`` (summaries, round order)
-    and ``tail`` (every derived line plus one line per landed
-    EVIDENCE file — only files under a :data:`LAYOUT_DIRS` group;
-    stray root files are invisible here exactly as everywhere else —
-    mtime order, capped at :data:`TAIL_CAP`)."""
-    rounds: list[dict] = []
-    tail: list[dict] = []
-    round_paths = {path for _, _, path in _round_files(run_dir)}
-    for number, rel, path in _round_files(run_dir):
-        try:
-            info = os.stat(path)
-        except OSError:
-            continue
+def _observations(run_real: str, doc: Mapping[str, Any]) -> list[dict]:
+    """The report's candidates as observations -- only for a
+    VALIDATED report whose ``candidates`` is a list."""
+    candidates = doc["final_report"].get("candidates") \
+        if report_is_valid(doc) else None
+    if not isinstance(candidates, list):
+        return []
+    return [_observation(run_real, candidate)
+            for candidate in candidates
+            if isinstance(candidate, Mapping)]
+
+
+def _run_log(run_dir: str) -> list[dict]:
+    """Every round's LOG entries in round order; a round file that is
+    not a JSON object (empty, corrupt, a list) yields nothing."""
+    log: list[dict] = []
+    for _number, rel, path in _round_files(run_dir):
         doc = _load_json(path)
-        if doc is None:
-            continue
-        summary = _round_summary(number, rel, doc, info.st_mtime)
-        rounds.append(summary)
-        tail.extend(summary["lines"])
-    for group in LAYOUT_DIRS:
-        group_dir = os.path.join(run_dir, group)
-        if not os.path.isdir(group_dir):
-            continue
-        for root, dirs, names in os.walk(group_dir):
-            dirs.sort()
-            for fname in sorted(names):
-                if fname.startswith(_TMP_PREFIX):
-                    continue
-                path = os.path.join(root, fname)
-                if path in round_paths:
-                    continue
-                rel = os.path.relpath(path, run_dir)
-                try:
-                    info = os.stat(path)
-                except OSError:
-                    continue
-                tail.append({"t": _hhmmss(info.st_mtime),
-                             "text": f"+ {rel}"})
-    tail.sort(key=lambda line: line["t"])
-    return {"rounds": rounds, "tail": tail[-TAIL_CAP:]}
+        if doc is not None:
+            log.extend(round_log_entries(rel, doc))
+    return log
 
 
-# ---------------------------------------------------------------------------
-# row payloads (the SSE ``run`` event shape)
-# ---------------------------------------------------------------------------
+def run_view(run_dir: str, run_id: str, doc: Mapping[str, Any] | None,
+             now: datetime) -> dict:
+    """The run page's data for one run directory (C4).
 
-def _terminal_payload(row: Mapping[str, Any]) -> dict:
-    started = _parse_utc(row.get("started_at"))
-    finished = _parse_utc(row.get("finished_at"))
-    duration = None
-    if started is not None and finished is not None:
-        duration = int((finished - started).total_seconds())
+    ``doc`` is the run's ``run.json`` document, or None while it has
+    not landed (the package and start then come from the run id).
+    Without ``run.json`` the run is IN FLIGHT and the same silence
+    rule as the rows applies at ``now``: ``running`` while fresh,
+    ``interrupted`` once silent for :data:`STALE_AFTER_S` --
+    whatever status a synthesized document claims. ``raw_report``
+    tells whether ``run.json`` exists.
+
+    ``summary`` and ``uncertainties`` exist only for a validated
+    report (None otherwise), as do ``observations``; ``errors`` is
+    the document's list of error strings; ``log`` is the LOG of
+    every round file, in round order.
+    """
+    run_real = os.path.realpath(run_dir)
+    if doc is None:
+        package, started = parse_run_id(run_id)
+        doc = {"package": package, "started_at": started}
+    raw_report = os.path.isfile(os.path.join(run_real, "run.json"))
+    status = _text(doc, "status")
+    if not raw_report:
+        status = (RUNNING_STATUS if _is_fresh(run_real, now)
+                  else _INTERRUPTED)
+    valid = report_is_valid(doc)
+    report = doc["final_report"] if valid else {}
+    errors = doc.get("errors")
     return {
-        "run_id": row["run_id"],
-        "status": row.get("status") or "unknown",
-        "running": False,
-        "package": row.get("package"),
-        "started_at": row.get("started_at"),
-        "origin": row.get("origin"),
-        "duration_s": duration,
-        "rounds": None,
-    }
-
-
-def _running_payload(row: Mapping[str, Any], run_dir: str) -> dict:
-    return {
-        "run_id": row["run_id"],
-        "status": RUNNING_STATUS,
-        "running": True,
-        "package": row.get("package"),
-        "started_at": row.get("started_at"),
-        "origin": None,
-        "duration_s": None,
-        "rounds": run_job(run_dir)["rounds"],
+        "run_id": run_id,
+        "package": _text(doc, "package") or "-",
+        "task": _task_of(doc.get("origin")),
+        "status": status,
+        "status_detail": _stamp(doc.get("status_detail")),
+        "started_at": _stamp(doc.get("started_at")),
+        "finished_at": _stamp(doc.get("finished_at")),
+        "state": state_of(status),
+        "running": status == RUNNING_STATUS,
+        "report_valid": valid,
+        "summary": _stamp(report.get("summary")),
+        "uncertainties": _stamp(report.get("uncertainties")),
+        "errors": [item for item in errors if isinstance(item, str)]
+        if isinstance(errors, list) else [],
+        "raw_report": raw_report,
+        "observations": _observations(run_real, doc),
+        "log": _run_log(run_real),
     }
 
 
@@ -552,10 +698,17 @@ def _running_payload(row: Mapping[str, Any], run_dir: str) -> dict:
 # the per-connection watcher
 # ---------------------------------------------------------------------------
 
+def _run_payload(row: Mapping[str, Any]) -> dict:
+    """The SSE ``run`` frame of one C4 row: exactly these six keys."""
+    return {"run_id": row["run_id"], "status": row["status"],
+            "running": row["running"], "package": row["package"],
+            "task": row["task"], "started_at": row["started_at"]}
+
+
 class _ActiveRun:
-    """One active run's file cache: silent seeding on creation (the
-    page render already showed history), then per-poll deltas as
-    derived log lines."""
+    """One RUNNING run's file cache: silent seeding on creation (the
+    page render already showed history), then per-poll deltas as the
+    LOG entries of every newly landed round file."""
 
     __slots__ = ("run_dir", "_files")
 
@@ -564,15 +717,18 @@ class _ActiveRun:
         self._files: dict[str, tuple[int, int]] = {}
         self.walk(emit=False)
 
-    def walk(self, *, emit: bool) -> tuple[list[dict], bool, float]:
-        """One stat walk. Returns ``(new lines, rounds-dirty, max
-        mtime)``; ``emit=False`` seeds the cache silently."""
-        lines: list[dict] = []
+    def walk(self, *, emit: bool) -> tuple[list[list[dict]], bool, float]:
+        """One stat walk. Returns ``(landed rounds' entries,
+        rescan-needed, max mtime)``; ``emit=False`` seeds the cache
+        silently. A landed round file is read once, whatever its
+        content: one that is not a JSON object yields no entries and
+        is not read again."""
+        landed: list[list[dict]] = []
         dirty = False
         latest = 0.0
         seen: set[str] = set()
         if not os.path.isdir(self.run_dir):
-            return lines, True, latest
+            return landed, True, latest
         for root, dirs, names in os.walk(self.run_dir):
             dirs.sort()
             for fname in sorted(names):
@@ -597,33 +753,27 @@ class _ActiveRun:
                     continue
                 if rel == "run.json":
                     dirty = True  # terminal transition; rescan diff owns it
-                    continue
-                if _ROUND_FILE.match(rel) is not None:
+                elif _ROUND_FILE.match(rel) is not None:
                     doc = _load_json(path)
                     if doc is not None:
-                        lines.extend(
-                            round_lines(rel, doc, info.st_mtime))
+                        landed.append(round_log_entries(rel, doc))
                         dirty = True
-                else:
-                    lines.append({"t": _hhmmss(info.st_mtime),
-                                  "text": f"+ {rel}"})
         for gone in set(self._files) - seen:
             del self._files[gone]
-        return lines, dirty, latest
+        return landed, dirty, latest
 
 
 class StoreWatch:
-    """Delta engine for one SSE connection: ``poll(now)`` returns
-    the ``(event, payload)`` frames for one tick. First poll emits
-    ``hello`` (status snapshot) plus a ``run`` frame per active run;
-    later polls emit ``status``/``run`` on change and ``log`` with
-    only NEW lines. Never replays history after a (re)connect."""
+    """Delta engine for one SSE connection: ``poll(now)`` returns the
+    ``(event, payload)`` frames for one tick. The first poll emits
+    ``hello`` (the status payload) plus a ``run`` frame per running
+    run; later polls emit ``status`` and ``run`` only on change and
+    one ``log`` frame per newly landed round file. History is never
+    replayed after a (re)connect. The clock is injected; a naive
+    ``now`` is UTC."""
 
-    def __init__(self, store: str, tasks: Iterable[TaskSpec],
-                 state: ServeState) -> None:
+    def __init__(self, store: str) -> None:
         self._store = store
-        self._tasks = tuple(tasks)
-        self._state = state
         self._first = True
         self._generation: tuple = ()
         self._status: dict | None = None
@@ -633,18 +783,20 @@ class StoreWatch:
         self._last_scan = 0.0
 
     def poll(self, now: datetime) -> list[tuple[str, dict]]:
-        stamp = now.timestamp()
+        stamp = _epoch(now)
         log_events: list[tuple[str, dict]] = []
         rounds_dirty = False
         for run_id, active in list(self._active.items()):
-            lines, dirty, latest = active.walk(emit=not self._first)
+            landed, dirty, latest = active.walk(emit=not self._first)
             if latest > self._changed:
                 self._changed = latest
             if dirty:
                 rounds_dirty = True
-            if lines:
-                log_events.append(
-                    ("log", {"run_id": run_id, "lines": lines}))
+            for entries in landed:
+                log_events.append(("log", {
+                    "run_id": run_id,
+                    "entries": [dict(entry, href=file_href(
+                        run_id, entry["raw"])) for entry in entries]}))
         generation = _store_generation(self._store)
         rescan = (self._first or rounds_dirty
                   or generation != self._generation
@@ -657,14 +809,12 @@ class StoreWatch:
 
     def _rescan(self, now: datetime,
                 generation: tuple) -> list[tuple[str, dict]]:
-        stamp = now.timestamp()
+        stamp = _epoch(now)
         self._generation = generation
         self._last_scan = stamp
-        rows = scan_runs(self._store)
-        running = scan_running(self._store)
-        status = _status_from(rows, running, self._store,
-                              self._tasks, self._state, now,
-                              generation)
+        rows = scan_rows(self._store, now=now)
+        running = [row for row in rows if row["running"]]
+        status = _status_from(rows, self._store, generation)
         self._changed = max(self._changed, status["changed"])
         status = dict(status, changed=self._changed)
         running_ids = {row["run_id"] for row in running}
@@ -674,15 +824,10 @@ class StoreWatch:
                     os.path.join(self._store, row["run_id"]))
         for gone in set(self._active) - running_ids:
             del self._active[gone]
-        payloads = {
-            row["run_id"]: _terminal_payload(row) for row in rows}
-        for row in running:
-            payloads[row["run_id"]] = _running_payload(
-                row, os.path.join(self._store, row["run_id"]))
+        payloads = {row["run_id"]: _run_payload(row) for row in rows}
         events: list[tuple[str, dict]] = []
         if self._first:
-            events.append(("hello", {"status": status,
-                                     "now": stamp}))
+            events.append(("hello", {"status": status}))
             for payload in payloads.values():
                 if payload["running"]:
                     events.append(("run", payload))

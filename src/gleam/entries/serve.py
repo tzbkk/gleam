@@ -19,8 +19,7 @@ Scheduling semantics:
     `interval` (both, or neither, is a usage error: exit 2);
   - `every` counts from the previous cycle's start: a fixed cadence,
     however long each cycle took; `interval` is the pause after the
-    previous cycle's finish; the panel labels them `every 1h` /
-    `interval 90m`;
+    previous cycle's finish;
   - a never-run task is due at start; a failed cycle keeps the beat:
     it consumes its slot, counts into consecutive_failures and is
     not retried early;
@@ -320,8 +319,7 @@ def _execute(config: BoundConfig,
                 "recorded interrupted")
     verbose(f"tasks: {len(tasks)} loaded; kill-after {kill_after_s}s")
     try:
-        server = make_panel_server(store, tasks, state,
-                                   bind=config.bind, port=config.port)
+        server = make_panel_server(store, bind=config.bind, port=config.port)
     except OSError as exc:
         raise _BindFailure(config.bind, config.port, exc) from exc
     _write_pidfile(store)

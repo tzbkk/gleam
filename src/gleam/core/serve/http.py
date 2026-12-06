@@ -1,45 +1,54 @@
+# noqa: SIZE_OK — contract C7 fixes one module (the panel server, its
+# handler and the two file-view constants); about a third is docstrings.
 """serve HTTP panel: the read-only GET server + live SSE stream
-(plan S5, amendments U5).
+(plan sigma-panel-redesign, contract C5).
 
 :func:`make_panel_server` builds a :class:`PanelServer` — a
 :class:`ThreadingHTTPServer` with daemon threads speaking HTTP/1.1,
 a ``Content-Length`` on every FINITE response, bound to loopback
 (default ``127.0.0.1:8090``; tests pass ``port=0`` for an ephemeral
 port). The handler implements ``do_GET`` only; POST/PUT/DELETE/PATCH
-answer 405 with ``Allow: GET``. Reader threads never take scheduler
-locks: the task specs are immutable and state is read through
-``ServeState.snapshot()`` generations (the T2 single-writer
-contract). The one Content-Length exception is ``GET /events`` —
-the U5 SSE stream (``text/event-stream``) is unbounded and
-deliberately header-only-close; every other response keeps the
-length always-set invariant.
+answer 405 with ``Allow: GET``. Reader threads take no scheduler
+lock and read no scheduler state: the panel reads the store alone,
+through the read model of :mod:`gleam.core.serve.live` (C4) and the
+query of :mod:`gleam.core.serve.query` (C3), and renders with
+:mod:`gleam.core.serve.render` (C2). The one Content-Length
+exception is ``GET /events`` — the SSE stream
+(``text/event-stream``) is unbounded and deliberately
+header-only-close; every other response keeps the length
+always-set invariant.
 
-This module also owns part of the panel's read model (stdlib-only,
-kept local because the storage domain's equivalents are private or
-broader than needed): :func:`run_file_groups` gathers a run page's
-evidence groups, :func:`recorded_items` collects a task's recorded
-fan-out items, and :func:`store_packages` groups the scan
-into the /packages rows. The store scans themselves (terminal +
-in-flight) and the live watcher live in :mod:`gleam.core.serve.live`
-(U5); ``scan_runs`` remains importable from here for compatibility.
+Two pages. ``GET /`` is the runs page: the five filter boxes of the
+query string select the rows server-side, and a box the query
+module cannot read (a malformed ``period``) answers the 400 error
+page. ``GET /runs/<run_id>`` is the run page, rendered for a
+terminal run and for an in-flight one alike — a run directory whose
+``run.json`` has not landed yet; the read model decides between
+running and interrupted. Every other document is the error page of
+its status code.
 
-:data:`FILE_VIEW_CAP` is defined HERE as the single source: the plan
-parked it among the scheduler.py constants, but the scheduler has no
-use for it (T3 landed without it), so the panel owns it.
+The bookmarks of the earlier information architecture answer 301 to
+the filtered runs page: ``/runs``, ``/tasks`` and ``/packages`` to
+``/``; ``/tasks/<task>`` to ``/?task=<task>``;
+``/packages/<package>`` to ``/?package=<package>``; and
+``/tasks/<task>/<package>`` to ``/?task=<task>&package=<package>``
+— the values URL-encoded with ``quote``, so a space is ``%20``,
+never ``+``.
 
-Route contract notes: package-name path segments are URL-encoded
-when hrefs are built and unquoted per segment here BEFORE any
-matching (Debian names may carry ``+`` or ``.``); a run-list route
-for a package that is neither in the store scan nor among the task's
-recorded items is a 404, while a recorded item with zero store runs
-renders the "no runs yet" empty state; a /packages/
-``{package}`` page for a package absent from the store scan is a 404
-(store-wide views see only what the store holds). U5 IA: ``/`` is
-the Runs landing, ``/tasks`` the task index, ``/packages`` the
-packages index; the legacy ``/runs`` index answers 301 to ``/``
-(every drill-down route is unchanged). A run page renders IN-FLIGHT
-runs too (a run directory whose run.json has not landed yet). GET
-``/events`` is the SSE stream.
+Two more routes keep their behaviour. ``GET /runs/<run_id>/file?path=``
+is the file view: the run id passes the route contract (the safe
+charset AND no leading dot, which also rejects "." and ".."), the
+target's REAL path must be the run directory or below it (symlinks
+resolve before the check) and a file larger than
+:data:`FILE_VIEW_CAP` is cut at the cap with
+:data:`TRUNCATION_MARKER` appended. ``GET /events`` is the SSE
+stream. Anything else is 404. A path is split FIRST and each
+segment unquoted after, so a ``%2F`` inside a package name can
+never forge extra path segments.
+
+:data:`FILE_VIEW_CAP` is defined HERE as the single source: the
+plan parked it among the scheduler.py constants, but the scheduler
+has no use for it, so the panel owns it.
 """
 
 from __future__ import annotations
@@ -52,32 +61,18 @@ import time
 import urllib.parse
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Iterable, Mapping
 
 from gleam.core.serve import live
-from gleam.core.serve.model import TaskSpec
-from gleam.core.serve.render import (
-    render_dashboard,
-    render_error,
-    render_package,
-    render_packages,
-    render_run,
-    render_run_list,
-    render_runs,
-    render_task,
-)
-from gleam.core.serve.state import ServeState
-from gleam.core.storage.runstore import LAYOUT_DIRS, utc_now
+from gleam.core.serve.query import QueryError, RunQuery
+from gleam.core.serve.render import render_error, render_run, render_runs
+from gleam.core.storage.runstore import utc_now
 
 __all__ = [
     "FILE_VIEW_CAP",
+    "TRUNCATION_MARKER",
     "PanelHandler",
     "PanelServer",
-    "TRUNCATION_MARKER",
     "make_panel_server",
-    "run_file_groups",
-    "scan_runs",
-    "store_packages",
 ]
 
 #: File-view byte cap; beyond it the body is cut and the truncation
@@ -92,92 +87,8 @@ TRUNCATION_MARKER = f"\n... truncated at {FILE_VIEW_CAP} bytes"
 #: identifier policy for the flat store layout.
 _RUN_ID = re.compile(r"^[A-Za-z0-9._-]+$")
 
+#: The stored stamp format — the one form the panel clock reads.
 _UTC_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
-
-#: Compat re-export: the terminal-run scan lives in serve.live now.
-scan_runs = live.scan_runs
-
-
-def run_file_groups(run_dir: str) -> list[tuple[str, list[str]]]:
-    """``(dirname, sorted run-relative file paths)`` for every
-    :data:`LAYOUT_DIRS` group present with at least one file
-    (recursive walk, layout order)."""
-    groups: list[tuple[str, list[str]]] = []
-    for dirname in LAYOUT_DIRS:
-        group_dir = os.path.join(run_dir, dirname)
-        if not os.path.isdir(group_dir):
-            continue
-        files: list[str] = []
-        for root, dirs, names in os.walk(group_dir):
-            dirs.sort()
-            for fname in names:
-                files.append(os.path.relpath(
-                    os.path.join(root, fname), run_dir))
-        if files:
-            groups.append((dirname, sorted(files)))
-    return groups
-
-
-def recorded_items(entry: Mapping[str, Any] | None) -> set[str]:
-    """The distinct string ``item`` values in a task's recorded children."""
-    items: set[str] = set()
-    for cycle in (entry["cycles"] if entry else ()):
-        for child in cycle["children"]:
-            item = child.get("item")
-            if isinstance(item, str) and item:
-                items.add(item)
-    return items
-
-
-def task_packages(store: str, entry: Mapping[str, Any] | None) -> list[dict]:
-    """Package sections for a task page: store scan UNION the
-    task's recorded items, name-sorted; each section carries the
-    run count, the last run's ``started_at``, and the last run's
-    ``status_detail`` (when present)."""
-    runs = scan_runs(store)
-    by_package: dict[str, list[dict]] = {}
-    for run in runs:
-        package = run.get("package")
-        if package is not None:
-            by_package.setdefault(package, []).append(run)
-    sections = []
-    for name in sorted(set(by_package) | recorded_items(entry)):
-        package_runs = by_package.get(name, [])
-        last = package_runs[0] if package_runs else None
-        sections.append({
-            "name": name,
-            "runs": len(package_runs),
-            "last_started_at": (last.get("started_at")
-                                if last is not None else None),
-            "last_status_detail": (last.get("status_detail")
-                                   if last is not None else None),
-        })
-    return sections
-
-
-def store_packages(store: str) -> list[dict]:
-    """Package rows for ``GET /packages``: every package found in the
-    store scan (the same discovery the task pages use), name-sorted;
-    each row carries the run count plus the last run's ``started_at``
-    and ``status`` (the scan is newest-first, so the last run is the
-    first seen). An empty-string package is not a package row."""
-    runs = scan_runs(store)
-    by_package: dict[str, list[dict]] = {}
-    for run in runs:
-        package = run.get("package")
-        if package:
-            by_package.setdefault(package, []).append(run)
-    rows = []
-    for name in sorted(by_package):
-        package_runs = by_package[name]
-        last = package_runs[0]
-        rows.append({
-            "name": name,
-            "runs": len(package_runs),
-            "last_started_at": last.get("started_at"),
-            "last_status": last.get("status"),
-        })
-    return rows
 
 
 # ---------------------------------------------------------------------------
@@ -185,20 +96,16 @@ def store_packages(store: str) -> list[dict]:
 # ---------------------------------------------------------------------------
 
 class PanelServer(ThreadingHTTPServer):
-    """Threading HTTP/1.1 server carrying the panel context (store,
-    immutable task specs, live state) plus the thread-safe request
-    counter that feeds the entry's Result data. ``alive`` clears on
-    shutdown()/server_close() so SSE stream threads exit their tick
-    loops promptly; ``sse_tick`` is the per-connection watcher tick
-    (tests shrink it)."""
+    """Threading HTTP/1.1 server carrying the panel's store plus the
+    thread-safe request counter that feeds the entry's Result data.
+    ``alive`` clears on shutdown()/server_close() so SSE stream
+    threads exit their tick loops promptly; ``sse_tick`` is the
+    per-connection watcher tick (tests shrink it)."""
 
     daemon_threads = True
 
-    def __init__(self, address: tuple[str, int], store: str,
-                 tasks: Iterable[TaskSpec], state: ServeState) -> None:
+    def __init__(self, address: tuple[str, int], store: str) -> None:
         self.store = store
-        self.tasks = tuple(tasks)
-        self.state = state
         self.alive = True
         self.sse_tick = live.SSE_TICK_S
         self._requests_lock = threading.Lock()
@@ -221,17 +128,12 @@ class PanelServer(ThreadingHTTPServer):
         super().server_close()
 
 
-def make_panel_server(store: str,
-                      tasks: Iterable[TaskSpec] = (),
-                      state: ServeState | None = None, *,
-                      bind: str = "127.0.0.1",
+def make_panel_server(store: str, *, bind: str = "127.0.0.1",
                       port: int = 8090) -> PanelServer:
-    """Build the panel server bound to ``(bind, port)``. A ``state``
-    of None starts a fresh empty history (tests: ``port=0`` for an
-    ephemeral port; read ``server.server_address[1]`` after)."""
-    if state is None:
-        state = ServeState(store)
-    return PanelServer((bind, port), store, tasks, state)
+    """Build the panel server over ``store``, bound to ``(bind,
+    port)`` (tests pass ``port=0`` for an ephemeral port; read
+    ``server.server_address[1]`` after)."""
+    return PanelServer((bind, port), store)
 
 
 def _now() -> datetime:
@@ -241,8 +143,12 @@ def _now() -> datetime:
         tzinfo=timezone.utc)
 
 
+# ---------------------------------------------------------------------------
+# handler
+# ---------------------------------------------------------------------------
+
 class PanelHandler(BaseHTTPRequestHandler):
-    """The GET-only route handler (S5). Not instantiated directly:
+    """The GET-only route handler (C5). Not instantiated directly:
     :class:`PanelServer` installs it."""
 
     protocol_version = "HTTP/1.1"
@@ -263,9 +169,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                 return  # headers already sent mid-stream; just hang up
             # A rendering bug must not drop the HTTP/1.1 connection;
             # the error text stays visible in the 500 body.
-            self._send_html(500, render_error(
-                "500", f"internal error: {exc}", self._live(),
-                self.server.store, _now()))
+            self._error(500, f"internal error: {exc}", _now())
 
     def do_POST(self) -> None:  # noqa: N802
         self._method_not_allowed()
@@ -277,8 +181,9 @@ class PanelHandler(BaseHTTPRequestHandler):
     def _method_not_allowed(self) -> None:
         self.server.note_request()
         self._send_html(405, render_error(
-            "405", "method not allowed — GET only", self._live(),
-            self.server.store, _now()), {"Allow": "GET"})
+            "405", "method not allowed — GET only",
+            live.status_payload(self.server.store, _now())),
+            {"Allow": "GET"})
 
     # -- routing ---------------------------------------------------------
 
@@ -289,104 +194,67 @@ class PanelHandler(BaseHTTPRequestHandler):
         segments = [urllib.parse.unquote(part)
                     for part in split.path.split("/") if part]
         if not segments:
-            return self._runs_landing()
+            return self._runs_page(split.query)
         head, rest = segments[0], segments[1:]
         if head == "events" and not rest:
             return self._events()
-        if head == "tasks":
-            if not rest:
-                return self._dashboard()
-            if len(rest) == 1:
-                return self._task_page(rest[0])
-            if len(rest) == 2:
-                return self._run_list(rest[0], rest[1])
-        elif head == "packages":
-            if not rest:
-                return self._packages_page()
-            if len(rest) == 1:
-                return self._package_page(rest[0])
-        elif head == "runs":
+        if head == "runs":
             if not rest:
                 return self._redirect("/", "runs moved to the panel root")
             if len(rest) == 1:
                 return self._run_page(rest[0])
             if len(rest) == 2 and rest[1] == "file":
                 return self._file_view(rest[0], split.query)
+        elif head == "tasks":
+            if not rest:
+                return self._redirect("/", "tasks moved to the panel root")
+            if len(rest) == 1:
+                return self._redirect(RunQuery(task=rest[0]).href(),
+                                      "task runs moved to the panel root")
+            if len(rest) == 2:
+                return self._redirect(
+                    RunQuery(task=rest[0], package=rest[1]).href(),
+                    "task package runs moved to the panel root")
+        elif head == "packages":
+            if not rest:
+                return self._redirect("/",
+                                      "packages moved to the panel root")
+            if len(rest) == 1:
+                return self._redirect(RunQuery(package=rest[0]).href(),
+                                      "package runs moved to the panel root")
         self._not_found(f"not found: {split.path}")
-
-    def _task(self, name: str) -> TaskSpec | None:
-        for task in self.server.tasks:
-            if task.name == name:
-                return task
-        return None
-
-    def _live(self) -> dict:
-        """The andon strip payload for this request's page render."""
-        return live.status_payload(
-            self.server.store, self.server.tasks, self.server.state,
-            _now())
 
     # -- routes ----------------------------------------------------------
 
-    def _runs_landing(self) -> None:
+    def _runs_page(self, query_string: str) -> None:
+        """``GET /``: the runs page. One clock serves the request —
+        the rows, the header's counts and the period facet all read
+        the same ``now`` — and a box the query module cannot read
+        answers the 400 page."""
+        now = _now()
+        try:
+            query = RunQuery.parse(urllib.parse.parse_qs(
+                query_string, keep_blank_values=True))
+        except QueryError as exc:
+            return self._error(400, str(exc), now)
+        store = self.server.store
+        rows_all = live.scan_rows(store, now=now)
         self._send_html(200, render_runs(
-            live.scan_runs(self.server.store),
-            live.scan_running(self.server.store),
-            self._live(), self.server.store, _now()))
-
-    def _dashboard(self) -> None:
-        self._send_html(200, render_dashboard(
-            self.server.tasks, self.server.state.snapshot(),
-            self._live(), self.server.store, _now()))
+            query.select(rows_all, now), rows_all, query,
+            live.status_payload(store, now), now))
 
     def _redirect(self, target: str, message: str) -> None:
+        """A 301 whose ``Location`` is ``target``; the body is the
+        error page."""
         self._send_html(301, render_error(
-            "301", f"moved: {message} — {target}", self._live(),
-            self.server.store, _now()), {"Location": target})
-
-    def _task_page(self, name: str) -> None:
-        task = self._task(name)
-        if task is None:
-            return self._not_found(f"not found: task {name}")
-        entry = self.server.state.snapshot()["tasks"].get(name)
-        self._send_html(200, render_task(
-            task, entry, task_packages(self.server.store, entry),
-            self._live(), self.server.store, _now()))
-
-    def _run_list(self, name: str, package: str) -> None:
-        task = self._task(name)
-        if task is None:
-            return self._not_found(f"not found: task {name}")
-        records = live.scan_runs(self.server.store)
-        entry = self.server.state.snapshot()["tasks"].get(name)
-        known = ({record["package"] for record in records
-                  if "package" in record}
-                 | recorded_items(entry))
-        if package not in known:
-            return self._not_found(f"not found: package {package}")
-        runs = [record for record in records
-                if record.get("package") == package]
-        self._send_html(200, render_run_list(
-            name, package, runs, self._live(), self.server.store,
-            _now()))
-
-    def _packages_page(self) -> None:
-        self._send_html(200, render_packages(
-            store_packages(self.server.store),
-            self._live(), self.server.store, _now()))
-
-    def _package_page(self, package: str) -> None:
-        records = live.scan_runs(self.server.store)
-        known = {record["package"] for record in records
-                 if "package" in record}
-        if package not in known:
-            return self._not_found(f"not found: package {package}")
-        runs = [record for record in records
-                if record.get("package") == package]
-        self._send_html(200, render_package(
-            package, runs, self._live(), self.server.store, _now()))
+            "301", f"moved: {message} — {target}",
+            live.status_payload(self.server.store, _now())),
+            {"Location": target})
 
     def _run_page(self, run_id: str) -> None:
+        """``GET /runs/<run_id>``: the run page of a terminal or an
+        in-flight run alike — ``run_view`` reads a missing, unreadable
+        or non-object ``run.json`` as in flight."""
         run_real = self._validated_run_dir(run_id)
         if run_real is None:
             return
@@ -399,18 +267,10 @@ class PanelHandler(BaseHTTPRequestHandler):
             doc = None
         if doc is not None and not isinstance(doc, dict):
             doc = None
-        if doc is None:
-            # In-flight run: run.json lands only at close; the page
-            # renders the honest synthesized shape instead of 404.
-            package, started = live.parse_run_id(run_id)
-            doc = {"run_id": run_id, "package": package,
-                   "started_at": started or "", "status":
-                   live.RUNNING_STATUS}
-        groups = [group for group in run_file_groups(run_real)
-                  if group[0] != "rounds"]
+        now = _now()
         self._send_html(200, render_run(
-            run_id, doc, groups, live.run_job(run_real),
-            self._live(), self.server.store, _now()))
+            live.run_view(run_real, run_id, doc, now),
+            live.status_payload(self.server.store, now)))
 
     def _file_view(self, run_id: str, query: str) -> None:
         params = urllib.parse.parse_qs(query, keep_blank_values=True)
@@ -473,9 +333,7 @@ class PanelHandler(BaseHTTPRequestHandler):
             self.wfile.write(f"retry: {live.SSE_RETRY_MS}\n\n"
                              .encode("utf-8"))
             self.wfile.flush()
-            watch = live.StoreWatch(self.server.store,
-                                    self.server.tasks,
-                                    self.server.state)
+            watch = live.StoreWatch(self.server.store)
             next_tick = time.monotonic()
             next_keepalive = time.monotonic() + live.SSE_KEEPALIVE_S
             while self.server.alive:
@@ -531,10 +389,14 @@ class PanelHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
 
+    def _error(self, code: int, message: str, now: datetime) -> None:
+        """The error page of a refusal, its header reading the store
+        at ``now``."""
+        self._send_html(code, render_error(
+            code, message, live.status_payload(self.server.store, now)))
+
     def _not_found(self, message: str) -> None:
-        self._send_html(404, render_error(
-            "404", message, self._live(), self.server.store, _now()))
+        self._error(404, message, _now())
 
     def _bad_request(self, message: str) -> None:
-        self._send_html(400, render_error(
-            "400", message, self._live(), self.server.store, _now()))
+        self._error(400, message, _now())
