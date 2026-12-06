@@ -112,19 +112,10 @@ run:
 
 `udd` answers questions about one source package through its fixed dataset templates (`source`), and runs one operator-authored read-only statement per `sql`. Discovery is therefore expressible: `pre-run` declares the variable, an `udd` step fills it from any table the mirror exposes, and the next step fans out over it.
 
-```yaml
-# tasks/orphans.yml
-every: 1d
-pre-run: |
-  todo = var("todo", [])
-run:
-  - udd:
-      sql: "SELECT source FROM orphaned_packages WHERE type = 'O' ORDER BY source"
-      max_rows: 2000
-    post-run: |
-      todo = [row["source"] for row in result["data"]["statements"][0]["rows"]]
-  - investigate:
-      package: !starlark todo[:5]
+A complete task ships in the repository as [`tasks/wnpp.yml`](../tasks/wnpp.yml). Every hour it brings SearXNG up, reconciles the task's ledger with the evidence store (`check`: packages the store has already answered are adopted at the store's finish time, and a store holding an interrupted run is read, not judged), discovers WNPP's open O/RFA/RFH requests with one `--sql` statement, and investigates up to the six oldest requests that are due — answering a package once per WNPP bug (and again after 180 days), backing off a failed one (1h, 6h, 24h, then weekly) and tolerating the failures of a package's own investigation while a failure of the stack turns the cycle red. Start it with:
+
+```bash
+python -m gleam serve --task tasks/wnpp.yml --store runs
 ```
 
 A statement keeps at most `max_rows` rows (1000 by default). The child exits 1 when the answer does not fit, which fails the step, so a discovery step sets `max_rows` above the number of rows it expects instead of discovering a silently short list.

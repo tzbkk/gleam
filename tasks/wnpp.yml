@@ -1,0 +1,117 @@
+# tasks/wnpp.yml -- upstream archaeology for every source package that
+# has an open O/RFA/RFH request in WNPP (about 1,200 packages today).
+#
+# One cycle: SearXNG up, index the evidence store, read the current set
+# from UDD, investigate the six oldest requests that are due, record
+# every child's outcome in the task's variables.
+#
+# The store is the record. `check` lists every completed run it holds;
+# a package the ledger does not know but the store has already answered
+# is adopted and never run again for that bug. A lost or reset state
+# file, a renamed task or a moved store therefore costs nothing.
+#
+#   done    source -> {bug, at}   answered for this WNPP bug at that time
+#   failed  source -> record      last failure for the bug: attempts, at, status
+#   gaps    seconds to wait before attempt n is repeated (the last repeats)
+#   refresh seconds a success stays valid
+#
+# Due: no entry for the current bug, a success older than `refresh`, or
+# an elapsed wait after the last failure (1h, 6h, 24h, then weekly).
+# Order: the oldest request first -- orphaned_time is the time the WNPP
+# bug was filed.
+#
+# A failure of the package's own investigation (no valid report within
+# the budget) is tolerated and backed off. A failure of the stack (the
+# model endpoint, a timeout, a crash, storage) fails the cycle so the
+# panel shows it. The model comes from .env, as in a manual run.
+every: 1h
+pre-run: |
+  started = now()
+  gaps = [3600, 21600, 86400, 604800]
+  refresh = 15552000
+  store = {}
+  todo_rows = []
+  todo = []
+  todo_bugs = {}
+  done = var("done", {})
+  failed = var("failed", {})
+run:
+  - searxng:
+      start: true
+  - check: {}
+    post-run: |
+      # Only the index is read here. A run left incomplete by a stopped
+      # child makes check exit 1; judging the store is store-check's job.
+      if result == None:
+          fail("wnpp: check produced no Result")
+      if not ok:
+          tolerate("wnpp reads the store index; it does not judge the store")
+      store = {}
+      for r in result["data"]["runs"]:
+          if r["status"] == "completed" and r["package"] != None and r["package"] not in done:
+              if r["package"] not in store or r["finished_at_s"] > store[r["package"]]:
+                  store[r["package"]] = r["finished_at_s"]
+  - udd:
+      sql: >
+        SELECT source, type, bug, orphaned_time AS since
+        FROM orphaned_packages
+        WHERE type IN ('O', 'RFA', 'RFH')
+      max_rows: 2000
+    post-run: |
+      if not ok or result == None:
+          fail("wnpp: the discovery step did not succeed")
+      done = dict(done)
+      for r in result["data"]["statements"][0]["rows"]:
+          if r["source"] in store and r["source"] not in done:
+              done[r["source"]] = {"bug": r["bug"], "at": store[r["source"]]}
+      store = {}
+      todo_rows = [
+          r
+          for r in sorted(
+              result["data"]["statements"][0]["rows"],
+              key = lambda r: (r["since"], r["bug"]),
+          )
+          if not (
+              r["source"] in done
+              and done[r["source"]]["bug"] == r["bug"]
+              and started - done[r["source"]]["at"] < refresh
+          )
+          if not (
+              r["source"] in failed
+              and failed[r["source"]]["bug"] == r["bug"]
+              and started - failed[r["source"]]["at"]
+                  < gaps[min(failed[r["source"]]["attempts"], 4) - 1]
+          )
+      ][:6]
+      todo = [r["source"] for r in todo_rows]
+      todo_bugs = {r["source"]: r["bug"] for r in todo_rows}
+  - investigate:
+      package: !starlark todo
+    post-run: |
+      done = dict(done)
+      failed = dict(failed)
+      if status == "interrupted":
+          # serve is stopping: no verdict on the package, it stays due
+          pass
+      elif ok and result != None:
+          done[item] = {"bug": todo_bugs.get(item), "at": started}
+          failed.pop(item, None)
+      else:
+          done.pop(item, None)
+          failed[item] = {
+              "bug": todo_bugs.get(item),
+              "attempts": (
+                  failed[item]["attempts"] + 1
+                  if item in failed and failed[item]["bug"] == todo_bugs.get(item)
+                  else 1
+              ),
+              "at": started,
+              "status": status,
+          }
+          if status in [
+              "budget-exhausted",
+              "context-budget-exhausted",
+              "invalid-report",
+              "no-final-report",
+          ]:
+              tolerate("the package's own investigation did not conclude: " + status)
