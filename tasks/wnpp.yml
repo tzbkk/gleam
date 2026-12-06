@@ -87,6 +87,9 @@ run:
       todo_bugs = {r["source"]: r["bug"] for r in todo_rows}
   - investigate:
       package: !starlark todo
+      # The final report is one long model answer (about 40 tokens/s on a
+      # local 9B model); the 120s default cut it off before it was complete.
+      model_timeout: 300
     post-run: |
       done = dict(done)
       failed = dict(failed)
