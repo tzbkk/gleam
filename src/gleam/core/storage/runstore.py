@@ -41,6 +41,7 @@ directory for read-only classification by :mod:`gleam.core.storage.inference`.
 
 from __future__ import annotations
 
+import calendar
 import hashlib
 import json
 import os
@@ -55,8 +56,10 @@ __all__ = [
     "SAFE_ID",
     "LAYOUT_DIRS",
     "SOURCE_DIRS",
+    "UTC_TIMESTAMP_FORMAT",
     "RunStore",
     "StorageError",
+    "epoch_seconds",
     "observation_id_for",
     "source_dir_for_label",
     "utc_now",
@@ -125,9 +128,36 @@ class StorageError(Exception):
     """
 
 
+#: The one timestamp format the store writes (``started_at`` and
+#: ``finished_at`` in ``run.json``): :func:`utc_now` renders it and
+#: :func:`epoch_seconds` reads it back, so writer and reader can never
+#: disagree about its spelling.
+UTC_TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+
+
 def utc_now() -> str:
     """Second-resolution UTC timestamp ``%Y-%m-%dT%H:%M:%SZ``."""
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(timezone.utc).strftime(UTC_TIMESTAMP_FORMAT)
+
+
+def epoch_seconds(timestamp: Any) -> int | None:
+    """Whole Unix seconds of a stored timestamp; ``None`` when it is
+    not one.
+
+    The inverse of :func:`utc_now`: ``timestamp`` must be a string
+    naming a UTC instant in :data:`UTC_TIMESTAMP_FORMAT`
+    (``2026-01-01T00:01:00Z``). Anything else yields ``None``: a
+    missing or non-string value, garbage, a fractional second, or a
+    numeric UTC offset (``+00:00``) instead of ``Z``. The store only
+    ever holds what :func:`utc_now` wrote, so nothing is guessed.
+    """
+    if not isinstance(timestamp, str):
+        return None
+    try:
+        moment = datetime.strptime(timestamp, UTC_TIMESTAMP_FORMAT)
+    except ValueError:
+        return None
+    return calendar.timegm(moment.timetuple())
 
 
 def _check_id(identifier: Any, what: str) -> str:

@@ -62,7 +62,9 @@ Examples:
 # deliberately). data carries store (null in run mode), run (null in
 # store mode), run_count, valid_count, incomplete_count, error_count,
 # runs[] (each with run_id, the raw run.json status or storage-error,
-# and one structured diagnostic per reason code). main -> exit mapping
+# the recorded package, origin and finished_at_s -- Unix seconds or
+# null, null rules owned by the storage domain -- and one structured
+# diagnostic per reason code). main -> exit mapping
 # (usage/config errors exit 2 with no Result; every other status via the
 # unified mapper, so both integrity findings land on exit 1). No
 # anti-forgery re-validation here; that boundary stays with the
@@ -177,6 +179,11 @@ def _run_entry(info: RunInfo) -> dict:
     ``status`` is the raw run status string recorded in run.json
     (``None`` when the summary is missing or unreadable) or the
     recorded ``storage-error`` -- never a check kind.
+    ``package``, ``origin`` and ``finished_at_s`` pass straight
+    through from the :class:`RunInfo`, so a caller can adopt the
+    runs the store has already answered without opening run.json
+    itself; the storage domain owns their null rules and the
+    timestamp conversion.
     ``diagnostics`` carries one structured item per reason code so
     the evidence of what was missing/broken travels with the run.
     """
@@ -194,6 +201,9 @@ def _run_entry(info: RunInfo) -> dict:
     return {
         "run_id": info.run_id,
         "status": info.status,
+        "package": info.package,
+        "origin": info.origin,
+        "finished_at_s": info.finished_at_s,
         "diagnostics": diagnostics,
     }
 

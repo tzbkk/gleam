@@ -282,6 +282,7 @@ def _check_store_with(state):
             "run_id": CHECK_RUN,
             "package": "wizznic",
             "status": "completed",
+            "finished_at": "2026-01-01T00:01:00Z",
             "observation_ids": [],
         })
     elif state == "recorded":
@@ -289,6 +290,7 @@ def _check_store_with(state):
             "run_id": CHECK_RUN,
             "package": "wizznic",
             "status": "storage-error",
+            "finished_at": "2026-01-01T00:01:00Z",
             "observation_ids": [],
         })
     # "missing": leave the directory without a run.json.

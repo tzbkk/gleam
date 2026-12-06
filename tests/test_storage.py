@@ -9,13 +9,16 @@ rounds/NNNN.json, content-addressed per-source documents, the label ->
 source-directory table).
 """
 
+import calendar
 import hashlib
 import json
 import os
 import re
 import shutil
 import tempfile
+import time
 import unittest
+from datetime import datetime, timezone
 from unittest.mock import patch
 
 from gleam.core.storage import (
@@ -546,6 +549,72 @@ class InferenceTest(unittest.TestCase):
         self.assertEqual(len(infos), 1)
         self.assertEqual(infos[0].state, STATE_VALID)
         self.assertEqual(infos[0].status, "completed")
+
+    def test_run_json_package_origin_and_finish_time_are_reported(self):
+        run_dir = self.make_run(
+            "20261114T021307Z-7" + "0" * 35,
+            run_json={"status": "completed", "package": "wizznic",
+                      "origin": "operator",
+                      "finished_at": "2026-11-14T02:14:07Z"})
+        info = infer_run(run_dir)
+        self.assertEqual(info.package, "wizznic")
+        self.assertEqual(info.origin, "operator")
+        self.assertEqual(
+            info.finished_at_s,
+            calendar.timegm(time.strptime("2026-11-14T02:14:07Z",
+                                          "%Y-%m-%dT%H:%M:%SZ")))
+
+    def test_missing_empty_or_malformed_run_json_fields_read_as_none(self):
+        absent = object()
+        field_of = {"package": "package", "origin": "origin",
+                    "finished_at": "finished_at_s"}
+        bad_values = {
+            "package": [absent, "", 7, None, ["wizznic"]],
+            "origin": [absent, "", 7, None, ["operator"]],
+            "finished_at": [absent, 1767225660, None, "not a timestamp",
+                            "2026-01-01T00:01:00.5Z",
+                            "2026-01-01T00:01:00+00:00"],
+        }
+        for key, values in bad_values.items():
+            for number, bad in enumerate(values):
+                doc = {"status": "completed", "package": "wizznic",
+                       "origin": "operator",
+                       "finished_at": "2026-01-01T00:01:00Z"}
+                if bad is absent:
+                    del doc[key]
+                else:
+                    doc[key] = bad
+                with self.subTest(key=key, value=bad):
+                    run_dir = self.make_run(f"run-{key}-{number}",
+                                            run_json=doc)
+                    info = infer_run(run_dir)
+                    self.assertIsNone(getattr(info, field_of[key]))
+
+    def test_run_without_run_json_reports_no_package_origin_or_finish(self):
+        run_dir = self.make_run("20261114T021308Z-8" + "0" * 35)
+        info = infer_run(run_dir)
+        self.assertIsNone(info.package)
+        self.assertIsNone(info.origin)
+        self.assertIsNone(info.finished_at_s)
+
+    def test_finish_time_is_read_back_in_the_format_the_writer_used(self):
+        class FrozenDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 1, 1, 0, 1, 0, tzinfo=timezone.utc)
+
+        base = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, base, ignore_errors=True)
+        with patch("gleam.core.storage.runstore.datetime", FrozenDatetime):
+            store = RunStore.create(base, package="wizznic")
+            store.close_run(status="completed", origin="operator")
+        info = infer_run(store.run_dir)
+        self.assertEqual(info.package, "wizznic")
+        self.assertEqual(info.origin, "operator")
+        self.assertEqual(
+            info.finished_at_s,
+            calendar.timegm(time.strptime("2026-01-01T00:01:00Z",
+                                          "%Y-%m-%dT%H:%M:%SZ")))
 
 
 class RunDirShapeTests(unittest.TestCase):

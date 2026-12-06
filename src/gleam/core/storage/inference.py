@@ -16,7 +16,8 @@ Classification per run directory:
   signs.
 
 Classification is layout-agnostic by construction: it reads only
-``run.json`` (its completion ``status``) and walks the tree for
+``run.json`` (its completion ``status`` plus the ``package``,
+``origin`` and ``finished_at`` it reports) and walks the tree for
 temp-file residue. It never inspects evidence subdirectories, so the
 inside-run evidence layout never affects classification.
 
@@ -35,7 +36,10 @@ import json
 import os
 from dataclasses import dataclass
 
-from gleam.core.storage.runstore import LAYOUT_DIRS
+from gleam.core.storage.runstore import (
+    LAYOUT_DIRS,
+    epoch_seconds,
+)
 
 __all__ = [
     "REASON_RUN_JSON_MISSING",
@@ -85,12 +89,25 @@ class RunInfo:
     ``status`` is the raw ``status`` string recorded in ``run.json``
     (``None`` when the summary is missing or unreadable); ``reasons``
     are stable kebab-case codes explaining a non-valid state.
+
+    Three more fields come straight from ``run.json`` and never
+    change the classification. ``package`` and ``origin`` are the
+    recorded strings, ``None`` when the key is missing or holds
+    anything but a non-empty string. ``finished_at_s`` is the
+    recorded ``finished_at`` in whole Unix seconds as
+    :func:`~gleam.core.storage.runstore.epoch_seconds` reads it, so
+    ``None`` when the key is missing, not a string, or not in the
+    store's timestamp format. All three are ``None`` for a run
+    without a readable ``run.json``.
     """
 
     run_id: str
     state: str
     status: str | None
     reasons: tuple[str, ...]
+    package: str | None = None
+    origin: str | None = None
+    finished_at_s: int | None = None
 
 
 def _has_tmp_residue(run_dir: str) -> bool:
@@ -101,11 +118,20 @@ def _has_tmp_residue(run_dir: str) -> bool:
     return False
 
 
+def _recorded_text(value: object) -> str | None:
+    """A ``run.json`` string field, or ``None`` unless it is a non-empty
+    string (an empty or non-string record is no record)."""
+    return value if isinstance(value, str) and value else None
+
+
 def infer_run(run_dir: str) -> RunInfo:
     """Classify one run directory purely from its structure."""
     run_id = os.path.basename(os.path.normpath(run_dir))
     reasons: list[str] = []
     status: str | None = None
+    package: str | None = None
+    origin: str | None = None
+    finished_at_s: int | None = None
     run_json = os.path.join(run_dir, "run.json")
     if not os.path.isfile(run_json):
         reasons.append(REASON_RUN_JSON_MISSING)
@@ -124,6 +150,9 @@ def infer_run(run_dir: str) -> RunInfo:
                 status = recorded
             else:
                 reasons.append(REASON_RUN_STATUS_MISSING)
+            package = _recorded_text(doc.get("package"))
+            origin = _recorded_text(doc.get("origin"))
+            finished_at_s = epoch_seconds(doc.get("finished_at"))
     if _has_tmp_residue(run_dir):
         reasons.append(REASON_TMP_RESIDUE)
     if status == _STORAGE_ERROR_STATUS:
@@ -134,7 +163,8 @@ def infer_run(run_dir: str) -> RunInfo:
     else:
         state = STATE_VALID
     return RunInfo(run_id=run_id, state=state, status=status,
-                   reasons=tuple(reasons))
+                   reasons=tuple(reasons), package=package, origin=origin,
+                   finished_at_s=finished_at_s)
 
 
 def is_run_dir(path: str) -> bool:

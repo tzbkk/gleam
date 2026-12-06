@@ -8,10 +8,12 @@ is a regular file, missing store. Every scan asserts the store tree is
 byte- and mtime-identical before and after (pure read).
 """
 
+import calendar
 import hashlib
 import json
 import os
 import tempfile
+import time
 import unittest
 
 from gleam.core.result import GOLDEN_FIELD_ORDER, UsageError, exit_code_for
@@ -37,7 +39,9 @@ CHECK_DATA_FIELDS = [
     "error_count",
     "runs",
 ]
-RUN_ENTRY_FIELDS = ["run_id", "status", "diagnostics"]
+RUN_ENTRY_FIELDS = [
+    "run_id", "status", "package", "origin", "finished_at_s", "diagnostics",
+]
 KIND_VOCABULARY = (KIND_STORE_VALID, KIND_STORE_INCOMPLETE, KIND_STORE_ERROR)
 
 RUN_A = "20260101T000000Z-alpha-11111111-1111-1111-1111-111111111111"
@@ -645,6 +649,68 @@ class RunModeTests(unittest.TestCase):
         self.assertEqual(result.kind, KIND_STORE_VALID)
         self.assertEqual(result.data["run"], path)
         self.assertEqual(result.data["run_count"], 1)
+
+
+def epoch_of(stamp):
+    """Unix seconds of a ``Z``-suffixed stamp, computed independently
+    of the storage domain."""
+    return calendar.timegm(
+        time.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ"))
+
+
+class RunEntryFieldsTests(unittest.TestCase):
+    """Each runs[] entry also carries what run.json recorded as
+    package, origin and finish time."""
+
+    def write_recorded_run(self, store, run_id, **fields):
+        doc = {"run_id": run_id, "status": "completed", "package": "alpha",
+               "started_at": "2026-01-01T00:00:00Z",
+               "finished_at": "2026-01-01T00:01:00Z",
+               "observation_ids": []}
+        doc.update(fields)
+        path = run_dir(store, run_id)
+        write_run_json(path, doc)
+        return path
+
+    def test_store_entries_carry_package_origin_and_finish_time(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.write_recorded_run(tmp, RUN_A, origin="operator")
+            self.write_recorded_run(
+                tmp, RUN_B, status="model-error", package="beta",
+                finished_at="2026-01-02T00:02:00Z")
+            self.write_recorded_run(
+                tmp, RUN_C, package="", origin=7,
+                finished_at="2026-01-01T00:01:00.5Z")
+            run_dir(tmp, RUN_D)  # interrupted before run.json
+            code, out, err = run_main(["--store", tmp, "--json"])
+        self.assertEqual(code, 1)
+        self.assertEqual(err, "")
+        entries = json.loads(out)["data"]["runs"]
+        self.assertEqual([list(entry) for entry in entries],
+                         [RUN_ENTRY_FIELDS] * 4)
+        self.assertEqual(
+            [(entry["package"], entry["origin"], entry["finished_at_s"])
+             for entry in entries],
+            [("alpha", "operator", epoch_of("2026-01-01T00:01:00Z")),
+             ("beta", None, epoch_of("2026-01-02T00:02:00Z")),
+             (None, None, None),
+             (None, None, None)],
+        )
+
+    def test_run_mode_entry_carries_the_same_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.write_recorded_run(tmp, RUN_A, origin="operator")
+            _, store_out, _ = run_main(["--store", tmp, "--json"])
+            code, run_out, err = run_main(["--run", path, "--json"])
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        entry = json.loads(run_out)["data"]["runs"][0]
+        self.assertEqual(list(entry), RUN_ENTRY_FIELDS)
+        self.assertEqual(entry, json.loads(store_out)["data"]["runs"][0])
+        self.assertEqual(entry["package"], "alpha")
+        self.assertEqual(entry["origin"], "operator")
+        self.assertEqual(entry["finished_at_s"],
+                         epoch_of("2026-01-01T00:01:00Z"))
 
 
 if __name__ == "__main__":
