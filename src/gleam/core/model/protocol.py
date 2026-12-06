@@ -44,11 +44,15 @@ Design notes:
   a github.com/{owner}/{repo}... URL); github list payloads (forks
   lists) deliberately never count as discovery. Each uncovered repo
   surfaces one repair-loop validation error. The system-prompt rubric
-  rule (3) additionally states the quotable-text lifeline: quotes may
-  be verbatim substrings of any tool-returned text (fetched page
-  bodies, search snippets, UDD table rows); on a failed page fetch the
-  search snippet or UDD row observation is cited instead, never a
-  quote from memory.
+   rule (3) additionally states the quotable-text lifeline: quotes may
+   be verbatim substrings of any tool-returned text (fetched page
+   bodies, search snippets, UDD cells -- UDD results are columnar, so
+   from UDD only a cell value as shown is a quotation, never a column
+   name paired with its value); on a failed page fetch the search
+   snippet or UDD cell is cited instead, never a quote from memory,
+   and a rejected candidate quote is repaired by reading a cited
+   observation back through read_evidence, never by resubmitting it
+   unchanged.
 - The 8th managed tool is ``repology`` (actions ``search``/``project``
   against the operator-configured Repology base, default
   https://repology.org), and the 7th CLI module ``gleam repology``
@@ -340,11 +344,21 @@ TOOL_SPECS = [
                         "why": {"type": "string",
                                 "description": "why this looks like the "
                                                "upstream presence"},
-                        "supporting_obs_ids": {"type": "array",
-                                               "items": {"type": "string"}},
+                        "supporting_obs_ids": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "the observations whose text "
+                                           "the quote must come from "
+                                           "and whose URLs support the "
+                                           "candidate"},
                         "quote": {"type": "string",
-                                  "description": "verbatim quote from an "
-                                                 "observed page body"},
+                                  "description": "verbatim quote from "
+                                                 "the text of one of "
+                                                 "the observations listed "
+                                                 "in this candidate's "
+                                                 "supporting_obs_ids (a "
+                                                 "quote is checked only "
+                                                 "against those)"},
                         "uncertainty": {"type": "string"},
                     },
                     "required": ["url", "why", "supporting_obs_ids",

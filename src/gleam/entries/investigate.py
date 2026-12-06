@@ -301,10 +301,20 @@ INVESTIGATE_SYSTEM_PROMPT = (
     "report must be word-for-word from tool-returned text (case, "
     "punctuation and markdown formatting differences are tolerated; "
     "substituted or invented words are rejected): "
-    "fetched page bodies, search result snippets, and UDD table rows "
-    "are all quotable. When a page fetch fails (robots, rate limit, "
-    "transport), cite and quote the search snippet or UDD row "
-    "observation instead; never write a quote from memory. "
+    "fetched page bodies, search result snippets, and UDD cells "
+    "are all quotable. A quote is checked only against the text of "
+    "the observations in its candidate's supporting_obs_ids. UDD "
+    "results come back as columns and rows, so from UDD quote one "
+    "cell value alone, exactly as shown (for example the URL or the "
+    "version); a column name followed by its value is your own "
+    "composition, never a quotation, and is rejected. When a "
+    "page fetch fails (robots, rate limit, transport), cite and quote "
+    "the search snippet or the UDD cell instead; never write "
+    "a quote from memory. When validate_report_draft or "
+    "finish_investigation rejects a candidate's quote, call "
+    "read_evidence on an observation that candidate cites and copy "
+    "the passage from the text it returns before you resubmit; "
+    "never resubmit a rejected quote unchanged. "
     "(4) Fetch errors, robots refusals, search failures and "
     "timeouts mean unknown, never proof that a project is dead or "
     "absent; a GitHub 404 likewise means unknown (repo may be "
@@ -2124,6 +2134,54 @@ def _observed_urls_hint(urls: set[str], limit: int = 8) -> str:
     return f"observed spellings there: {shown}{suffix}"
 
 
+def _evidence_label(entry: dict) -> str:
+    """How a rejection names one observation: by the kind of text it
+    holds for the summary kinds, by its URL for a fetched page."""
+
+    kind = entry["kind"]
+    if kind == "search":
+        return "a search result snippet"
+    if kind == "udd":
+        return "the UDD rows"
+    return entry["final_url"]
+
+
+def _quote_rejection(index: int, quote: str, cited_ids: list[str],
+                     ctx: InvestigationContext, limit: int = 3) -> str:
+    """The quote gate's rejection for candidates[index]: the (at most
+    limit) uncited observations whose exposed text DOES hold the quote
+    -- so the model can add one to supporting_obs_ids -- or, when
+    nothing returned in this run holds it, the instruction to copy a
+    passage from a tool result. The caller makes the pass/fail decision
+    against the cited observations; this only explains a failure."""
+
+    holders = []
+    for obs_id, entry in ctx.evidence.items():
+        if obs_id in cited_ids:
+            continue
+        if any(_quote_verbatim(quote, segment)
+               for segment in entry["exposed_segments"]):
+            holders.append(f"{obs_id} ({_evidence_label(entry)})")
+            if len(holders) == limit:
+                break
+    if holders:
+        listed = ", ".join(holders[:-1])
+        if listed:
+            listed += " and "
+        return (f"candidates[{index}].quote is a verbatim quotation "
+                f"of observation {listed}{holders[-1]}, which "
+                f"this candidate does not cite; a quote is checked only "
+                f"against the text of the observations in this "
+                f"candidate's supporting_obs_ids -- add that observation "
+                f"there, or quote a passage from the cited observations")
+    return (f"candidates[{index}].quote is not a verbatim quotation of "
+            f"any text returned to you in this run (checked "
+            f"the {len(cited_ids)} observation(s) this candidate cites, "
+            f"then all {len(ctx.evidence)}); quote a passage exactly as "
+            f"a tool result showed it -- read_evidence returns an "
+            f"observation's text to copy from")
+
+
 def _collect_dismissals(report: dict, ctx: InvestigationContext,
                         problems: list[str] | None = None) -> set[str]:
     """Valid dismissed GitHub repository keys of one draft.
@@ -2267,13 +2325,7 @@ def validate_report(report, ctx: InvestigationContext) -> list[str]:
             if not any(_quote_verbatim(quote, segment)
                        for o in known_ids
                        for segment in ctx.evidence[o]["exposed_segments"]):
-                problems.append(
-                    f"candidates[{i}].quote is not a verbatim quotation "
-                    f"of any cited observation's page text as returned "
-                    f"to you in tool results (case, punctuation and "
-                    f"markup formatting differences are tolerated; "
-                    f"paraphrased, altered or never-returned quotes are "
-                    f"rejected)")
+                problems.append(_quote_rejection(i, quote, known_ids, ctx))
     fact_ev = report.get("fact_evidence")
     if fact_ev is not None:
         cites, cites_problem = _string_list(
@@ -2453,8 +2505,9 @@ def _user_task(package: str, *, limits: dict, request_cap: int,
         f"versions, bugs, removals and packaging facts; (6) "
         f"{repology_note} — cross-distro version ladders ground "
         f"\"is Debian shipping the newest upstream version\" comparisons; "
-        f"(7) read_evidence re-reads a stored observation (use offsets to "
-        f"page forward); (8) finish with finish_investigation. Any URL in "
+        f"(7) read_evidence re-reads a stored observation's text (use "
+        f"offsets to page forward) — use it to copy a quote exactly; "
+        f"(8) finish with finish_investigation. Any URL in "
         f"your final report must have been shown by a tool result in THIS "
         f"run. Budget: at most {limits['max_rounds']} model rounds, "
         f"{limits['max_tool_calls']} tool calls, "
