@@ -10,7 +10,8 @@ Coverage classes:
   --verbose + --json, no --task at all, a missing task file, a
   malformed task file, an ``every`` below 60s, a serve-owned
   parameter in a task file, a Starlark syntax error with its line,
-  a bad --kill-after, corrupt state, every refused action
+  a bad --kill-after, corrupt state, a state value that does not fit
+  the schema, every refused action
   combination (--stop/--status with --bind/--port/--json/--task/
   --kill-after and with each other, both flag spellings), and run()
   rejecting action flags (function API).
@@ -324,9 +325,13 @@ class RegistrationTests(unittest.TestCase):
         self.assertNotIn("--tasks", text)
         self.assertIn("http://127.0.0.1:8090", text)
         self.assertIn("docs/serve.md", text)
-        # the four scheduling-semantics lines
-        for phrase in ("clock boundaries", "never overlapped",
-                       "catches up", "one task subprocess"):
+        # the scheduling-semantics lines: exactly one period field, the
+        # two anchors, an interrupted cycle consuming no slot, catch-up
+        # and serial children
+        for phrase in ("exactly one period field",
+                       "previous cycle's start", "previous cycle's finish",
+                       "consumes no slot", "catches up",
+                       "one task subprocess"):
             self.assertIn(phrase, text)
         self.assertNotEqual(text, general_help())
 
@@ -446,6 +451,59 @@ class UsageRowTests(unittest.TestCase):
             ["--store", store, "--task", task], "state.json")
         self.assertIn("deleting the file resets scheduler history",
                       err)
+
+    def test_malformed_state_value_refuses_start(self):
+        store = make_store()
+        task = make_tasks({"store-check.yml": CHECK_TASK})[0]
+        with open(os.path.join(store, STATE_NAME), "w",
+                  encoding="utf-8") as fh:
+            json.dump({"version": 2, "tasks": {"store-check": {
+                "last_completion": "yesterday", "last_status": "completed",
+                "consecutive_failures": 0, "variables": {}, "cycles": []}}},
+                      fh)
+        # The faked run mode is never reached (the refusal comes from
+        # load_state, before the panel exists); it only keeps a
+        # regression from blocking in a real foreground serve.
+        with faked_serve_run():
+            self.assert_usage_2(
+                ["--store", store, "--task", task],
+                'state.json: task "store-check": last_completion must be a '
+                'UTC timestamp "YYYY-MM-DDTHH:MM:SSZ" or null, got '
+                "'yesterday'; deleting the file resets scheduler history")
+        self.assertFalse(os.path.exists(pidfile(store)))
+        self.assertEqual(
+            read_state(store)["tasks"]["store-check"]["last_completion"],
+            "yesterday")
+
+    def test_a_store_a_live_serve_owns_refuses_the_start(self):
+        """The pid file names a live serve: exit 2 naming its pid, and
+        nothing is written (a cycle left in flight is left for that
+        serve to record; the store still holds only its state file)."""
+        store = make_store()
+        task = make_tasks({"store-check.yml": CHECK_TASK})[0]
+        with open(os.path.join(store, STATE_NAME), "w",
+                  encoding="utf-8") as fh:
+            json.dump({"version": 2, "tasks": {"store-check": {
+                "last_start": None, "last_completion": None,
+                "last_status": None, "consecutive_failures": 0,
+                "variables": {}, "cycles": [],
+                "in_flight": {"started_at": "2026-11-20T10:00:00Z",
+                              "step": 1, "item": None}}}}, fh)
+        with open(os.path.join(store, STATE_NAME), "rb") as fh:
+            before = fh.read()
+        # The faked run mode is never reached; it only keeps a
+        # regression from blocking in a real foreground serve.
+        with faked_serve_run(), patch(
+                "gleam.entries.serve._discover",
+                return_value=(4242, "127.0.0.1", 8090)):
+            err = self.assert_usage_2(
+                ["--store", store, "--task", task],
+                f"serve: store {store} is already served by pid 4242; "
+                "stop it first (gleam serve --stop)")
+        self.assertEqual(len(err.strip().splitlines()), 1, err)
+        with open(os.path.join(store, STATE_NAME), "rb") as fh:
+            self.assertEqual(fh.read(), before)
+        self.assertEqual(os.listdir(store), [STATE_NAME])
 
     def test_run_rejects_action_flags(self):
         store = make_store()
@@ -603,6 +661,43 @@ class RunModeUnitTests(unittest.TestCase):
         self.assertFalse(os.path.exists(pidfile(store)))
         self.assertTrue(os.path.exists(os.path.join(store, STATE_NAME)))
 
+    def test_a_cycle_left_in_flight_is_recorded_interrupted_at_start(self):
+        """A state file carrying the note of a cycle a killed serve
+        never recorded: the start records it ``interrupted`` (begun at
+        the note, finished at this start's instant, no duration), the
+        anchors and the failure count stay, the note goes, and the
+        Result does not count it as a cycle this serve ran."""
+        store = make_store()
+        task = make_tasks({"store-check.yml": CHECK_TASK})[0]
+        with open(os.path.join(store, STATE_NAME), "w",
+                  encoding="utf-8") as fh:
+            json.dump({"version": 2, "tasks": {"store-check": {
+                "last_start": None, "last_completion": None,
+                "last_status": None, "consecutive_failures": 0,
+                "variables": {}, "cycles": [],
+                "in_flight": {"started_at": "2026-11-20T10:00:00Z",
+                              "step": 1, "item": None}}}}, fh)
+        # The faked clock reads 1000.0 at the start of the run.
+        restart = "1970-01-01T00:16:40Z"
+        with faked_serve_run():
+            result = run(argv=["--store", store, "--task", task])
+        entry = read_state(store)["tasks"]["store-check"]
+        self.assertEqual(entry["cycles"], [{
+            "started_at": "2026-11-20T10:00:00Z",
+            "finished_at": restart,
+            "duration_s": None,
+            "status": "interrupted",
+            "error": f"{task}: serve was killed while this cycle ran "
+                     f"(step 1, item None); recorded interrupted at {restart}",
+            "children": [],
+            "tail": None,
+        }])
+        self.assertEqual((entry["last_start"], entry["last_completion"],
+                          entry["last_status"], entry["consecutive_failures"]),
+                         (None, None, "interrupted", 0))
+        self.assertNotIn("in_flight", entry)
+        self.assertEqual(result.data["tasks_executed"], 0)
+
     def test_main_json_single_line_exit0(self):
         store = make_store()
         task = make_tasks({"store-check.yml": IDLE_TASK})[0]
@@ -645,8 +740,10 @@ class ServeSigintE2E(ServeProcTestCase):
         # First tick: a REAL gleam-check child completes one cycle,
         # and the post-run's variable is on disk.
         self.wait_cycle(store)
-        # >= 1: a clock boundary crossed mid-test may finish a second
-        # cycle; the exact count is pinned by the scheduler's tests.
+        # >= 1: the never-run task's first cycle is due at start, and
+        # under the anchor rule a second one could only start an hour
+        # after the first began; the exact count is pinned by the
+        # scheduler's tests.
         self.assertGreaterEqual(
             read_state_variables(store, "store-check").get("cycles"), 1)
         proc.send_signal(signal.SIGINT)

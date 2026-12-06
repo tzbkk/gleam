@@ -1,17 +1,33 @@
 """serve scheduler state: ``gleam-sigma.state.json`` atomic IO.
 
 Machine-owned history file, schema version :data:`STATE_VERSION`:
-``{version, tasks: {name -> {last_completion, last_status,
+``{version, tasks: {name -> {last_start, last_completion, last_status,
 consecutive_failures, variables, cycles}}}``. ``variables`` is the
 task's JSON data (declared by its ``pre-run``, written by its
 snippets); ``cycles`` are built by the scheduler and stored verbatim.
+While a cycle runs its task also carries ``in_flight`` (the cycle's
+``started_at`` and the ``step``/``item`` of the child it is on):
+written before anything in the cycle runs, cleared when the cycle is
+recorded. A serve killed mid-cycle (SIGKILL, a power loss) leaves it
+behind, and :func:`reconcile_in_flight` turns such a leftover into an
+``interrupted`` cycle at the next start. That record describes the
+cycle only: a child the kill orphaned may still be running until it
+ends on its own or the operator ends it, and nothing here tracks it.
 
-A missing file is a fresh start. Unparseable JSON, a wrong version or
-a broken shape raises ``UsageError``; orphan entries (names outside
-the task list) are dropped at load. The scheduler thread is the only
-writer and every mutation rebuilds the snapshot that reader threads
-hold without locks. ``next_due`` is never persisted: it is derived
-from ``last_completion`` and the task's current ``every_s``.
+A missing file is a fresh start. Unparseable JSON, a wrong version, a
+broken envelope or a leaf value that does not fit the schema raises
+``UsageError``, and so does a file the writer could not write back:
+the load replays the writer's dump settings and a UTF-8 encoding, so
+a non-finite number, a lone surrogate or nesting too deep for the
+snapshot's copy is refused as invalid JSON. Orphan entries (names
+outside the task list) are dropped at load. The leaf rules cover
+exactly the keys the scheduler and the panel dereference and ignore
+every other key, so a file written by a newer build still loads. The
+scheduler thread is the only writer and every mutation rebuilds the
+snapshot that reader threads hold without locks. ``next_due`` is
+never persisted: it is derived from ``last_start`` (an ``every``
+task) or ``last_completion`` (an ``interval`` task) and the task's
+current period. An entry without ``last_start`` is a never-run task.
 """
 
 from __future__ import annotations
@@ -21,10 +37,13 @@ import json
 import os
 import tempfile
 import threading
+import time
 from dataclasses import dataclass, field
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 from gleam.core.result import UsageError
+from gleam.core.serve.duration import _COMPLETION_FORMAT
+from gleam.core.serve.model import TaskSpec
 
 STATE_FILENAME = "gleam-sigma.state.json"
 
@@ -36,16 +55,25 @@ TAIL_BYTES = 8192
 
 _RESET_HINT = "deleting the file resets scheduler history"
 
+#: How ``_write_json_atomic`` dumps and ``load_state`` replays a parsed
+#: file: one definition, so the load refuses exactly what the writer
+#: could not write back.
+_DUMP_SETTINGS: dict[str, Any] = {
+    "ensure_ascii": False, "sort_keys": True, "allow_nan": False}
+
 
 @dataclass
 class TaskState:
-    """One task's scheduler history and its variables."""
+    """One task's scheduler history, its variables and, while a cycle
+    of the task runs, its in-flight note."""
 
+    last_start: str | None = None
     last_completion: str | None = None
     last_status: str | None = None
     consecutive_failures: int = 0
     variables: dict[str, Any] = field(default_factory=dict)
     cycles: list[dict[str, Any]] = field(default_factory=list)
+    in_flight: dict[str, Any] | None = None
 
 
 class ServeState:
@@ -75,23 +103,54 @@ class ServeState:
                 variables)
             self._view = self._build_payload()
 
+    def mark_in_flight(self, name: str, started_at: str) -> None:
+        """Note that a cycle of the task began at ``started_at`` and is
+        not recorded yet; :meth:`advance_in_flight` names the child
+        that runs and :meth:`record_cycle` clears the note. The
+        scheduler saves at once: the note is what the next start reads
+        when a serve is killed mid-cycle (:func:`reconcile_in_flight`)."""
+        with self._lock:
+            self._tasks.setdefault(name, TaskState()).in_flight = {
+                "started_at": started_at, "step": None, "item": None}
+            self._view = self._build_payload()
+
+    def advance_in_flight(self, name: str, step: int, item: Any) -> None:
+        """Name the child about to run: step ``step`` (1-based) on
+        ``item`` (``None`` when the step does not fan out)."""
+        with self._lock:
+            state = self._tasks[name]
+            state.in_flight = {**state.in_flight, "step": step, "item": item}
+            self._view = self._build_payload()
+
     def record_cycle(self, name: str, cycle: Mapping[str, Any]) -> None:
         """Append a finished cycle and roll the task fields forward.
 
-        ``last_completion`` is the cycle's ``finished_at`` regardless
-        of outcome (a failure consumes its slot); cycle history is
-        capped at :data:`CYCLES_CAP`, oldest first.
+        ``last_status`` is the cycle's ``status`` whatever it was. A
+        cycle that ran to its outcome also moves ``last_start`` to its
+        ``started_at`` and ``last_completion`` to its ``finished_at``
+        and sets the failure count; an ``interrupted`` cycle (one a
+        stop cut short, or one a serve killed mid-cycle left in
+        flight, which :func:`reconcile_in_flight` records at the next
+        start) moves nothing else: a failure consumes its slot, an
+        interrupted cycle does not. Such a record describes the cycle
+        only: a child the kill orphaned may still be running until it
+        ends on its own or the operator ends it. Whatever the status,
+        the task's in-flight note is cleared: its cycle is recorded.
+        Cycle history is capped at :data:`CYCLES_CAP`, oldest first.
         """
         with self._lock:
             state = self._tasks.setdefault(name, TaskState())
             state.cycles.append(dict(cycle))
             del state.cycles[:-CYCLES_CAP]
-            state.last_completion = cycle["finished_at"]
             state.last_status = cycle["status"]
-            if cycle["status"] == "completed":
-                state.consecutive_failures = 0
-            else:
-                state.consecutive_failures += 1
+            state.in_flight = None
+            if cycle["status"] != "interrupted":
+                state.last_start = cycle["started_at"]
+                state.last_completion = cycle["finished_at"]
+                if cycle["status"] == "completed":
+                    state.consecutive_failures = 0
+                else:
+                    state.consecutive_failures += 1
             self._view = self._build_payload()
 
     def save(self) -> None:
@@ -104,27 +163,38 @@ class ServeState:
         return self._view
 
     def _build_payload(self) -> dict[str, Any]:
-        return {
-            "version": STATE_VERSION,
-            "tasks": {
-                name: {
-                    "last_completion": state.last_completion,
-                    "last_status": state.last_status,
-                    "consecutive_failures": state.consecutive_failures,
-                    "variables": copy.deepcopy(state.variables),
-                    "cycles": copy.deepcopy(state.cycles),
-                }
-                for name, state in sorted(self._tasks.items())
-            },
-        }
+        tasks: dict[str, Any] = {}
+        for name, state in sorted(self._tasks.items()):
+            entry: dict[str, Any] = {
+                "last_start": state.last_start,
+                "last_completion": state.last_completion,
+                "last_status": state.last_status,
+                "consecutive_failures": state.consecutive_failures,
+                "variables": copy.deepcopy(state.variables),
+                "cycles": copy.deepcopy(state.cycles),
+            }
+            # The in-flight note rides along only while a cycle runs:
+            # a file at rest keeps the shape it always had.
+            if state.in_flight is not None:
+                entry["in_flight"] = copy.deepcopy(state.in_flight)
+            tasks[name] = entry
+        return {"version": STATE_VERSION, "tasks": tasks}
 
 
 def load_state(store: str, task_names: Iterable[str]) -> ServeState:
     """Load ``<store>/gleam-sigma.state.json`` for a task list.
 
-    A missing file is a fresh start; a wrong version or a broken
-    shape raises ``UsageError``; orphans are dropped here and so
-    vanish at the next save.
+    A missing file is a fresh start. A file the writer could not
+    write back is refused as invalid JSON: the parsed payload must
+    dump with the writer's settings and encode as UTF-8 (so a
+    non-finite number or a lone surrogate is refused), and it must be
+    shallow enough for the snapshot copy ``ServeState`` makes. A
+    wrong version, a broken envelope or a leaf value that breaks its
+    rule (the diagnostic names the task, the field and the value)
+    raises ``UsageError``; orphans are dropped here and so vanish at
+    the next save. A leftover ``in_flight`` note is loaded as it is
+    (its shape checked like any other leaf): only the start path
+    records it, never a read path.
     """
     path = os.path.join(store, STATE_FILENAME)
     if not os.path.isfile(path):
@@ -132,10 +202,9 @@ def load_state(store: str, task_names: Iterable[str]) -> ServeState:
     try:
         with open(path, encoding="utf-8") as fh:
             payload = json.load(fh)
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise UsageError(
-            f"state.json: not valid JSON: {exc}; {_RESET_HINT}"
-        ) from exc
+        json.dumps(payload, **_DUMP_SETTINGS).encode("utf-8")
+    except (ValueError, RecursionError) as exc:
+        raise _not_valid_json(exc) from exc
     if not isinstance(payload, dict):
         raise UsageError(
             f"state.json: top level must be an object, got "
@@ -179,14 +248,217 @@ def load_state(store: str, task_names: Iterable[str]) -> ServeState:
                 f'state.json: task "{name}": variables must be an object; '
                 f"{_RESET_HINT}"
             )
+        _check_fields(f'state.json: task "{name}": ', entry, _ENTRY_RULES)
         tasks[name] = TaskState(
+            last_start=entry.get("last_start"),
             last_completion=entry.get("last_completion"),
             last_status=entry.get("last_status"),
             consecutive_failures=entry.get("consecutive_failures", 0),
             variables=dict(variables),
-            cycles=[dict(cycle) for cycle in cycles],
+            cycles=_validated_cycles(name, cycles),
+            in_flight=entry.get("in_flight"),
         )
-    return ServeState(store, tasks)
+    try:
+        return ServeState(store, tasks)
+    except RecursionError as exc:
+        raise _not_valid_json(exc) from exc
+
+
+def reconcile_in_flight(state: ServeState, tasks: Iterable[TaskSpec],
+                        restarted_at: float) -> list[str]:
+    """Record ``interrupted`` every cycle a killed serve left in
+    flight; the task names it recorded.
+
+    A serve killed mid-cycle (SIGKILL, a power loss) never reached
+    ``record_cycle``, so the task's in-flight note outlived it in the
+    file. For each task that carries one this appends a cycle through
+    ``ServeState.record_cycle``: ``started_at`` is the note's,
+    ``finished_at`` is ``restarted_at`` (this start's instant: the
+    earliest moment the cycle is known to have ended), the status is
+    ``interrupted``, and there are no children and no tail.
+    ``duration_s`` is null because the cycle's real end is unknown,
+    and the ``error`` says where the serve died. The anchors and the
+    failure count stay as they were and the note is cleared. Saves
+    once when anything was recorded.
+    """
+    finished = time.strftime(_COMPLETION_FORMAT, time.gmtime(restarted_at))
+    paths = {task.name: task.path for task in tasks}
+    recorded: list[str] = []
+    for name, entry in state.snapshot()["tasks"].items():
+        note = entry.get("in_flight")
+        if note is None:
+            continue
+        reached = ("before its first child" if note["step"] is None
+                   else f"step {note['step']}, item {note['item']!r}")
+        state.record_cycle(name, {
+            "started_at": note["started_at"],
+            "finished_at": finished,
+            "duration_s": None,
+            "status": "interrupted",
+            "error": (f"{paths[name]}: serve was killed while this cycle "
+                      f"ran ({reached}); recorded interrupted at {finished}"),
+            "children": [],
+            "tail": None,
+        })
+        recorded.append(name)
+    if recorded:
+        state.save()
+    return recorded
+
+
+def _not_valid_json(exc: ValueError | RecursionError) -> UsageError:
+    """The parse boundary's refusal, ``exc``'s own one-line message as
+    the reason: a file the writer could not write back."""
+    return UsageError(
+        f"state.json: not valid JSON: {exc}; {_RESET_HINT}")
+
+
+_TIMESTAMP = 'a UTC timestamp "YYYY-MM-DDTHH:MM:SSZ"'
+
+_TEXT = "a non-empty string"
+
+_Rule = tuple[str, Callable[[Any], bool]]
+
+
+def _is_timestamp(value: Any) -> bool:
+    """Parsed exactly as ``duration.next_due_epoch`` parses its anchor
+    (``last_start`` or ``last_completion``; its one format definition,
+    imported)."""
+    try:
+        time.strptime(value, _COMPLETION_FORMAT)
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_text(value: Any) -> bool:
+    return isinstance(value, str) and bool(value)
+
+
+def _is_str_or_null(value: Any) -> bool:
+    return value is None or isinstance(value, str)
+
+
+def _is_duration(value: Any) -> bool:
+    return (_is_int(value) or isinstance(value, float)) and value >= 0
+
+
+def _is_in_flight(value: Any) -> bool:
+    """``item`` is any JSON value (the fan-out element), so unchecked."""
+    if value is None:
+        return True
+    return (isinstance(value, dict)
+            and _is_timestamp(value.get("started_at"))
+            and (value.get("step") is None or _is_int(value.get("step"))))
+
+
+#: ``key -> (what it must be, whether a value fits)``, per level. The
+#: comment on a rule names the reader that needs the key; a key no
+#: reader dereferences gets no rule and is ignored.
+_ENTRY_RULES: dict[str, _Rule] = {
+    # scheduler._next_due and live._next_due parse it (an every task's anchor)
+    "last_start": (
+        f"{_TIMESTAMP} or null",
+        lambda v: v is None or _is_timestamp(v)),
+    # scheduler._next_due and live._next_due parse it (an interval
+    # task's anchor)
+    "last_completion": (
+        f"{_TIMESTAMP} or null",
+        lambda v: v is None or _is_timestamp(v)),
+    # render._task_pair
+    "last_status": (f"{_TEXT} or null",
+                    lambda v: v is None or _is_text(v)),
+    # record_cycle increments it; render.render_dashboard prints it
+    "consecutive_failures": ("a non-negative integer",
+                             lambda v: _is_int(v) and v >= 0),
+    # reconcile_in_flight (the next start) reads all three of a note a
+    # killed serve left behind
+    "in_flight": (
+        f"null or an object {{started_at: {_TIMESTAMP}, "
+        "step: an integer or null}",
+        _is_in_flight),
+}
+
+_CYCLE_RULES: dict[str, _Rule] = {
+    # render._history_details; record_cycle copies it into last_start
+    "started_at": (_TIMESTAMP, _is_timestamp),
+    # record_cycle copies it into last_completion
+    "finished_at": (_TIMESTAMP, _is_timestamp),
+    # render._history_details; null for a cycle a killed serve never
+    # closed (reconcile_in_flight): its real end is unknown
+    "duration_s": ("a non-negative number of seconds or null",
+                   lambda v: v is None or _is_duration(v)),
+    # render._history_details; record_cycle
+    "status": (_TEXT, _is_text),
+    # render._history_details
+    "error": ("a string or null", _is_str_or_null),
+    # render._history_details; http.recorded_items
+    "children": ("a list", lambda v: isinstance(v, list)),
+    # render._history_details
+    "tail": ("an object or null", lambda v: v is None or isinstance(v, dict)),
+}
+
+#: ``item`` has no rule: it is the fan-out element, any JSON value, and
+#: every reader renders it through ``render.esc`` or keeps strings only.
+_CHILD_RULES: dict[str, _Rule] = {
+    # render._child_row
+    "step": ("an integer", _is_int),
+    "module": ("a string", lambda v: isinstance(v, str)),
+    # render._child_row builds the run link with it
+    "run_id": ("a string or null", _is_str_or_null),
+    # render._child_row
+    "exit_code": ("an integer or null",
+                  lambda v: v is None or _is_int(v)),
+    "status": (_TEXT, _is_text),
+    "tolerated": ("a string or null", _is_str_or_null),
+}
+
+#: Keys a reader takes with ``.get``: absent reads as null (the entry
+#: keys default in ``load_state``). Every other rule's key is required.
+_OPTIONAL = frozenset(_ENTRY_RULES) | {
+    "error", "run_id", "exit_code", "tolerated"}
+
+
+def _shown(value: Any, cap: int = 60) -> str:
+    text = repr(value)
+    return text if len(text) <= cap else f"{text[:cap - 3]}..."
+
+
+def _refused(where: str, expectation: str, value: Any) -> UsageError:
+    return UsageError(
+        f"{where} must be {expectation}, got {_shown(value)}; {_RESET_HINT}")
+
+
+def _check_fields(where: str, record: Mapping[str, Any],
+                  rules: Mapping[str, _Rule]) -> None:
+    for key, (expectation, fits) in rules.items():
+        if key not in record and key not in _OPTIONAL:
+            raise UsageError(
+                f"{where}{key} is missing, expected {expectation}; "
+                f"{_RESET_HINT}")
+        if key in record and not fits(record[key]):
+            raise _refused(f"{where}{key}", expectation, record[key])
+
+
+def _validated_cycles(name: str, cycles: list) -> list[dict]:
+    task = f'state.json: task "{name}": '
+    checked: list[dict] = []
+    for index, cycle in enumerate(cycles):
+        path = f"cycles[{index}]"
+        if not isinstance(cycle, dict):
+            raise _refused(task + path, "an object", cycle)
+        _check_fields(f"{task}{path}.", cycle, _CYCLE_RULES)
+        checked.append(dict(cycle))
+        for child_index, child in enumerate(cycle["children"]):
+            child_path = f"{path}.children[{child_index}]"
+            if not isinstance(child, dict):
+                raise _refused(task + child_path, "an object", child)
+            _check_fields(f"{task}{child_path}.", child, _CHILD_RULES)
+    return checked
 
 
 def _write_json_atomic(path: str, payload: Any) -> None:
@@ -195,8 +467,7 @@ def _write_json_atomic(path: str, payload: Any) -> None:
                                    prefix=".tmp-json-")
     try:
         with os.fdopen(tmp_fd, "w", encoding="utf-8", newline="\n") as fh:
-            json.dump(payload, fh, ensure_ascii=False, indent=2,
-                      sort_keys=True, allow_nan=False)
+            json.dump(payload, fh, indent=2, **_DUMP_SETTINGS)
             fh.write("\n")
     except BaseException:
         try:

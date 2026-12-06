@@ -115,11 +115,18 @@ class HappyPathTest(Harness):
                 name="audit",
                 path=path,
                 every_s=3600,
+                interval_s=None,
                 enabled=True,
                 pre_run=None,
                 steps=(StepSpec("check", {}, None, f"{path}: run[1]"),),
             ),
         )
+
+    def test_interval_task(self) -> None:
+        path = self.write("interval.yml", "interval: 1h\n" + RUN)
+        spec, = self.load("interval.yml")
+        self.assertIsNone(spec.every_s)
+        self.assertEqual(spec.interval_s, 3600)
 
     def test_plain_values_are_coerced_in_file_order(self) -> None:
         path = self.write("mix.yaml", """\
@@ -137,6 +144,7 @@ run:
         spec, = self.load("mix.yaml")
         self.assertEqual(spec.name, "mix")
         self.assertEqual(spec.every_s, 7200)
+        self.assertIsNone(spec.interval_s)
         self.assertIs(spec.enabled, False)
         udd, bts = spec.steps
         self.assertEqual(udd.where, f"{path}: run[1]")
@@ -345,8 +353,14 @@ class TaskFieldTest(Harness):
             "unknown field(s): 'alpha', 'zed'",
         )
 
-    def test_missing_every_refused(self) -> None:
-        self.refuse(RUN, f"every: {DURATION_HINT}, got None")
+    def test_missing_period_refused(self) -> None:
+        self.refuse(RUN, "give exactly one of every and interval, got neither")
+
+    def test_both_periods_refused(self) -> None:
+        self.refuse(
+            f"every: 1h\ninterval: 90m\n{RUN}",
+            "give exactly one of every and interval, got both",
+        )
 
     def test_bad_every_refused_by_the_duration_parser(self) -> None:
         for value, shown in (("3600", "3600"), ("30s", "'30s'"),
@@ -355,6 +369,15 @@ class TaskFieldTest(Harness):
                 self.refuse(
                     f"every: {value}\n{RUN}",
                     f"every: {DURATION_HINT}, got {shown}",
+                )
+
+    def test_bad_interval_refused_by_the_duration_parser(self) -> None:
+        for value, shown in (("3600", "3600"), ("30s", "'30s'"),
+                             ("1 hr", "'1 hr'")):
+            with self.subTest(value=value):
+                self.refuse(
+                    f"interval: {value}\n{RUN}",
+                    f"interval: {DURATION_HINT}, got {shown}",
                 )
 
     def test_non_bool_enabled_refused(self) -> None:

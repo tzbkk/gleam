@@ -15,6 +15,7 @@ import sys
 import tempfile
 import unittest
 from datetime import datetime, timezone
+from unittest.mock import patch
 
 from gleam.core.serve import scheduler as scheduler_mod
 from gleam.core.serve import state as state_mod
@@ -29,7 +30,12 @@ from gleam.core.serve.scheduler import (
     Scheduler,
 )
 from gleam.core.serve.scripts import compile_expr, compile_snippet
-from gleam.core.serve.state import CYCLES_CAP, STATE_FILENAME, load_state
+from gleam.core.serve.state import (
+    CYCLES_CAP,
+    STATE_FILENAME,
+    load_state,
+    reconcile_in_flight,
+)
 
 UTC = timezone.utc
 T0 = datetime(2026, 11, 20, 10, 0, 0, tzinfo=UTC).timestamp()
@@ -216,10 +222,11 @@ class SchedulerHarness(unittest.TestCase):
                          clock=clock or self.clock, runner=runner, **kwargs)
 
     def task(self, steps=(), pre_run=None, name="orphans", every_s=3600,
-             enabled=True) -> TaskSpec:
+             interval_s=None, enabled=True) -> TaskSpec:
         return TaskSpec(name=name, path=f"tasks/{name}.yml",
-                        every_s=every_s, enabled=enabled,
-                        pre_run=pre_run, steps=tuple(steps))
+                        every_s=every_s, interval_s=interval_s,
+                        enabled=enabled, pre_run=pre_run,
+                        steps=tuple(steps))
 
     def step(self, module, params, post_run=None, index=1) -> StepSpec:
         return StepSpec(module, dict(params), post_run, where(index))
@@ -251,7 +258,9 @@ class SchedulerHarness(unittest.TestCase):
             extra_pre="seen = []\nflags = []\nlast = None\n")
 
     def seed(self, sched: Scheduler, name: str, iso: str) -> None:
-        """Pre-arm a task's ``last_completion`` (catch-up simulation)."""
+        """Pre-arm a task with a zero-length cycle at ``iso`` (catch-up
+        simulation): its ``last_start`` and ``last_completion`` both
+        read ``iso``."""
         sched.state.record_cycle(name, {
             "started_at": iso, "finished_at": iso, "duration_s": 0,
             "status": "completed", "error": None, "children": [],
@@ -290,19 +299,21 @@ class DueMathTest(SchedulerHarness):
         self.assertEqual((cycle["started_at"], cycle["finished_at"],
                           cycle["duration_s"]), (T0_TEXT, T0_TEXT, 0))
         entry = sched.state.snapshot()["tasks"]["orphans"]
-        self.assertEqual(entry["last_completion"], T0_TEXT)
+        self.assertEqual((entry["last_start"], entry["last_completion"]),
+                         (T0_TEXT, T0_TEXT))
 
-    def test_due_time_sits_on_the_interval_grid(self):
-        """Finishing at 14:37 with every 1h: next due at 15:00."""
+    def test_due_time_is_one_period_after_the_start(self):
+        """Last started at 14:37:12 with every 1h: due at 15:37:12, on
+        no clock grid."""
         sched = self.make_sched([self.task([self.investigate()])])
         self.seed(sched, "orphans", "2026-11-20T14:37:12Z")
-        self.set_at(at(14, 59, 59))
+        self.set_at(at(15, 37, 11))
         self.assertIsNone(sched.tick())
         self.assertEqual(self.runner.calls, [])
-        self.set_at(at(15))
+        self.set_at(at(15, 37, 12))
         self.assertEqual(sched.tick(), "orphans")
 
-    def test_finishing_exactly_on_a_boundary_goes_to_the_next_one(self):
+    def test_the_anchor_itself_is_never_the_due_time(self):
         sched = self.make_sched([self.task([self.investigate()])])
         self.seed(sched, "orphans", "2026-11-20T15:00:00Z")
         self.set_at(at(15))
@@ -312,30 +323,85 @@ class DueMathTest(SchedulerHarness):
         self.set_at(at(16))
         self.assertEqual(sched.tick(), "orphans")
 
-    def test_cycle_finishing_on_a_boundary_rearms_at_the_next_one(self):
+    def test_a_cycle_lasting_exactly_the_period_rearms_at_once(self):
+        """T0 -> T0+3600 under every 1h: the cycle ends exactly when
+        the next one is due (start + period), so it follows at once."""
         self.runner.on_call = lambda: self.clock.advance(3600)
         sched = self.make_sched([self.task([self.investigate()])])
-        sched.tick()  # T0 -> T0+3600: exactly on the grid
+        sched.tick()
         self.assertEqual(self.cycle(sched)["finished_at"],
                          text(T0 + 3600))
-        self.assertIsNone(sched.tick())
-        self.clock.advance(3599)
-        self.assertIsNone(sched.tick())
-        self.clock.advance(1)
         self.assertEqual(sched.tick(), "orphans")
         self.assertEqual(len(self.runner.calls), 2)
 
-    def test_next_due_is_measured_from_the_completion(self):
-        """A 61s cycle over a 60s interval re-arms two boundaries later."""
+    def test_interval_is_measured_from_the_completion(self):
+        """A 61s cycle under interval 60s is due 60s after it ends."""
+        self.runner.on_call = lambda: self.clock.advance(61)
+        sched = self.make_sched([self.task([self.investigate()],
+                                           every_s=None, interval_s=60)])
+        sched.tick()
+        self.assertEqual(self.cycle(sched)["duration_s"], 61)
+        self.clock.advance(59)  # T0+120: a period after the start,
+        # short of the finish + 60
+        self.assertIsNone(sched.tick())
+        self.clock.advance(1)  # T0+121
+        self.assertEqual(sched.tick(), "orphans")
+
+    def test_every_counts_from_the_start(self):
+        """T0 -> T0+600 under every 3600: due at T0+3600, not T0+4200."""
+        self.runner.on_call = lambda: self.clock.advance(600)
+        sched = self.make_sched([self.task([self.investigate()])])
+        sched.tick()
+        self.clock.advance(2999)  # T0+3599
+        self.assertIsNone(sched.tick())
+        self.clock.advance(1)  # T0+3600
+        self.assertEqual(sched.tick(), "orphans")
+        self.assertEqual(len(self.runner.calls), 2)
+
+    def test_interval_counts_from_the_finish(self):
+        """T0 -> T0+600 under interval 3600: due at T0+4200, not T0+3600."""
+        self.runner.on_call = lambda: self.clock.advance(600)
+        sched = self.make_sched([self.task([self.investigate()],
+                                           every_s=None, interval_s=3600)])
+        sched.tick()
+        self.clock.advance(2999)  # T0+3599: a period after the start
+        self.assertIsNone(sched.tick())
+        self.clock.advance(600)  # T0+4199
+        self.assertIsNone(sched.tick())
+        self.clock.advance(1)  # T0+4200
+        self.assertEqual(sched.tick(), "orphans")
+        self.assertEqual(len(self.runner.calls), 2)
+
+    def test_a_cycle_longer_than_every_rearms_at_once(self):
+        """A 61s cycle under every 60s ends past its due time (start +
+        60): the task is due the moment it ends, with no phase skip."""
         self.runner.on_call = lambda: self.clock.advance(61)
         sched = self.make_sched([self.task([self.investigate()],
                                            every_s=60)])
-        sched.tick()
-        self.assertEqual(self.cycle(sched)["duration_s"], 61)
-        self.clock.advance(58)  # T0+119: past start+60, short of T0+120
-        self.assertIsNone(sched.tick())
-        self.clock.advance(1)  # T0+120
         self.assertEqual(sched.tick(), "orphans")
+        self.assertEqual(self.cycle(sched)["duration_s"], 61)
+        self.assertEqual(sched.tick(), "orphans")
+        self.assertEqual(len(self.runner.calls), 2)
+
+    def test_a_state_file_without_last_start_is_due_at_start(self):
+        """A file written before ``last_start`` existed loads its task
+        as never-run: due at the start, whatever ``last_completion``
+        says (a completion ten seconds before the restart would else
+        wait a whole period)."""
+        with open(os.path.join(self.store, STATE_FILENAME), "w",
+                  encoding="utf-8") as fh:
+            json.dump({"version": 2, "tasks": {"orphans": {
+                "last_completion": "2026-11-20T09:59:50Z",
+                "last_status": "completed", "consecutive_failures": 0,
+                "variables": {}, "cycles": []}}}, fh)
+        sched = self.make_sched([self.task([self.investigate()])])
+        entry = sched.state.snapshot()["tasks"]["orphans"]
+        self.assertEqual((entry["last_start"], entry["last_completion"]),
+                         (None, "2026-11-20T09:59:50Z"))
+        self.assertEqual(sched.tick(), "orphans")
+        entry = sched.state.snapshot()["tasks"]["orphans"]
+        self.assertEqual((entry["last_start"], entry["last_completion"]),
+                         (T0_TEXT, T0_TEXT))
 
     def test_failed_cycle_consumes_its_slot(self):
         self.runner.on_call = lambda: self.clock.advance(30)
@@ -363,12 +429,14 @@ class DueMathTest(SchedulerHarness):
         self.assertEqual(self.runner.packages, ["wizznic"])
 
     def test_most_overdue_task_wins(self):
+        """At 10:00:00 alpha (09:58:30 + 60s) is 30s overdue and beta
+        (09:55:00 + 60s) 240s: beta runs first."""
         first = self.task([self.investigate("pkg-a")], name="alpha",
                           every_s=60)
         second = self.task([self.investigate("pkg-b")], name="beta",
                            every_s=60)
         sched = self.make_sched([first, second])
-        self.seed(sched, "alpha", "2026-11-20T09:59:30Z")
+        self.seed(sched, "alpha", "2026-11-20T09:58:30Z")
         self.seed(sched, "beta", "2026-11-20T09:55:00Z")
         self.assertEqual(sched.tick(), "beta")
         self.assertEqual(sched.tick(), "alpha")
@@ -1138,7 +1206,7 @@ class TolerateTest(SchedulerHarness):
         sched = self.make_sched([self.post_task(post_run)])
         self.assertEqual(sched.tick(), "orphans")
         cycle = self.cycle(sched)
-        self.assertEqual(cycle["status"], "failed")
+        self.assertEqual(cycle["status"], "interrupted")
         self.assertEqual(
             cycle["error"],
             f"{where(1)}: child investigate 'pkg-b' finished with status "
@@ -1149,6 +1217,7 @@ class TolerateTest(SchedulerHarness):
             {"step": 1, "module": "investigate", "item": "pkg-b",
              "run_id": None, "exit_code": None, "status": "interrupted"},
         ])
+        self.assertNotIn("tolerated", cycle["children"][1])
         self.assertEqual(self.runner.packages, ["pkg-a", "pkg-b"])
         self.assertEqual(cycle["tail"],
                          {"step": 1, "item": "pkg-b",
@@ -1267,6 +1336,9 @@ class InterruptTest(SchedulerHarness):
         self.assertEqual(cycle["tail"],
                          {"step": 1, "item": "pkg-a",
                           "text": "partial-outpartial-err"})
+        entry = sched.state.snapshot()["tasks"]["orphans"]
+        self.assertEqual((entry["consecutive_failures"],
+                          entry["last_status"]), (1, "failed"))
 
     def test_interrupted_child_stops_the_cycle_at_once_and_it_is_saved(self):
         pre_run = compile_snippet(
@@ -1282,7 +1354,7 @@ class InterruptTest(SchedulerHarness):
         self.runner.script["pkg-b"] = interrupt_mid_child
         self.assertEqual(sched.tick(), "orphans")
         cycle = self.cycle(sched)
-        self.assertEqual(cycle["status"], "failed")
+        self.assertEqual(cycle["status"], "interrupted")
         self.assertEqual(
             cycle["error"],
             f"{where(1)}: child investigate 'pkg-b' finished with status "
@@ -1298,11 +1370,15 @@ class InterruptTest(SchedulerHarness):
                          {"step": 1, "item": "pkg-b",
                           "text": "part-outpart-err"})
         self.assertEqual(self.variables(sched)["seen"], ["pkg-a", "pkg-b"])
-        on_disk = read_state_file(self.store)["tasks"]["orphans"]["cycles"]
-        self.assertEqual(on_disk[0]["children"][1]["status"], "interrupted")
+        on_disk = read_state_file(self.store)["tasks"]["orphans"]
+        self.assertEqual(on_disk["cycles"][0]["status"], "interrupted")
+        self.assertEqual(on_disk["cycles"][0]["children"][1]["status"],
+                         "interrupted")
+        self.assertEqual((on_disk["consecutive_failures"],
+                          on_disk["last_status"]), (0, "interrupted"))
         self.assertIsNone(sched.tick())
 
-    def test_stop_between_children_fails_the_cycle(self):
+    def test_stop_between_children_interrupts_the_cycle(self):
         pre_run = compile_snippet('pkgs = ["pkg-a", "pkg-b"]\n', PRE_RUN)
         sched = self.make_sched([self.task(
             [self.fan_out(), self.investigate(index=2)], pre_run=pre_run)])
@@ -1315,13 +1391,190 @@ class InterruptTest(SchedulerHarness):
         self.assertEqual(sched.tick(), "orphans")
         cycle = self.cycle(sched)
         self.assertEqual(self.runner.packages, ["pkg-a"])
-        self.assertEqual(cycle["status"], "failed")
+        self.assertEqual(cycle["status"], "interrupted")
         self.assertEqual(
             cycle["error"],
             f"{where(1)}: stopped before child investigate 'pkg-b'")
         self.assertEqual([child["item"] for child in cycle["children"]],
                          ["pkg-a"])
         self.assertEqual(cycle["tail"], None)
+        self.assertIsNone(sched.tick())
+
+
+class InterruptedCycleTest(SchedulerHarness):
+    """A cycle a stop cuts short consumes no slot: the anchors and the
+    failure count stay where the previous cycle left them, and a
+    scheduler started over the same state file runs the task at once
+    (the stopped scheduler itself never ticks again)."""
+
+    def test_a_first_cycle_interrupted_leaves_the_task_never_run(self):
+        """The very first cycle is cut short at a child: the file
+        records it ``interrupted`` with its error and tail, the task
+        still has no anchor and no failure, and a scheduler started
+        over the same file runs the task at once."""
+        sched = self.make_sched([self.task([self.investigate()],
+                                           every_s=60)])
+
+        def interrupt_mid_child():
+            sched.request_stop()
+            return ("interrupted", "part-out", "part-err")
+
+        self.runner.script["wizznic"] = interrupt_mid_child
+        self.assertEqual(sched.tick(), "orphans")
+        on_disk = read_state_file(self.store)["tasks"]["orphans"]
+        self.assertEqual(on_disk["cycles"][-1]["status"], "interrupted")
+        self.assertEqual(on_disk["cycles"][-1]["error"],
+                         f"{where(1)}: child investigate None finished "
+                         f"with status 'interrupted'")
+        self.assertEqual(on_disk["cycles"][-1]["tail"],
+                         {"step": 1, "item": None,
+                          "text": "part-outpart-err"})
+        self.assertEqual((on_disk["last_start"], on_disk["last_completion"],
+                          on_disk["last_status"],
+                          on_disk["consecutive_failures"]),
+                         (None, None, "interrupted", 0))
+        self.assertIsNone(sched.tick())
+
+        del self.runner.script["wizznic"]
+        restarted = self.make_sched([self.task([self.investigate()],
+                                               every_s=60)])
+        self.assertEqual(restarted.tick(), "orphans")
+        on_disk = read_state_file(self.store)["tasks"]["orphans"]
+        self.assertEqual([cycle["status"] for cycle in on_disk["cycles"]],
+                         ["interrupted", "completed"])
+        self.assertEqual((on_disk["last_start"], on_disk["last_completion"],
+                          on_disk["last_status"],
+                          on_disk["consecutive_failures"]),
+                         (T0_TEXT, T0_TEXT, "completed", 0))
+
+    def test_an_interrupted_cycle_keeps_the_previous_anchor(self):
+        """A completed cycle, then the next one cut short at a child:
+        the anchors are still the completed cycle's and nothing failed,
+        so a scheduler started over the same file at the same instant
+        runs the task at once instead of a period later; ``every`` and
+        ``interval`` alike."""
+        for label, periods in (("every", {"every_s": 3600}),
+                               ("interval", {"every_s": None,
+                                             "interval_s": 3600})):
+            with self.subTest(period=label):
+                self.new_store()
+                self.set_at(T0)
+                pre_run = compile_snippet('pkgs = ["pkg-a", "pkg-b"]\n',
+                                          PRE_RUN)
+                task = self.task([self.fan_out()], pre_run=pre_run,
+                                 **periods)
+                sched = self.make_sched([task])
+                self.assertEqual(sched.tick(), "orphans")  # T0: completed
+
+                def interrupt_mid_child():
+                    sched.request_stop()
+                    return ("interrupted", "part-out", "part-err")
+
+                self.runner.script["pkg-b"] = interrupt_mid_child
+                self.set_at(T0 + 3600)  # the next cycle, due on time
+                self.assertEqual(sched.tick(), "orphans")
+                on_disk = read_state_file(self.store)["tasks"]["orphans"]
+                self.assertEqual(
+                    [cycle["status"] for cycle in on_disk["cycles"]],
+                    ["completed", "interrupted"])
+                self.assertEqual((on_disk["last_start"],
+                                  on_disk["last_completion"],
+                                  on_disk["last_status"],
+                                  on_disk["consecutive_failures"]),
+                                 (T0_TEXT, T0_TEXT, "interrupted", 0))
+                self.assertIsNone(sched.tick())
+
+                del self.runner.script["pkg-b"]
+                restarted = self.make_sched([task])
+                self.assertEqual(restarted.tick(), "orphans")
+                on_disk = read_state_file(self.store)["tasks"]["orphans"]
+                self.assertEqual(
+                    [cycle["status"] for cycle in on_disk["cycles"]],
+                    ["completed", "interrupted", "completed"])
+                self.assertEqual((on_disk["last_start"],
+                                  on_disk["last_completion"],
+                                  on_disk["last_status"],
+                                  on_disk["consecutive_failures"]),
+                                  (text(T0 + 3600), text(T0 + 3600),
+                                   "completed", 0))
+
+
+class InFlightNoteTest(SchedulerHarness):
+    """Every cycle notes itself in the state file before anything in
+    it runs and names each child as it starts, so a serve killed
+    mid-cycle leaves a trace its next start records ``interrupted``;
+    once the cycle is recorded, the note is gone."""
+
+    def on_disk_note(self) -> dict | None:
+        return read_state_file(self.store)["tasks"]["orphans"].get(
+            "in_flight")
+
+    def test_the_note_is_on_disk_before_pre_run_and_names_each_child(self):
+        sched = self.make_sched([self.fan_task()])
+        seen = []
+        real_run_snippet = scheduler_mod.run_snippet
+
+        def spy(source, variables, **kwargs):
+            seen.append(self.on_disk_note())
+            return real_run_snippet(source, variables, **kwargs)
+
+        self.runner.on_call = lambda: seen.append(self.on_disk_note())
+        with patch.object(scheduler_mod, "run_snippet", side_effect=spy):
+            self.assertEqual(sched.tick(), "orphans")
+        self.assertEqual(seen, [
+            {"started_at": T0_TEXT, "step": None, "item": None},
+            {"started_at": T0_TEXT, "step": 1, "item": "pkg-a"},
+            {"started_at": T0_TEXT, "step": 1, "item": "pkg-b"},
+        ])
+        on_disk = read_state_file(self.store)["tasks"]["orphans"]
+        self.assertNotIn("in_flight", on_disk)
+        self.assertEqual([saved["status"] for saved in on_disk["cycles"]],
+                         ["completed"])
+
+    def test_a_serve_killed_at_a_child_leaves_a_note_its_next_start_records(
+            self):
+        class Killed(Exception):
+            """The serve process dies: nothing after this point runs."""
+
+        pre_run = compile_snippet('pkgs = ["pkg-b", "pkg-c"]\n', PRE_RUN)
+        task = self.task([self.investigate("pkg-a"), self.fan_out(index=2)],
+                         pre_run=pre_run, every_s=60)
+        sched = self.make_sched([task])
+
+        def die_before_the_second_child():
+            if len(self.runner.calls) == 2:
+                raise Killed
+
+        self.runner.on_call = die_before_the_second_child
+        with self.assertRaises(Killed):
+            sched.tick()
+        on_disk = read_state_file(self.store)["tasks"]["orphans"]
+        self.assertEqual(on_disk["in_flight"],
+                         {"started_at": T0_TEXT, "step": 2, "item": "pkg-b"})
+        self.assertEqual((on_disk["cycles"], on_disk["last_status"]),
+                         ([], None))
+
+        self.set_at(T0 + 90)  # the restart
+        state = load_state(self.store, ["orphans"])
+        self.assertEqual(reconcile_in_flight(state, [task], T0 + 90),
+                         ["orphans"])
+        self.assertEqual(state.snapshot()["tasks"]["orphans"]["cycles"], [{
+            "started_at": T0_TEXT,
+            "finished_at": text(T0 + 90),
+            "duration_s": None,
+            "status": "interrupted",
+            "error": f"{PATH}: serve was killed while this cycle ran "
+                     f"(step 2, item 'pkg-b'); recorded interrupted at "
+                     f"{text(T0 + 90)}",
+            "children": [],
+            "tail": None,
+        }])
+        self.runner.on_call = None
+        self.assertEqual(self.make_sched([task]).tick(), "orphans")
+        on_disk = read_state_file(self.store)["tasks"]["orphans"]
+        self.assertEqual([saved["status"] for saved in on_disk["cycles"]],
+                         ["interrupted", "completed"])
+        self.assertNotIn("in_flight", on_disk)
 
 
 class SerialExecutionTest(SchedulerHarness):

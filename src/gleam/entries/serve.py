@@ -6,19 +6,32 @@
 
 Run the task files named with --task (YAML, one task each, authored
 per docs/serve.md) and serve a read-only HTML panel of the evidence
-store at http://127.0.0.1:8090. A task is a clock-aligned period
-(`every`), an optional Starlark `pre-run` snippet, a `run` list of
-steps (each one module with its flags as parameters, plus an
+store at http://127.0.0.1:8090. A task is one period field (`every`
+or `interval`), an optional Starlark `pre-run` snippet, a `run` list
+of steps (each one module with its flags as parameters, plus an
 optional `post-run` snippet), and variables that persist across
 cycles. The command stays in the foreground; stop it with Ctrl-C
 (SIGINT) or SIGTERM, or from another terminal with `gleam serve
 --stop`.
 
 Scheduling semantics:
-  - `every` is aligned to clock boundaries (`1h` = each full hour);
-  - the next run is the first boundary after a cycle finishes, so a
-    cycle is never overlapped and a failed one is not retried early;
-  - missed time after downtime catches up (overdue tasks run first);
+  - a task file sets exactly one period field, `every` or
+    `interval` (both, or neither, is a usage error: exit 2);
+  - `every` counts from the previous cycle's start: a fixed cadence,
+    however long each cycle took; `interval` is the pause after the
+    previous cycle's finish; the panel labels them `every 1h` /
+    `interval 90m`;
+  - a never-run task is due at start; a failed cycle keeps the beat:
+    it consumes its slot, counts into consecutive_failures and is
+    not retried early;
+  - a cycle cut short by a stop, or left in flight by a serve killed
+    mid-cycle (kill -9, a power loss), is recorded as `interrupted`
+    and consumes no slot: the task is due at once on restart. A
+    killed cycle is recorded by the next start; its children, which
+    the kill orphaned, may still be running until they end on their
+    own or the operator ends them;
+  - missed time after downtime catches up (overdue tasks run
+    first);
   - at most one task subprocess runs at any instant, and every child
     is killed after --kill-after.
 
@@ -50,8 +63,10 @@ tmux, systemd; see docs/serve.md).
 
 Output and exit codes: run mode prints its Result when it stops (a
 clean stop is status ok). Usage, task-file, and state validation
-errors exit 2 with a stderr diagnostic and no Result; a bind failure
-exits 1; a second Ctrl-C/SIGTERM during shutdown exits 130/143.
+errors exit 2 with a stderr diagnostic and no Result, and so does a
+store whose pid file names a live serve (one scheduler per store);
+a bind failure exits 1; a second Ctrl-C/SIGTERM during shutdown
+exits 130/143.
 
 Storage: writes only flat store-root scheduler files (the pid file
 `gleam-sigma.pid` and the history and variables file
@@ -72,12 +87,15 @@ Examples:
 # serve, returning the serve-stopped Result at shutdown); the
 # --stop/--status actions print plain text and return exit codes, so
 # they are handled by main() before run() and run() rejects action
-# flags with a usage error. Shutdown ladder: first SIGINT/SIGTERM
-# stops the HTTP server, requests the scheduler stop (an in-flight
-# child is brought down the scheduler's SIGTERM/grace/SIGKILL
-# ladder), joins both threads bounded, saves state, removes the pid
-# file, emits the Result; a SECOND signal SIGKILLs the in-flight
-# child's group immediately and hard-exits 130 (INT) / 143 (TERM) —
+# flags with a usage error. Start path: refuse a store a live serve
+# already owns (its pid file) BEFORE recording the cycles a killed
+# serve left in flight (state.reconcile_in_flight), or the live
+# serve's running cycle reads as a killed one. Shutdown ladder:
+# first SIGINT/SIGTERM stops the HTTP server, requests the scheduler stop
+# (an in-flight child is brought down the scheduler's SIGTERM/grace/SIGKILL
+# ladder), joins both threads bounded, saves state, removes the pid file,
+# emits the Result; a SECOND signal SIGKILLs the in-flight child's group
+# immediately and hard-exits 130 (INT) / 143 (TERM) —
 # the one place gleam installs handlers (tests/test_faults.py
 # allowlists exactly this module). The in-flight child's pid is
 # observed through run_child's spawn_hook (a wrapper runner injects
@@ -113,7 +131,7 @@ from gleam.core.serve.scheduler import (
     run_child,
     sigkill_group,
 )
-from gleam.core.serve.state import load_state
+from gleam.core.serve.state import load_state, reconcile_in_flight
 from gleam.core.verbose import dump_diagnostics, make_verbose
 from gleam.entries._human import problem_lines
 
@@ -283,14 +301,23 @@ def _execute(config: BoundConfig,
              verbose: Callable[[str], None]) -> Result:
     """The foreground serve: load, bind, run, and shut down
     gracefully (S6). Returns the serve-stopped Result; usage-class
-    failures raise before any thread starts, and a bind failure
-    raises :class:`_BindFailure` (no Result is possible)."""
+    failures raise before any thread starts, a store a live serve
+    already owns is refused, and a bind failure raises
+    :class:`_BindFailure` (no Result is possible)."""
     store = config.store
     started = time.time()
     kill_after_s = parse_duration(config.kill_after,
                                   where="flag --kill-after", minimum_s=1)
     tasks = load_tasks(config.task)
     state = load_state(store, [task.name for task in tasks])
+    pid, _, _ = _discover(store)
+    if pid is not None:
+        raise UsageError(
+            f"serve: store {store} is already served by pid {pid}; "
+            "stop it first (gleam serve --stop)")
+    for name in reconcile_in_flight(state, tasks, started):
+        verbose(f"task {name}: a cycle a killed serve left in flight "
+                "recorded interrupted")
     verbose(f"tasks: {len(tasks)} loaded; kill-after {kill_after_s}s")
     try:
         server = make_panel_server(store, tasks, state,

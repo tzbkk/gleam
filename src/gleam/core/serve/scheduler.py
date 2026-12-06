@@ -14,9 +14,22 @@ exit 0 fails the step unless its ``post-run`` calls
 the step goes on and the output tail of a failed cycle skips it. An
 interrupted child is never tolerated and stops the cycle at once.
 
-Due times sit on the ``every_s`` grid of the Unix epoch strictly after
-``last_completion`` (:func:`gleam.core.serve.duration.next_due_epoch`);
-a never-run task is due at the scheduler's start. Among due tasks the
+A cycle a stop cuts short is recorded ``interrupted``: it lands in the
+history and in ``last_status`` but consumes no slot (a failure
+does), so the task is due at once after a restart. The same goes for
+a cycle a killed serve (SIGKILL, a power loss) left in flight: every
+cycle notes itself in the state file before anything in it runs and
+names each child as it starts, the note goes when the cycle is
+recorded, and the next start records a leftover one ``interrupted``
+(:func:`gleam.core.serve.state.reconcile_in_flight`). The kill
+orphans the cycle's children (each child runs in its own session):
+they may outlive the serve until they end on their own or the
+operator ends them; no start ever kills them.
+
+A due time is one period after the task's anchor
+(:func:`gleam.core.serve.duration.next_due_epoch`): ``every_s`` after
+the previous cycle's start, ``interval_s`` after its finish; a
+never-run task is due at the scheduler's start. Among due tasks the
 most-overdue one runs first, ties in task order. Every timestamp
 derives from the injectable ``clock``. Only signal constants are used:
 no handler is ever installed.
@@ -266,13 +279,18 @@ class Scheduler:
 
     def _next_due(self, task: TaskSpec) -> float:
         entry = self.state.snapshot()["tasks"].get(task.name)
-        return next_due_epoch(
-            entry["last_completion"] if entry else None,
-            task.every_s, self._start)
+        if task.interval_s is not None:
+            anchor, period_s = "last_completion", task.interval_s
+        else:
+            anchor, period_s = "last_start", task.every_s
+        return next_due_epoch(entry[anchor] if entry else None, period_s,
+                              self._start)
 
     def run_cycle(self, task: TaskSpec) -> dict:
         """Run one cycle of ``task`` serially, record it, save."""
         started = self.clock()
+        self.state.mark_in_flight(task.name, _utc_string(started))
+        self.state.save()
         children: list[dict] = []
         outputs: list[str] = []
         variables = dict(self.state.task(task.name).variables)
@@ -291,11 +309,13 @@ class Scheduler:
             error = self._run_steps(task, variables, declared, children,
                                     outputs)
         finished = self.clock()
+        interrupted = error is not None and self._stop_event.is_set()
         cycle = {
             "started_at": _utc_string(started),
             "finished_at": _utc_string(finished),
             "duration_s": round(finished - started, 3),
-            "status": "failed" if error is not None else "completed",
+            "status": ("interrupted" if interrupted
+                       else "failed" if error is not None else "completed"),
             "error": error,
             "children": children,
             "tail": (_first_failed_tail(children, outputs)
@@ -351,6 +371,8 @@ class Scheduler:
                 return error or f"{stopped} {step.module} {item!r}"
             argv = render_argv(step, run_values, store=self.store,
                                task=task.name, step_index=index, item=item)
+            self.state.advance_in_flight(task.name, index, item)
+            self.state.save()
             child, output, envelope = self._spawn(step, index, item, argv)
             children.append(child)
             outputs.append(output)

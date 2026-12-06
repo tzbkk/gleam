@@ -68,11 +68,17 @@ class StepSpec:
 
 @dataclass(frozen=True)
 class TaskSpec:
-    """One task file: period, ``pre-run`` and steps in file order."""
+    """One task file: period, ``pre-run`` and steps in file order.
+
+    Exactly one period field is set. ``every_s`` is the cadence counted
+    from the previous cycle's start; ``interval_s`` is the gap kept
+    after the previous cycle's finish.
+    """
 
     name: str
     path: str
-    every_s: int
+    every_s: int | None
+    interval_s: int | None
     enabled: bool
     pre_run: Snippet | None
     steps: tuple[StepSpec, ...]

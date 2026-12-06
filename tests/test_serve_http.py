@@ -7,7 +7,7 @@ runs and a fixed version-2 snapshot stand-in; the client is urllib
 (plus http.client where redirect/SSE semantics need raw access).
 Covers the route happy paths, the U5 IA (Runs landing at ``/``,
 tasks at ``/tasks``, the legacy ``/runs`` 301), the andon strip on
-every page kind, the Tasks dashboard cards (aligned next-due rule),
+every page kind, the Tasks dashboard cards (anchored next-due rule),
 the task page's definition / variables / history blocks and
 package sections, the SSE stream
 (content-type, hello/status/run/log frames, disconnect), the run
@@ -63,14 +63,16 @@ def make_step(module: str, params: dict | None = None,
 
 
 def make_task(name: str = "daily", enabled: bool = True,
-              every_s: int = 3600, pre_run=None, steps=None,
+              every_s: int | None = 3600, interval_s: int | None = None,
+              pre_run=None, steps=None,
               params: dict | None = None) -> TaskSpec:
     """A hand-built TaskSpec over one investigate step built from
     ``params`` (or ``steps``)."""
     if steps is None:
         steps = (make_step("investigate", params or INVESTIGATE),)
     return TaskSpec(name=name, path=f"tasks/{name}.yml", every_s=every_s,
-                    enabled=enabled, pre_run=pre_run, steps=tuple(steps))
+                    interval_s=interval_s, enabled=enabled, pre_run=pre_run,
+                    steps=tuple(steps))
 
 
 class SnapshotState:
@@ -86,9 +88,13 @@ class SnapshotState:
 def task_entry(last_completion: str | None = None,
                last_status: str | None = None, failures: int = 0,
                variables: dict | None = None,
-               cycles: list | None = None) -> dict:
-    """One task's snapshot entry (the fixed v2 shape)."""
-    return {"last_completion": last_completion,
+               cycles: list | None = None,
+               started: str | None = None) -> dict:
+    """One task's snapshot entry (the fixed v2 shape): its last cycle
+    finished at ``last_completion`` and started at ``started``, the
+    same instant unless both are given."""
+    return {"last_start": last_completion if started is None else started,
+            "last_completion": last_completion,
             "last_status": last_status,
             "consecutive_failures": failures,
             "variables": dict(variables or {}),
@@ -444,31 +450,32 @@ class DashboardTest(PanelCase):
         self.assertIn("⚪ never-run · on · every 1h · due now · "
                       "fails 0", body.decode("utf-8"))
 
-    def test_next_due_follows_the_aligned_rule(self):
-        """A 14:37:21Z completion with every 1h is due at 15:00:00Z,
-        not at completion + 1h."""
-        completion = "2030-01-01T14:37:21Z"
-        state = SnapshotState({"aligned": task_entry(
-            last_completion=completion, last_status="completed",
-            cycles=[cycle(finished=completion)])})
-        self.start_panel(tasks=(make_task("aligned"),), state=state)
+    def test_next_due_follows_the_anchor_rule(self):
+        """A cycle started at 14:37:21Z with every 1h is due at
+        15:37:21Z (start + 1h), not on the hour and not at finish + 1h."""
+        started, finished = "2030-01-01T14:37:21Z", "2030-01-01T14:40:00Z"
+        state = SnapshotState({"anchored": task_entry(
+            last_completion=finished, last_status="completed",
+            started=started,
+            cycles=[cycle(started=started, finished=finished)])})
+        self.start_panel(tasks=(make_task("anchored"),), state=state)
         code, _, body, _ = self.fetch("/tasks")
         self.assertEqual(code, 200)
         text = self.assert_html_page(body, "tasks", tab="tasks")
         self.assertIn("<p>🟢 completed · on · every 1h · "
-                      "2030-01-01T15:00:00Z · fails 0</p>", text)
+                      "2030-01-01T15:37:21Z · fails 0</p>", text)
 
     def test_next_fragment_overdue_and_due_now(self):
-        """Renderer level under a fixed clock: the aligned boundary
+        """Renderer level under a fixed clock: the anchored due time
         reads ``overdue Xs`` once passed, the absolute time before,
         and ``due now`` for a never-run task."""
-        completion = "2026-01-02T14:37:21Z"
-        entry = task_entry(last_completion=completion,
+        started = "2026-01-02T14:37:21Z"
+        entry = task_entry(last_completion=started,
                            last_status="completed",
-                           cycles=[cycle(finished=completion)])
-        due = next_due_epoch(completion, 3600, live.START)
+                           cycles=[cycle(finished=started)])
+        due = next_due_epoch(started, 3600, live.START)
         snapshot = {"version": 2, "tasks": {"daily": entry}}
-        late = datetime(2026, 1, 2, 15, 0, 30, tzinfo=timezone.utc)
+        late = datetime(2026, 1, 2, 15, 37, 51, tzinfo=timezone.utc)
         text = render.render_dashboard(
             (make_task("daily"),), snapshot, {"next_due": {"daily": due}},
             "runs", late)
@@ -479,7 +486,7 @@ class DashboardTest(PanelCase):
             (make_task("daily"),), snapshot, {"next_due": {"daily": due}},
             "runs", early)
         self.assertIn("<p>🟢 completed · on · every 1h · "
-                      "2026-01-02T15:00:00Z · fails 0</p>", text)
+                      "2026-01-02T15:37:21Z · fails 0</p>", text)
         text = render.render_dashboard(
             (make_task("daily"),), {"version": 2, "tasks": {}},
             {"next_due": {"daily": None}}, "runs", late)
@@ -1656,27 +1663,32 @@ class StoreWatchTest(unittest.TestCase):
         self.assertEqual(payload["runs"], 2)
         self.assertEqual(payload["running"], 0)
 
-    def test_status_payload_next_due_is_aligned(self):
-        """``next_due`` lists the enabled tasks only: a run task at
-        its aligned boundary, a never-run task as null (due)."""
-        completion = "2026-01-02T14:37:21Z"
-        state = SnapshotState({
-            "daily": task_entry(last_completion=completion,
-                                last_status="completed",
-                                cycles=[cycle(finished=completion)]),
-            "off": task_entry(),
-        })
-        tasks = (make_task("daily"), make_task("off", enabled=False),
+    def test_status_payload_next_due_follows_the_anchor_rule(self):
+        """``next_due`` lists the enabled tasks only: an every task one
+        period after its last start, an interval task one period after
+        its last finish, a never-run task as null (due)."""
+        started, finished = "2026-01-02T14:00:00Z", "2026-01-02T14:37:21Z"
+        ran = task_entry(last_completion=finished, last_status="completed",
+                         started=started,
+                         cycles=[cycle(started=started, finished=finished)])
+        state = SnapshotState({"daily": ran, "gap": ran,
+                               "off": task_entry()})
+        tasks = (make_task("daily"),
+                 make_task("gap", every_s=None, interval_s=3600),
+                 make_task("off", enabled=False),
                  make_task("fresh"))
         payload = live.status_payload(self.store, tasks, state, self.now)
         due = payload["next_due"]
-        self.assertEqual(set(due), {"daily", "fresh"})
+        self.assertEqual(set(due), {"daily", "gap", "fresh"})
         self.assertEqual(due["daily"], datetime(
             2026, 1, 2, 15, 0, 0, tzinfo=timezone.utc).timestamp())
-        self.assertEqual(due["daily"],
-                         next_due_epoch(completion, 3600, live.START))
+        self.assertEqual(due["gap"], datetime(
+            2026, 1, 2, 15, 37, 21, tzinfo=timezone.utc).timestamp())
+        self.assertEqual((due["daily"], due["gap"]),
+                         (next_due_epoch(started, 3600, live.START),
+                          next_due_epoch(finished, 3600, live.START)))
         self.assertIsNone(due["fresh"])
-        # the never-run task is due; daily is not yet at 03:04:05Z
+        # the never-run task is due; daily and gap are not yet at 03:04:05Z
         self.assertEqual(payload["queued"], 1)
 
     def test_parse_run_id_shape(self):

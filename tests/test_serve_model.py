@@ -330,10 +330,11 @@ class SpecShapeTest(unittest.TestCase):
         post_run = compile_snippet("seen = seen + [item]\n", WHERE)
         first = StepSpec("investigate", {"package": "wizznic"}, post_run,
                          WHERE)
-        task = TaskSpec("orphans", "tasks/orphans.yml", 3600, True, pre_run,
-                        (first,))
-        self.assertEqual((task.name, task.every_s, task.enabled),
-                         ("orphans", 3600, True))
+        task = TaskSpec("orphans", "tasks/orphans.yml", 3600, None, True,
+                        pre_run, (first,))
+        self.assertEqual(
+            (task.name, task.every_s, task.interval_s, task.enabled),
+            ("orphans", 3600, None, True))
         self.assertIs(task.pre_run, pre_run)
         self.assertIs(task.steps[0].post_run, post_run)
         with self.assertRaises(AttributeError):

@@ -1,11 +1,13 @@
-"""serve durations: ``<number><unit>`` parsing and aligned due times.
+"""serve durations: ``<number><unit>`` parsing and anchored due times.
 
 A serve duration is a number followed by exactly one unit among ``s``,
 ``m``, ``h``, ``d``, ``w`` (no spaces), parsed by ``pytimeparse`` and
 required to be a whole number of seconds. :func:`parse_duration` turns
 one into seconds or raises ``UsageError``;
-:func:`next_due_epoch` places each due time on the Unix-epoch grid of
-``every_s`` multiples, strictly after the last completion.
+:func:`next_due_epoch` places a due time exactly one period after its
+anchor, never on a clock grid: an ``every`` task is anchored at the
+previous cycle's start, an ``interval`` task at its finish (the caller
+chooses the anchor), and a never-run task is due at the start.
 """
 
 from __future__ import annotations
@@ -43,11 +45,9 @@ def parse_duration(text: Any, *, where: str, minimum_s: int) -> int:
     )
 
 
-def next_due_epoch(
-    last_completion: str | None, every_s: int, start: float
-) -> float:
-    """Epoch of the first ``every_s`` boundary strictly after the last run."""
-    if last_completion is None:
+def next_due_epoch(anchor: str | None, period_s: int, start: float) -> float:
+    """Epoch of ``anchor`` + ``period_s``; ``start`` for a never-run task."""
+    if anchor is None:
         return start
-    last = calendar.timegm(time.strptime(last_completion, _COMPLETION_FORMAT))
-    return float((last // every_s + 1) * every_s)
+    last = calendar.timegm(time.strptime(anchor, _COMPLETION_FORMAT))
+    return float(last + period_s)

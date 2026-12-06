@@ -2,7 +2,7 @@
 
 The panel's live-update engine. ``status_payload``/``scan_running``
 build the andon strip payload (running / failed-today / queued /
-freshness, plus each enabled task's aligned next due epoch) from the
+freshness, plus each enabled task's anchored next due epoch) from the
 store plus the task specs and state;
 ``run_job`` derives the GitHub-Actions-style round list and log
 lines for a run page; :class:`StoreWatch` turns a store into a
@@ -328,8 +328,12 @@ def _next_due(tasks: Iterable[TaskSpec],
         if not task.enabled:
             continue
         entry = state_tasks.get(task.name)
-        last = entry["last_completion"] if entry else None
-        due[task.name] = (next_due_epoch(last, task.every_s, START)
+        if task.interval_s is not None:
+            anchor, period_s = "last_completion", task.interval_s
+        else:
+            anchor, period_s = "last_start", task.every_s
+        last = entry[anchor] if entry else None
+        due[task.name] = (next_due_epoch(last, period_s, START)
                           if last is not None else None)
     return due
 

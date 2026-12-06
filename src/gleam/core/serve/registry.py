@@ -33,7 +33,7 @@ __all__ = ["StepSpec", "TaskSpec", "load_tasks"]
 _TASK_EXTENSIONS = (".yml", ".yaml")
 _NAME = "[a-z0-9][a-z0-9-]{0,63}"
 _NAME_PATTERN = re.compile(_NAME)
-_TASK_FIELDS = frozenset({"every", "enabled", "pre-run", "run"})
+_TASK_FIELDS = frozenset({"every", "interval", "enabled", "pre-run", "run"})
 _STEP_FIELDS = frozenset({"post-run"})
 
 
@@ -113,9 +113,27 @@ def _build_task(document: Any, path: str, name: str) -> TaskSpec:
             f"got {type(document).__name__}"
         )
     _refuse_unknown(document, _TASK_FIELDS, path)
-    every_s = parse_duration(
-        document.get("every"), where=f"{path}: every", minimum_s=MIN_EVERY_S
-    )
+    has_every = "every" in document
+    has_interval = "interval" in document
+    if has_every and has_interval:
+        raise UsageError(
+            f"{path}: give exactly one of every and interval, got both"
+        )
+    if not has_every and not has_interval:
+        raise UsageError(
+            f"{path}: give exactly one of every and interval, got neither"
+        )
+    every_s = None
+    interval_s = None
+    if has_every:
+        every_s = parse_duration(
+            document["every"], where=f"{path}: every", minimum_s=MIN_EVERY_S
+        )
+    else:
+        interval_s = parse_duration(
+            document["interval"], where=f"{path}: interval",
+            minimum_s=MIN_EVERY_S,
+        )
     enabled = document.get("enabled", True)
     if not isinstance(enabled, bool):
         raise UsageError(f"{path}: enabled must be a boolean, got {enabled!r}")
@@ -136,6 +154,7 @@ def _build_task(document: Any, path: str, name: str) -> TaskSpec:
         name=name,
         path=path,
         every_s=every_s,
+        interval_s=interval_s,
         enabled=enabled,
         pre_run=pre_run,
         steps=steps,

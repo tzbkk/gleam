@@ -1,6 +1,6 @@
 # Serve: declarative scheduler + read-only panel
 
-`gleam serve` is a single-process daemon that (1) loads the task files named with `--task`, (2) runs each task's steps on a clock-aligned period via child processes (`python -m gleam ...`), one task at a time, most-overdue-first, and (3) serves `gleam sigma`, a read-only HTTP panel of the evidence store. It stays in the foreground; lifecycle is signals plus `--stop`/`--status` action flags backed by a pid file.
+`gleam serve` is a single-process daemon that (1) loads the task files named with `--task`, (2) runs each task's steps on a fixed period (`every` or `interval`) via child processes (`python -m gleam ...`), one task at a time, most-overdue-first, and (3) serves `gleam sigma`, a read-only HTTP panel of the evidence store. It stays in the foreground; lifecycle is signals plus `--stop`/`--status` action flags backed by a pid file.
 
 ## The command
 
@@ -18,13 +18,13 @@ python -m gleam serve --status --store runs
 python -m gleam serve --stop --store runs
 ```
 
-A duration is a number followed by one unit among `s`, `m`, `h`, `d`, `w`: `90m`, `1h`, `2d`. `every` must be at least 60 s.
+A duration is a number followed by one unit among `s`, `m`, `h`, `d`, `w`: `90m`, `1h`, `2d`. A period, `every` or `interval`, must be at least 60 s.
 
 ## Task files
 
 The top-level keys of a task file:
 
-- `every`: required, a duration (at least 60 s). The task runs once per period, aligned to clock boundaries (see Scheduling semantics).
+- `every` or `interval`: required, exactly one of the two (both or neither is a usage error), a duration (at least 60 s). `every` is a fixed cadence counted from the previous cycle's start. `interval` is the pause after a cycle, counted from its finish: `interval: 90m` starts the next cycle 90 minutes after the last one finished, and the panel labels the task `interval 90m` (see Scheduling semantics).
 - `enabled`: optional boolean, default `true`. A disabled task is shown on the panel but never scheduled; enable or disable a task by editing its file (there is no UI write, ever).
 - `pre-run`: optional Starlark statements that open every cycle (see Variables and snippets).
 - `run`: required, a non-empty list of steps.
@@ -59,7 +59,7 @@ Snippets read variables as read-only values. Change one by assigning a new value
 
 `now()` returns the scheduler clock's current time as integer Unix seconds, truncated rather than rounded. It is available in every snippet: `pre-run`, a `!starlark` parameter expression and `post-run`. Each call reads the clock again.
 
-`tolerate(reason)` exists only in the `post-run` of a child that failed (did not exit 0) and was not interrupted. It says that this failure is expected: the child no longer fails the step, so the cycle goes on, and the child's row in the cycle history carries the reason as text. The reason must be a non-blank string (an empty or whitespace-only reason is refused and fails the snippet) and is recorded verbatim; a snippet calls `tolerate()` at most once. Everywhere else — `pre-run`, a parameter expression, and the `post-run` of a child that exited 0 — the name is undefined, so a call there fails the snippet with `name 'tolerate' is not defined`. A tolerance counts only when the whole `post-run` succeeds: when a later statement fails, the child stays failed, the variables stay unchanged and the row carries no reason. An `interrupted` child is never tolerated (serve is stopping): its cycle is recorded as failed exactly as without the call.
+`tolerate(reason)` exists only in the `post-run` of a child that failed (did not exit 0) and was not interrupted. It says that this failure is expected: the child no longer fails the step, so the cycle goes on, and the child's row in the cycle history carries the reason as text. The reason must be a non-blank string (an empty or whitespace-only reason is refused and fails the snippet) and is recorded verbatim; a snippet calls `tolerate()` at most once. Everywhere else — `pre-run`, a parameter expression, and the `post-run` of a child that exited 0 — the name is undefined, so a call there fails the snippet with `name 'tolerate' is not defined`. A tolerance counts only when the whole `post-run` succeeds: when a later statement fails, the child stays failed, the variables stay unchanged and the row carries no reason. An `interrupted` child is never tolerated (serve is stopping): its cycle is recorded as `interrupted`, exactly as without the call.
 
 The Starlark dialect: no `while`, no recursion, no `**`, no f-strings (use `%`), no `set()` over strings (use lists and `in`), no function definitions at the top level. Loop variables of a `for` are not variables. `print()` goes to serve's stderr. Each snippet is limited to 1,000,000 steps and 16 MiB; reaching a limit is a snippet failure.
 
@@ -128,16 +128,20 @@ A statement keeps at most `max_rows` rows (1000 by default). The child exits 1 w
 - Each child is killed after `--kill-after`.
 - A child fails when it does not exit 0 (timeout, kill, crash). A child that exits 0 without a Result is `crashed`, not failed: it does not fail the step and needs no tolerance. A step fails when a parameter fails to evaluate, two parameters expand, a child fails and its `post-run` does not tolerate it, or its `post-run` fails.
 - A failed cycle reports the first failed child that was not tolerated, and the output tail on the panel comes from that same child; a cycle whose only failures were tolerated is completed and has no tail.
-- When a step fails, later steps do not run and the cycle is recorded as failed. Variables already changed are not rolled back. If `pre-run` fails, the cycle fails and nothing runs. A cycle is completed only when every step succeeded.
+- When a step fails, later steps do not run and the cycle is recorded as failed (as `interrupted` when serve is stopping). Variables already changed are not rolled back. If `pre-run` fails, the cycle fails and nothing runs. A cycle is completed only when every step succeeded.
 
 ## Scheduling semantics
 
-- `every` is aligned to clock boundaries: a task with `every: 1h` runs at each full hour.
-- A cycle still running at a boundary is not overlapped. The next run is the first boundary after it finishes, whether the cycle completed or failed, so a failed cycle is never retried early.
-- A never-run task runs at serve start.
+- A task file sets exactly one period field, `every` or `interval`; giving both or neither is a usage error (exit 2, nothing runs).
+- `every` is a fixed cadence counted from the previous cycle's start: the next cycle is due one period after the previous one started, however long it took. A cycle that outlasts its period leaves the task due at once; cycles never overlap because tasks run one at a time. `every: 1h` runs one cycle per hour from the moment the task first started.
+- `interval` is the pause between cycles, counted from the previous cycle's finish: the next cycle is due one interval after the previous one finished, however long it took. `interval: 90m` starts the next cycle 90 minutes after the last one finished.
+- A never-run task is due at serve start.
+- A failed cycle keeps the beat. It consumes its slot like a completed one (the anchors move to its own start and finish), counts into `consecutive_failures` (a completed cycle resets it), and is never retried early.
+- A cycle cut short by a stop is recorded as `interrupted`. It consumes no slot: it moves no anchor and does not count, so the task is due at once on restart, and a task whose only cycle was interrupted shows `interrupted` on the panel, never `never-run`. The same holds for a cycle a serve killed mid-cycle (`kill -9`, a power loss) left in flight: every cycle is noted in the state file before anything in it runs, and the next start records such a leftover cycle as `interrupted`, without a duration because its real end is unknown. After a hard kill the cycle's children may still be running, orphaned, until they end on their own or the operator ends them.
 - Tasks run one at a time, most-overdue first, so overdue tasks catch up after downtime.
+- The panel labels the period as the task file set it: `every 1h`, `interval 90m`, and `every 1m` for `every: 60s` (whole days, then whole hours, then whole minutes, else seconds).
 
-The scheduler keeps its history in `<store>/gleam-sigma.state.json` (machine-owned: per task the last completion, consecutive failures, the variables, and the last 50 cycles with each child's outcome and, on failed cycles, the error that stopped the cycle). If that file is ever corrupt, serve refuses to start and says so; deleting it resets the history and the variables (tasks simply look never-run).
+The scheduler keeps its history in `<store>/gleam-sigma.state.json` (machine-owned: per task `last_start` and `last_completion`, the start and finish of its last completed or failed cycle; `last_status`, the status of its last cycle (`completed`, `failed` or `interrupted`; null until the first); `consecutive_failures`; the `variables`; and the last 50 `cycles` with each child's outcome and, on failed and interrupted cycles, the error that stopped the cycle; while a cycle runs, `in_flight`, when it began and which child it is on, which the next start turns into an `interrupted` cycle if the serve was killed before recording it). A file written by an older gleam, without `last_start`, loads with every task due at start (each runs once). If that file is ever corrupt, serve refuses to start and says so; deleting it resets the history and the variables (tasks simply look never-run).
 
 ## The HTTP panel
 
@@ -146,8 +150,8 @@ The panel (`gleam sigma`; the command that serves it stays `gleam serve`) is rea
 | Route | What it shows |
 |---|---|
 | `GET /` | Runs landing: a pinned `running now` section for in-flight runs (live), then every run in the store, newest first, with the package name per row, capped at 200. |
-| `GET /tasks` | Tasks: one section per task (status, on/off, `every`, next due / overdue, consecutive failures). |
-| `GET /tasks/{name}` | The task page: its definition (`every`, `enabled`, and the steps with their parameters and snippets), its current variables, its cycle history (one row per child: step, module, item, run link, exit code, status, the reason when its `post-run` tolerated the child, and the error that stopped a failed cycle), and its package sections with run counts. |
+| `GET /tasks` | Tasks: one section per task (status, on/off, the period as `every 1h` or `interval 90m`, next due / overdue, consecutive failures). |
+| `GET /tasks/{name}` | The task page: its definition (`every` or `interval`, `enabled`, and the steps with their parameters and snippets), its current variables, its cycle history (one row per child: step, module, item, run link, exit code, status, the reason when its `post-run` tolerated the child, and the error that stopped a failed or interrupted cycle), and its package sections with run counts. |
 | `GET /tasks/{name}/{package}` | All runs of that package in the store — manual runs included; the `origin` line distinguishes scheduled (`serve/<task>/<step>[/<item>]`) from manual. |
 | `GET /packages` | Packages: every package found in the store, sorted by name, each with its run count and last run (time + status). |
 | `GET /packages/{package}` | All runs of one package across every origin (manual + scheduled mixed), newest first, capped at 200. |
@@ -166,10 +170,10 @@ Motion discipline: the only animation is a single pulse rhythm on non-terminal s
 
 ## Lifecycle, exit codes
 
-`gleam serve` runs in the foreground. The first `SIGINT` (Ctrl-C) or `SIGTERM` walks the graceful ladder: stop the HTTP server, bring an in-flight child down its own SIGTERM → grace → SIGKILL ladder, record the interrupted cycle, save state, remove the pid file, print the shutdown Result, exit 0. A **second** signal during shutdown skips the waiting: it SIGKILLs the in-flight child immediately and exits 130 (SIGINT) / 143 (SIGTERM).
+`gleam serve` runs in the foreground. The first `SIGINT` (Ctrl-C) or `SIGTERM` walks the graceful ladder: stop the HTTP server, bring an in-flight child down its own SIGTERM → grace → SIGKILL ladder, record the cycle as `interrupted` (it consumes no slot, so the task is due at once on restart), save state, remove the pid file, print the shutdown Result, exit 0. A **second** signal during shutdown skips the waiting: it SIGKILLs the in-flight child immediately and exits 130 (SIGINT) / 143 (SIGTERM). A serve killed outright (`kill -9`, a power loss) records nothing itself: its in-flight cycle is recorded `interrupted` by the next `gleam serve` on that store, which also refuses to start (exit 2) while the store's pid file names a live serve; the killed cycle's children may outlive it until they end on their own or the operator ends them.
 
 - exit 0 — clean stop; the `serve-stopped` Result reports `bind`, `port`, `store`, `uptime_s`, `tasks_executed` (cycles run), `cycles_completed`, `http_requests`, and `child_forced_kill` (children ended by timeout or shutdown kills).
-- exit 2 — usage errors, or task-file/state validation failures (stderr diagnostic, no Result).
+- exit 2 — usage errors, task-file/state validation failures, or a store whose pid file names a live serve (stderr diagnostic, no Result).
 - exit 1 — the panel address could not be bound (one stderr line, no Result).
 - `--stop`: exit 0 when nothing was running (a missing, stale, garbage, or foreign pid file is a success no-op that also removes the file) or when the process exited within the wait window; exit 1 with a stderr escalation line if it survived.
 - `--status`: exit 0 running, 1 not running.

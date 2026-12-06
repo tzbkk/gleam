@@ -55,7 +55,8 @@ row per parameter — plain values as JSON text, a Starlark expression
 as ``!starlark <source>`` — and a ``post-run: yes|no`` row), the
 variables block (the snapshot's variables as sorted, indented JSON),
 the history <details> (each cycle ``status · started_at ·
-duration_s s``, its ``error``, one row per child ``step · module ·
+duration_s s`` with no duration segment when ``duration_s`` is null,
+its ``error``, one row per child ``step · module ·
 item · run · exit_code · status``, the failed cycle's output tail),
 then one package section per discovered package. The run page (U5)
 is a GitHub-Actions
@@ -1292,16 +1293,19 @@ def _child_row(child: Mapping[str, Any]) -> str:
 def _history_details(entry: Mapping[str, Any] | None) -> str | None:
     """The history <details> (latest-first), or None when the task has
     no cycles yet. Each cycle is ``status · started_at · duration_s
-    s``, its ``error`` <pre> when present, one row per child, and the
-    failed cycle's nested output-tail <details>."""
+    s`` (no duration segment when ``duration_s`` is null: a cycle a
+    killed serve never closed), its ``error`` <pre> when present, one
+    row per child, and the failed cycle's nested output-tail
+    <details>."""
     cycles = list(entry["cycles"]) if entry else []
     if not cycles:
         return None
     items = []
     for cycle in reversed(cycles):
         item = (f"<li>{status_pair(str(cycle['status']))}"
-                f" · {esc(cycle['started_at'])} · "
-                f"{esc(cycle['duration_s'])}s")
+                f" · {esc(cycle['started_at'])}")
+        if cycle["duration_s"] is not None:
+            item += f" · {esc(cycle['duration_s'])}s"
         error = cycle.get("error")
         if error:
             item += f'\n<pre class="rerr">{esc(error)}</pre>'

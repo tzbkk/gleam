@@ -390,7 +390,9 @@ class InterruptionTest(WnppHarness):
             self):
         """serve stops mid-investigation: the package gets no verdict
         (neither ledger names it, no attempt is charged), the cycle
-        fails at once, and after a restart it is first in ``todo``."""
+        stops at once, recorded ``interrupted`` with nothing charged
+        to the task either, and after a restart it is first in
+        ``todo``."""
         self.discover(row("knews", 700004, 2003), row("htdig", 700030, 2006),
                       row("nas", 700020, 2006))
 
@@ -400,7 +402,7 @@ class InterruptionTest(WnppHarness):
 
         self.runner.script["nas"] = interrupt
         cycle = self.run_cycle()
-        self.assertEqual(cycle["status"], "failed")
+        self.assertEqual(cycle["status"], "interrupted")
         self.assertEqual(
             cycle["error"],
             f"{self.investigate_step.where}: child investigate 'nas' "
@@ -413,6 +415,10 @@ class InterruptionTest(WnppHarness):
                          {"knews": {"bug": 700004, "at": NOW}})
         self.assertEqual(self.variables()["failed"], {})
         self.assertIsNone(self.sched.tick())
+        entry = self.on_disk()
+        self.assertEqual((entry["last_start"], entry["last_completion"],
+                          entry["last_status"], entry["consecutive_failures"]),
+                         (None, None, "interrupted", 0))
 
         del self.runner.script["nas"]
         self.sched = self.start()
@@ -423,6 +429,9 @@ class InterruptionTest(WnppHarness):
             "knews": {"bug": 700004, "at": NOW},
             "nas": {"bug": 700020, "at": NOW + HOUR},
             "htdig": {"bug": 700030, "at": NOW + HOUR}})
+        self.assertEqual(
+            [saved["status"] for saved in self.on_disk()["cycles"]],
+            ["interrupted", "completed"])
 
 
 class DiscoveryFailureTest(WnppHarness):

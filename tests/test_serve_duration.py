@@ -1,10 +1,9 @@
-"""serve durations: ``<number><unit>`` parsing and epoch-aligned due times.
+"""serve durations: ``<number><unit>`` parsing and anchored due times.
 
 ``parse_duration`` accepts exactly one number and one unit and
 rejects everything else with one exact UsageError;
 ``next_due_epoch`` is ``start`` for a never-run task and otherwise
-the first ``every_s`` multiple (counted from the Unix epoch)
-strictly after the last completion.
+the anchor plus one period (pure addition, never a clock grid).
 """
 
 from __future__ import annotations
@@ -78,30 +77,28 @@ class NextDueEpochTest(unittest.TestCase):
     def test_never_run_task_is_due_at_start(self):
         self.assertEqual(next_due_epoch(None, 3600, 1000.0), 1000.0)
 
-    def test_mid_hour_completion_is_due_on_the_next_hour(self):
-        # 14:37:21Z -> 15:00:00Z.
+    def test_anchor_plus_one_period(self):
+        # 14:37:21Z + 1h -> 15:37:21Z, not the next hour.
         due = next_due_epoch("2026-11-28T14:37:21Z", 3600, 0)
-        self.assertEqual(due, 1795878000.0)
+        self.assertEqual(due, 1795880241.0)
         self.assertIsInstance(due, float)
 
-    def test_exact_boundary_moves_one_period_forward(self):
-        # 15:00:00Z -> 16:00:00Z, never back onto the boundary itself.
+    def test_an_anchor_on_the_hour_moves_one_period_forward(self):
+        # 15:00:00Z -> 16:00:00Z: a full period later, never back onto
+        # the anchor itself.
         due = next_due_epoch("2026-11-28T15:00:00Z", 3600, 0)
         self.assertEqual(due, 1795881600.0)
 
-    def test_non_divisor_period_lands_on_its_own_grid(self):
-        # 15:10:00Z: the 5400 s grid (.. 15:00, 16:30 ..) answers 16:30,
-        # where the hourly grid would have said 16:00.
-        last = 1795878600
-        due = next_due_epoch("2026-11-28T15:10:00Z", 5400, 0)
-        self.assertEqual(due % 5400, 0.0)
-        self.assertEqual(due, 1795883400.0)
-        self.assertGreater(due, last)
-        self.assertLessEqual(due - 5400, last)
+    def test_a_non_divisor_period_is_pure_addition(self):
+        # 14:37:21Z + 5400 -> 16:07:21Z (1795876641 + 5400), where the
+        # 5400 s grid would have said 16:30:00Z.
+        due = next_due_epoch("2026-11-28T14:37:21Z", 5400, 0)
+        self.assertEqual(due, 1795882041.0)
+        self.assertNotEqual(due % 5400, 0.0)
 
-    def test_start_is_ignored_once_a_completion_exists(self):
+    def test_start_is_ignored_once_an_anchor_exists(self):
         self.assertEqual(
-            next_due_epoch("2026-11-28T14:37:21Z", 5400, 10.0), 1795878000.0
+            next_due_epoch("2026-11-28T14:37:21Z", 5400, 10.0), 1795882041.0
         )
 
 
