@@ -628,8 +628,13 @@ class PortGuardTests(unittest.TestCase):
         client.close()
         bare = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.addCleanup(bare.close)
-        with self.assertRaises(OSError):
+        if os.name == "nt":
+            # Windows does not block a bare bind on TIME_WAIT sockets.
             bare.bind(("127.0.0.1", port))
+            bare.close()
+        else:
+            with self.assertRaises(OSError):
+                bare.bind(("127.0.0.1", port))
         self.assertIsNone(port_is_free("127.0.0.1", port))
 
 

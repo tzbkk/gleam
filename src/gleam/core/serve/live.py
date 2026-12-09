@@ -823,8 +823,9 @@ class _ActiveRun:
                 if fname.startswith(_TMP_PREFIX):
                     continue
                 path = os.path.join(root, fname)
-                rel = os.path.relpath(path, self.run_dir)
-                top = rel.split(os.sep, 1)[0]
+                rel = os.path.relpath(path, self.run_dir).replace(
+                    os.sep, "/")
+                top = rel.split("/", 1)[0]
                 if top not in LAYOUT_DIRS and top != "models":
                     continue  # strays are invisible, as everywhere
                 try:
