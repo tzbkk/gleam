@@ -3,7 +3,8 @@
 No network, no storage: help and version are stdout-only on success,
 usage errors take the exit-2 stderr path with no Result, and the
 router is pure routing. The version
-fallback path is exercised by mocking the installed-metadata lookup.
+helper is pinned both ways: a source tree reads pyproject.toml, and an
+installed package (no tree) reads the ``debian-gleam`` metadata.
 The flag ban is pinned: ``-h``/``--help``/``--version`` are
 usage errors (exit 2) on the help entry, the version entry, and the
 router; the help target is the positional ``target_module`` frozen in
@@ -11,7 +12,6 @@ router; the help target is the positional ``target_module`` frozen in
 flag.
 """
 
-import importlib.metadata
 import os
 import re
 import subprocess
@@ -165,7 +165,7 @@ class HelpEntryTests(unittest.TestCase):
 class VersionEntryTests(unittest.TestCase):
     """Single-source version, both paths, and usage errors."""
 
-    def test_metadata_path_prints_version_line(self):
+    def test_source_tree_prints_pyproject_version(self):
         code, out, err = run_main(version_entry.main, [])
         self.assertEqual(code, 0)
         self.assertEqual(err, "")
@@ -173,22 +173,23 @@ class VersionEntryTests(unittest.TestCase):
         self.assertRegex(line, VERSION_SHAPE)
         self.assertEqual(line, pyproject_version())
 
-    def test_fallback_path_reads_pyproject(self):
-        with patch(
-            "gleam.core.package_version.importlib.metadata.version",
-            side_effect=importlib.metadata.PackageNotFoundError,
-        ):
+    def test_installed_metadata_path_when_the_source_tree_is_absent(self):
+        with patch("gleam.core.package_version._PYPROJECT_PATH",
+                   Path("/nonexistent/pyproject.toml")), patch(
+                "gleam.core.package_version.importlib.metadata.version",
+                return_value="9.9.9") as metadata_version:
             code, out, err = run_main(version_entry.main, [])
-        self.assertEqual(code, 0)
-        self.assertEqual(err, "")
-        self.assertEqual(out, pyproject_version() + "\n")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out, "9.9.9\n")
+        metadata_version.assert_called_once_with("debian-gleam")
 
-    def test_version_string_uses_metadata_first(self):
+    def test_source_tree_ignores_stale_installed_metadata(self):
         with patch(
             "gleam.core.package_version.importlib.metadata.version",
             return_value="9.9.9",
         ):
-            self.assertEqual(version_entry.version_string(), "9.9.9")
+            self.assertEqual(version_entry.version_string(),
+                             pyproject_version())
 
     def test_no_flag_forms_are_usage_errors(self):
         for flag in ("-h", "--help", "--version"):

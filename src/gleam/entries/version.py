@@ -19,12 +19,11 @@ Examples:
 
 # Dev notes: pure informational subcommand -- exactly one version line
 # to stdout on success, no Result, no storage, no network. The version
-# comes from the shared package-version helper: installed package
-# metadata first (built from pyproject.toml), falling back to reading
-# the repository's pyproject.toml directly for source trees; no
-# secondary version constant exists. The flag surface is empty, so
-# every argument is a usage error. Structure: parser / version_string /
-# main.
+# comes from the shared package-version helper: a source-tree checkout
+# reads pyproject.toml, an installed package reads the ``debian-gleam``
+# distribution metadata; no secondary version constant exists. The
+# flag surface is empty, so every argument is a usage error.
+# Structure: parser / version_string / main.
 
 from __future__ import annotations
 
