@@ -12,7 +12,9 @@ The closed table in `gleam/core/config/spec.py` is the source of truth for every
 ```text
 GLEAM_MODEL_BASE=http://127.0.0.1:8000/v1
 GLEAM_MODEL=my-model
-GLEAM_UDD_DSN=postgresql://udd-mirror.debian.net/udd
+GLEAM_UDD_DSN=postgresql://udd-mirror:udd-mirror@udd-mirror.debian.net/udd
 # Optional: bearer token for authenticated endpoints (unset = unauthenticated)
 # GLEAM_MODEL_API_KEY=sk-...
 ```
+
+Keep the user and password in the UDD DSN. The mirror's read-only account is `udd-mirror`; without a user in the DSN the driver falls back to your operating-system user name and the mirror refuses the connection (`no pg_hba.conf entry for host ..., user "<your login>", database "udd"`).
