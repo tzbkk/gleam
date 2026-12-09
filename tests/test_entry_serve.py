@@ -668,9 +668,11 @@ class ProcScanTests(unittest.TestCase):
                 "stat": b"4242 (python3) S 1 4242 4242 0 -1 0",
             },
         })
-        os.symlink("/srv/project", os.path.join(root, "4242", "cwd"))
+        project = os.path.join("/srv", "project")
+        os.symlink(project, os.path.join(root, "4242", "cwd"))
         self.assertEqual(serve_mod._serve_processes(root),
-                         [(4242, "0.0.0.0", 8090, "/srv/project/runs")])
+                         [(4242, "0.0.0.0", 8090,
+                           os.path.join(project, "runs"))])
 
     def test_status_without_store_needs_a_process_table(self):
         with patch("gleam.entries.serve._PROC", "/nonexistent-proc"):
