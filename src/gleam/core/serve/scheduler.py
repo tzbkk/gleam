@@ -33,6 +33,10 @@ never-run task is due at the scheduler's start. Among due tasks the
 most-overdue one runs first, ties in task order. Every timestamp
 derives from the injectable ``clock``. Only signal constants are used:
 no handler is ever installed.
+
+``verbose`` narrates a cycle to its callable: the start, every child's
+verdict with the child's own first error message when it failed, and
+the cycle outcome with the failing error.
 """
 
 from __future__ import annotations
@@ -88,6 +92,10 @@ SIGKILL = getattr(signal, "SIGKILL", signal.SIGTERM)
 
 _Runner = Callable[..., subprocess.CompletedProcess]
 _KillGroup = Callable[[int], None]
+
+
+def _silent(_message: str) -> None:
+    return None
 
 
 def default_clock() -> float:
@@ -226,6 +234,16 @@ def _first_failed_tail(children: Sequence[dict],
     return None
 
 
+def _child_error(envelope: dict | None) -> str | None:
+    """The child's own first error message (``errors[0].message``)."""
+    errors = (envelope or {}).get("errors")
+    if not isinstance(errors, list) or not errors:
+        return None
+    first = errors[0]
+    message = first.get("message") if isinstance(first, dict) else None
+    return " ".join(message.split()) if isinstance(message, str) else None
+
+
 def _evaluate(step: StepSpec, variables: Mapping[str, Any],
               *, now: Callable[[], float]) -> dict[str, Any]:
     """The step's values: plain ones as authored, ``Expr`` ones evaluated."""
@@ -244,7 +262,8 @@ class Scheduler:
                  clock: Callable[[], float] | None = None,
                  runner: _Runner | None = None,
                  kill_group: _KillGroup | None = None,
-                 kill_after_s: float = DEFAULT_KILL_AFTER_S) -> None:
+                 kill_after_s: float = DEFAULT_KILL_AFTER_S,
+                 verbose: Callable[[str], None] | None = None) -> None:
         self.store = store
         self.tasks = tuple(tasks)
         self.state = state
@@ -252,6 +271,7 @@ class Scheduler:
         self.runner = runner or run_child
         self.kill_after_s = kill_after_s
         self._kill_group = kill_group or sigkill_group
+        self._verbose = verbose or _silent
         self._stop_event = threading.Event()
         self._start = self.clock()
 
@@ -306,6 +326,7 @@ class Scheduler:
         started = self.clock()
         self.state.mark_in_flight(task.name, _utc_string(started))
         self.state.save()
+        self._verbose(f"task {task.name}: cycle started")
         children: list[dict] = []
         outputs: list[str] = []
         variables = dict(self.state.task(task.name).variables)
@@ -338,6 +359,9 @@ class Scheduler:
         }
         self.state.record_cycle(task.name, cycle)
         self.state.save()
+        outcome = (f"task {task.name}: cycle {cycle['status']} "
+                   f"in {cycle['duration_s']}s")
+        self._verbose(outcome if error is None else f"{outcome}: {error}")
         return cycle
 
     def _save_variables(self, name: str, variables: Mapping[str, Any]) -> None:
@@ -393,6 +417,12 @@ class Scheduler:
             outputs.append(output)
             failed = child["exit_code"] != 0
             interrupted = child["status"] == "interrupted"
+            detail = _child_error(envelope) if failed else None
+            self._verbose(
+                f"task {task.name}: step {index} {step.module}"
+                + (f" {item!r}" if item is not None else "")
+                + f" -> {child['status']}"
+                + (f": {detail}" if detail else ""))
             if failed and error is None:
                 error = (f"{step.where}: child {step.module} {item!r} "
                          f"finished with status {child['status']!r}")

@@ -1612,5 +1612,46 @@ class SerialExecutionTest(SchedulerHarness):
         self.assertNotIn("orphans", sched.state.snapshot()["tasks"])
 
 
+class VerboseTest(SchedulerHarness):
+    """The optional verbose callable: cycle start, child verdicts
+    (with the child's own first error), and the cycle outcome."""
+
+    def test_completed_cycle_is_narrated(self):
+        lines: list[str] = []
+        sched = self.make_sched([self.task([self.investigate()])],
+                                verbose=lines.append)
+        sched.tick()
+        self.assertEqual(lines[0], "task orphans: cycle started")
+        self.assertEqual(lines[1],
+                         "task orphans: step 1 investigate -> completed")
+        self.assertTrue(lines[2].startswith("task orphans: cycle completed"),
+                        lines)
+
+    def test_failed_child_narrates_its_own_error(self):
+        lines: list[str] = []
+        self.runner.script["wizznic"] = {
+            "returncode": 1,
+            "stdout": json.dumps({
+                "schema_version": 1, "status": "failed", "kind": "udd",
+                "data": {"status": "failed"},
+                "errors": [{"code": "udd-connection-error",
+                            "message": "connection failed: DatabaseError"}],
+            }) + "\n"}
+        sched = self.make_sched([self.task([self.investigate()])],
+                                verbose=lines.append)
+        sched.tick()
+        self.assertTrue(
+            any("-> failed" in line
+                and "connection failed: DatabaseError" in line
+                for line in lines), lines)
+        self.assertTrue(
+            any(line.startswith("task orphans: cycle failed") for line in lines),
+            lines)
+
+    def test_no_verbose_callable_is_silent(self):
+        sched = self.make_sched([self.task([self.investigate()])])
+        self.assertEqual(sched.tick(), "orphans")
+
+
 if __name__ == "__main__":
     unittest.main()

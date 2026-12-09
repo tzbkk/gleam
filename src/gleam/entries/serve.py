@@ -48,9 +48,11 @@ Flags:
                       8090)
   --stop              stop the serve process recorded for this store;
                       combines only with --store
-  --status            report whether serve is running for this store
-                      (exit 0 running, 1 not running); combines only
-                      with --store
+  --status            report whether serve is running (exit 0 running,
+                      1 not running); with --store that store's serve,
+                      without it every serve process of this user
+                      (Linux: the process table), and 2 on a platform
+                      that has none
   --json              print the machine-readable Result envelope (the
                       shutdown summary; run mode only)
   --verbose           narrate progress to stderr (mutually exclusive
@@ -64,7 +66,8 @@ Output and exit codes: run mode prints its Result when it stops (a
 clean stop is status ok). Usage, task-file, and state validation
 errors exit 2 with a stderr diagnostic and no Result, and so does a
 store whose pid file names a live serve (one scheduler per store);
-a bind failure exits 1; a second Ctrl-C/SIGTERM during shutdown
+a bind failure exits 1; a --status that cannot enumerate processes
+on this platform exits 2; a second Ctrl-C/SIGTERM during shutdown
 exits 130/143.
 
 Storage: writes only flat store-root scheduler files (the pid file
@@ -166,6 +169,11 @@ _JOIN_SCHEDULER_S = STOP_WAIT_S + 10.0
 #: Liveness poll cadence for the --stop wait (product code, not a
 #: test seam).
 _STOP_POLL_S = 0.1
+
+#: The process table root: discovery and --status enumeration read
+#: ``<root>/<pid>/cmdline`` and ``<root>/<pid>/stat``. Only Linux has
+#: one; tests point it at a fixture tree.
+_PROC = "/proc"
 
 #: Child statuses that mean the child was force-killed (timeout or
 #: shutdown interruption) — feeds the Result's child_forced_kill.
@@ -335,7 +343,8 @@ def _execute(config: BoundConfig,
     state.record_cycle = _counting_record
     scheduler = Scheduler(store, tasks, state,
                           runner=_tracking_runner(counters),
-                          kill_after_s=kill_after_s)
+                          kill_after_s=kill_after_s,
+                          verbose=verbose)
     scheduler_thread = threading.Thread(
         target=scheduler.run, name="gleam-serve-scheduler", daemon=True)
     http_thread = threading.Thread(
@@ -430,11 +439,12 @@ def _remove_pidfile(store: str) -> None:
         pass
 
 
-def _read_cmdline(pid: int) -> list[str]:
+def _read_cmdline(pid: int, root: str | None = None) -> list[str]:
     """/proc cmdline tokens of ``pid`` (empty for a zombie or a
     vanished process)."""
+    root = _PROC if root is None else root
     try:
-        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+        with open(f"{root}/{pid}/cmdline", "rb") as fh:
             raw = fh.read()
     except OSError:
         return []
@@ -442,10 +452,11 @@ def _read_cmdline(pid: int) -> list[str]:
             for part in raw.split(b"\0") if part]
 
 
-def _pid_exited(pid: int) -> bool:
+def _pid_exited(pid: int, root: str | None = None) -> bool:
     """True when the pid is gone or a zombie (exited, unreaped)."""
+    root = _PROC if root is None else root
     try:
-        with open(f"/proc/{pid}/stat", "r", encoding="utf-8",
+        with open(f"{root}/{pid}/stat", "r", encoding="utf-8",
                   errors="replace") as fh:
             stat = fh.read()
     except OSError:
@@ -477,6 +488,100 @@ def _serve_marker_end(tokens: list[str]) -> int | None:
     return None
 
 
+def _parse_serve_flags(
+    tail: Sequence[str],
+) -> tuple[str, int, str | None]:
+    """``(bind, port, store)`` from the tokens after the serve marker.
+
+    ``store`` is None when the process carries no ``--store`` (it
+    then uses the relative default ``runs``, resolved by the caller
+    against the process's own working directory)."""
+    bind, port, store = "127.0.0.1", 8090, None
+    for i, token in enumerate(tail):
+        key: str | None = None
+        value: str | None = None
+        if token in ("--bind", "--port", "--store") and i + 1 < len(tail):
+            key, value = token[2:], tail[i + 1]
+        elif token.startswith("--bind="):
+            key, value = "bind", token[len("--bind="):]
+        elif token.startswith("--port="):
+            key, value = "port", token[len("--port="):]
+        elif token.startswith("--store="):
+            key, value = "store", token[len("--store="):]
+        if value is None:
+            continue
+        if key == "bind":
+            bind = value
+        elif key == "port":
+            try:
+                port = int(value)
+            except ValueError:
+                pass
+        elif key == "store":
+            store = value
+    return bind, port, store
+
+
+def _process_cwd(pid: int, root: str | None = None) -> str:
+    """The working directory a process was started in ("" if gone)."""
+    root = _PROC if root is None else root
+    try:
+        return os.readlink(f"{root}/{pid}/cwd")
+    except OSError:
+        return ""
+
+
+def _serve_processes(
+    root: str | None = None,
+) -> list[tuple[int, str, int, str]]:
+    """Every serve process of this user, straight from the process table.
+
+    Returns ``(pid, bind, port, store)`` per live serve, sorted by pid.
+    The store is the ``--store`` the process was started with, resolved
+    against its own working directory (a serve started without
+    ``--store`` uses ``<cwd>/runs``). Other users' processes are not
+    reported: their panel is not ours to describe or stop."""
+    root = _PROC if root is None else root
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return []
+    owner = os.getuid() if hasattr(os, "getuid") else None
+    me = os.getpid()
+    found: list[tuple[int, str, int, str]] = []
+    for name in names:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid == me:
+            continue
+        if owner is not None:
+            try:
+                if os.stat(f"{root}/{name}").st_uid != owner:
+                    continue
+            except OSError:
+                continue
+        tokens = _read_cmdline(pid, root)
+        end = _serve_marker_end(tokens)
+        if not tokens or end is None or _pid_exited(pid, root):
+            continue
+        tail = tokens[end:]
+        if "--status" in tail or "--stop" in tail:
+            continue  # an action invocation, not a serve
+        bind, port, store = _parse_serve_flags(tail)
+        if store is None:
+            store = "runs"
+        if not os.path.isabs(store):
+            cwd = _process_cwd(pid, root)
+            store = os.path.join(cwd, store) if cwd else store
+        found.append((pid, bind, port, store))
+    return sorted(found)
+
+
+def _running_line(pid: int, bind: str, port: int, store: str) -> str:
+    return f"running pid {pid} on {bind}:{port} (store: {store})"
+
+
 def _discover(store: str) -> tuple[int | None, str, int]:
     """Resolve the serve process recorded for ``store``.
 
@@ -503,24 +608,7 @@ def _discover(store: str) -> tuple[int | None, str, int]:
     if not tokens or _pid_exited(pid) or end is None:
         _remove_pidfile(store)
         return None, "", 0
-    bind, port = "127.0.0.1", 8090
-    tail = tokens[end:]
-    for i, token in enumerate(tail):
-        key: str | None = None
-        value: str | None = None
-        if token in ("--bind", "--port") and i + 1 < len(tail):
-            key, value = token[2:], tail[i + 1]
-        elif token.startswith("--bind="):
-            key, value = "bind", token[len("--bind="):]
-        elif token.startswith("--port="):
-            key, value = "port", token[len("--port="):]
-        if key == "bind" and value is not None:
-            bind = value
-        elif key == "port" and value is not None:
-            try:
-                port = int(value)
-            except ValueError:
-                pass
+    bind, port, _store = _parse_serve_flags(tokens[end:])
     return pid, bind, port
 
 
@@ -564,7 +652,17 @@ def _action(config: BoundConfig, argv: Sequence[str],
     _action_usage_error(argv, action)
     if config.stop:
         return _action_stop(config, verbose)
-    return _action_status(config, verbose)
+    return _action_status(config, verbose, _has_explicit_store(argv))
+
+
+def _has_explicit_store(argv: Sequence[str]) -> bool:
+    """True when the caller named a store (either --store spelling).
+
+    ``--status`` without it enumerates the process table instead of
+    reading one store's pid file, so the default value of ``--store``
+    must not be taken for a request."""
+    return any(token == "--store" or token.startswith("--store=")
+               for token in argv)
 
 
 def _action_stop(config: BoundConfig,
@@ -579,7 +677,7 @@ def _action_stop(config: BoundConfig,
     escalation line on stderr and exits 1."""
     pid, _bind, _port = _discover(config.store)
     if pid is None:
-        print(f"serve: not running (store: {config.store})")
+        print(f"serve: not running (store: {os.path.abspath(config.store)})")
         return 0
     verbose(f"SIGTERM -> pid {pid}")
     try:
@@ -599,16 +697,33 @@ def _action_stop(config: BoundConfig,
 
 
 def _action_status(config: BoundConfig,
-                   verbose: Callable[[str], None]) -> int:
-    """Report whether serve is running for this store (S6): the
-    running line carries the pid and the address parsed from the
-    process's own cmdline; exit 0 running, 1 not running (stale
-    files self-clean via the shared discovery)."""
-    pid, bind, port = _discover(config.store)
-    if pid is None:
+                   verbose: Callable[[str], None],
+                   explicit_store: bool) -> int:
+    """Report whether serve is running (S6): exit 0 running, 1 not.
+
+    With --store it reports that store's serve through the pid file
+    (stale files self-clean via the shared discovery). Without it, it
+    enumerates the process table and reports every serve process of
+    this user with the store each was started with, so a status query
+    never depends on guessing a store or a working directory."""
+    if explicit_store:
+        pid, bind, port = _discover(config.store)
+        if pid is None:
+            print("not running")
+            return 1
+        print(_running_line(pid, bind, port,
+                            os.path.abspath(config.store)))
+        return 0
+    if not os.path.isdir(_PROC):
+        print("serve: cannot list serve processes on this platform; "
+              "pass --store", file=sys.stderr)
+        return 2
+    serves = _serve_processes()
+    if not serves:
         print("not running")
         return 1
-    print(f"running pid {pid} on {bind}:{port} (store: {config.store})")
+    for pid, bind, port, store in serves:
+        print(_running_line(pid, bind, port, store))
     return 0
 
 

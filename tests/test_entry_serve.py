@@ -18,7 +18,10 @@ Coverage classes:
 - --stop/--status discovery: missing pid file, garbage content,
   dead pid, /proc cmdline mismatch — each a self-cleaning
   "not running" (exit 0 for --stop, 1 for --status); --verbose is
-  permitted with both actions.
+  permitted with both actions. --status without --store enumerates
+  the process table instead of a named store (fixture tree below,
+  and the live serve in the E2E); on a platform without one it asks
+  for --store (exit 2).
 - bind-in-use: exit 1, one stderr line, no Result on stdout.
 - run-mode unit rows with faked seams (``faked_serve_run`` below —
   also the golden/kind-matrix fixture): ordered Result data,
@@ -56,6 +59,7 @@ from gleam.core.config.spec import MODULES, MODULE_SPECS
 from gleam.core.result import UsageError
 from gleam.core.serve.scheduler import STOP_WAIT_S
 from gleam.entries.help import general_help, module_help
+from gleam.entries import serve as serve_mod
 from gleam.entries.serve import KIND_SERVE_STOPPED, main, run
 from gleam.router import dispatch
 from tests._helpers import capture_run as run_main
@@ -610,6 +614,71 @@ class ActionDiscoveryTests(unittest.TestCase):
         self.assertEqual(out.strip(), "not running")
 
 
+class ProcScanTests(unittest.TestCase):
+    """--status without --store enumerates the process table."""
+
+    def fake_proc(self, entries: dict[str, dict[str, bytes]]) -> str:
+        """A /proc-shaped fixture tree: one dir per pid, file contents."""
+        root = tempfile.mkdtemp(prefix="gleam-proc-")
+        for name, files in entries.items():
+            pid_dir = os.path.join(root, name)
+            os.mkdir(pid_dir)
+            for filename, content in files.items():
+                with open(os.path.join(pid_dir, filename), "wb") as fh:
+                    fh.write(content)
+        return root
+
+    def test_serve_processes_reads_cmdline_and_store(self):
+        root = self.fake_proc({
+            "4242": {
+                "cmdline": (b"python3\x00-m\x00gleam\x00serve\x00"
+                            b"--store\x00/srv/runs\x00"
+                            b"--port\x001234\x00"),
+                "stat": b"4242 (python3) S 1 4242 4242 0 -1 0",
+            },
+            "77": {  # not a serve process
+                "cmdline": b"python3\x00-m\x00gleam\x00udd\x00--json\x00",
+                "stat": b"77 (python3) S 1 77 77 0 -1 0",
+            },
+            "78": {  # the pid is gone (no stat)
+                "cmdline": b"python3\x00-m\x00gleam\x00serve\x00",
+            },
+            "79": {  # a zombie
+                "cmdline": b"python3\x00-m\x00gleam\x00serve\x00",
+                "stat": b"79 (python3) Z 1 79 79 0 -1 0",
+            },
+            "80": {  # an action invocation, not a serve
+                "cmdline": b"python3\x00-m\x00gleam\x00serve\x00--status\x00",
+                "stat": b"80 (python3) S 1 80 80 0 -1 0",
+            },
+            str(os.getpid()): {  # the enumerating process itself
+                "cmdline": b"python3\x00-m\x00gleam\x00serve\x00",
+                "stat": (f"{os.getpid()} (python3) S 1 1 1 0 -1 0"
+                         .encode()),
+            },
+        })
+        self.assertEqual(serve_mod._serve_processes(root),
+                         [(4242, "127.0.0.1", 1234, "/srv/runs")])
+
+    def test_default_store_resolves_against_the_process_cwd(self):
+        root = self.fake_proc({
+            "4242": {
+                "cmdline": b"python3\x00-m\x00gleam\x00serve\x00"
+                           b"--bind=0.0.0.0\x00",
+                "stat": b"4242 (python3) S 1 4242 4242 0 -1 0",
+            },
+        })
+        os.symlink("/srv/project", os.path.join(root, "4242", "cwd"))
+        self.assertEqual(serve_mod._serve_processes(root),
+                         [(4242, "0.0.0.0", 8090, "/srv/project/runs")])
+
+    def test_status_without_store_needs_a_process_table(self):
+        with patch("gleam.entries.serve._PROC", "/nonexistent-proc"):
+            code, out, err = run_main(main, ["--status"])
+        self.assertEqual((out, code), ("", 2))
+        self.assertIn("pass --store", err)
+
+
 # ---------------------------------------------------------------------------
 # bind failure
 # ---------------------------------------------------------------------------
@@ -834,6 +903,20 @@ class StatusRunningE2E(ServeProcTestCase):
         code, out, err = run_main(main, ["--status", "--store", store])
         self.assertEqual(code, 1)
         self.assertEqual(out.strip(), "not running")
+
+    def test_status_without_store_finds_the_live_serve(self):
+        store = make_store()
+        task = make_tasks({"idle.yml": IDLE_TASK})[0]
+        port = free_port()
+        proc = self.start_serve(store, [task], port)
+        self.wait_http(proc, port)
+        code, out, err = run_main(main, ["--status"])
+        self.assertEqual((code, err), (0, ""))
+        self.assertRegex(out, r"(?m)^running pid \d+ on "
+                              r"127\.0\.0\.1:\d+ \(store: .+\)$")
+        self.assertIn(f"running pid {proc.pid} on "
+                      f"127.0.0.1:{port}", out)
+        self.assertIn(store, out)
 
 
 if __name__ == "__main__":
