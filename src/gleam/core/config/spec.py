@@ -620,12 +620,14 @@ _SEARXNG_PARAMS: tuple[ParamSpec, ...] = (
 _SERVE_PARAMS: tuple[ParamSpec, ...] = (
     ParamSpec("stop", "bool", flag="--stop", default=False,
               boolean=True,
-              help="stop the serve process recorded for this store "
-                   "(combines only with --store)"),
+              help="stop a serve process: with --store the one recorded "
+                   "for that store, without it the one serve process "
+                   "of this user"),
     ParamSpec("status", "bool", flag="--status", default=False,
               boolean=True,
-              help="report whether serve is running for this store "
-                   "(exit 0 running, 1 not running)"),
+              help="report whether serve is running: with --store that "
+                   "store's serve, without it every serve process of "
+                   "this user (exit 0 running, 1 not running)"),
     ParamSpec("bind", "str", flag="--bind", default="127.0.0.1",
               help="address to bind the panel to"),
     ParamSpec("port", "int", flag="--port", default=8090,

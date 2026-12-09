@@ -46,8 +46,10 @@ Flags:
   --bind ADDRESS      address to bind the panel to (default 127.0.0.1)
   --port N            port to serve the panel on, 1..65535 (default
                       8090)
-  --stop              stop the serve process recorded for this store;
-                      combines only with --store
+  --stop              stop a serve process (exit 0 stopped or nothing
+                      to stop): with --store the one recorded for that
+                      store, without it the one serve process of this
+                      user; several are listed and refused (exit 2)
   --status            report whether serve is running (exit 0 running,
                       1 not running); with --store that store's serve,
                       without it every serve process of this user
@@ -66,9 +68,10 @@ Output and exit codes: run mode prints its Result when it stops (a
 clean stop is status ok). Usage, task-file, and state validation
 errors exit 2 with a stderr diagnostic and no Result, and so does a
 store whose pid file names a live serve (one scheduler per store);
-a bind failure exits 1; a --status that cannot enumerate processes
-on this platform exits 2; a second Ctrl-C/SIGTERM during shutdown
-exits 130/143.
+a bind failure exits 1; a --stop or --status that cannot enumerate
+processes on this platform, and a --stop that finds several serves
+and no --store naming one, exit 2; a second Ctrl-C/SIGTERM during
+shutdown exits 130/143.
 
 Storage: writes only flat store-root scheduler files (the pid file
 `gleam-sigma.pid` and the history and variables file
@@ -650,35 +653,67 @@ def _action(config: BoundConfig, argv: Sequence[str],
             "serve: --stop and --status are mutually exclusive")
     action = "stop" if config.stop else "status"
     _action_usage_error(argv, action)
+    explicit_store = _has_explicit_store(argv)
     if config.stop:
-        return _action_stop(config, verbose)
-    return _action_status(config, verbose, _has_explicit_store(argv))
+        return _action_stop(config, verbose, explicit_store)
+    return _action_status(config, verbose, explicit_store)
 
 
 def _has_explicit_store(argv: Sequence[str]) -> bool:
     """True when the caller named a store (either --store spelling).
 
-    ``--status`` without it enumerates the process table instead of
-    reading one store's pid file, so the default value of ``--store``
+    --stop and --status without it enumerate the process table instead
+    of reading one store's pid file, so the default value of ``--store``
     must not be taken for a request."""
     return any(token == "--store" or token.startswith("--store=")
                for token in argv)
 
 
-def _action_stop(config: BoundConfig,
-                 verbose: Callable[[str], None]) -> int:
-    """Stop the serve process recorded for this store (S6).
+def _no_process_table() -> int:
+    print("serve: cannot list serve processes on this platform; "
+          "pass --store", file=sys.stderr)
+    return 2
 
-    Discovery is shared with --status and self-cleans stale files: a
-    missing file, dead pid, garbage content, or a /proc cmdline
-    mismatch is a "not running" success no-op (exit 0). A live serve
-    pid gets SIGTERM (which lands on its graceful ladder); an exit
+
+def _action_stop(config: BoundConfig,
+                 verbose: Callable[[str], None],
+                 explicit_store: bool) -> int:
+    """Stop a serve process (S6): exit 0 stopped or nothing to stop.
+
+    With --store it stops the serve recorded for that store through
+    the pid file (shared with --status, self-cleaning): a missing file,
+    dead pid, garbage content, or a /proc cmdline mismatch is a "not
+    running" success no-op. Without it, it stops the one serve process
+    of this user when exactly one is running; several are refused with
+    the list on stderr (exit 2) because a stop must name its target,
+    never guess one."""
+    if explicit_store:
+        pid, _bind, _port = _discover(config.store)
+        if pid is None:
+            print("serve: not running "
+                  f"(store: {os.path.abspath(config.store)})")
+            return 0
+        return _stop_pid(pid, verbose)
+    if not os.path.isdir(_PROC):
+        return _no_process_table()
+    serves = _serve_processes()
+    if not serves:
+        print("serve: not running")
+        return 0
+    if len(serves) > 1:
+        print("serve: several serve processes are running; "
+              "name one with --store:", file=sys.stderr)
+        for pid, bind, port, store in serves:
+            print(f"  {_running_line(pid, bind, port, store)}",
+                  file=sys.stderr)
+        return 2
+    return _stop_pid(serves[0][0], verbose)
+
+
+def _stop_pid(pid: int, verbose: Callable[[str], None]) -> int:
+    """SIGTERM one serve pid and wait for its graceful exit: an exit
     within STOP_WAIT_S reports success; a survivor leaves the
     escalation line on stderr and exits 1."""
-    pid, _bind, _port = _discover(config.store)
-    if pid is None:
-        print(f"serve: not running (store: {os.path.abspath(config.store)})")
-        return 0
     verbose(f"SIGTERM -> pid {pid}")
     try:
         os.kill(pid, signal.SIGTERM)
@@ -715,9 +750,7 @@ def _action_status(config: BoundConfig,
                             os.path.abspath(config.store)))
         return 0
     if not os.path.isdir(_PROC):
-        print("serve: cannot list serve processes on this platform; "
-              "pass --store", file=sys.stderr)
-        return 2
+        return _no_process_table()
     serves = _serve_processes()
     if not serves:
         print("not running")

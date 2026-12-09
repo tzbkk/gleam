@@ -18,10 +18,11 @@ Coverage classes:
 - --stop/--status discovery: missing pid file, garbage content,
   dead pid, /proc cmdline mismatch — each a self-cleaning
   "not running" (exit 0 for --stop, 1 for --status); --verbose is
-  permitted with both actions. --status without --store enumerates
-  the process table instead of a named store (fixture tree below,
-  and the live serve in the E2E); on a platform without one it asks
-  for --store (exit 2).
+  permitted with both actions. --status and --stop without --store
+  enumerate the process table instead of a named store (fixture tree
+  below, and the live serve in the status E2E): a stop takes the one
+  serve running, refuses several, and both ask for --store (exit 2) on
+  a platform with no process table.
 - bind-in-use: exit 1, one stderr line, no Result on stdout.
 - run-mode unit rows with faked seams (``faked_serve_run`` below —
   also the golden/kind-matrix fixture): ordered Result data,
@@ -615,21 +616,44 @@ class ActionDiscoveryTests(unittest.TestCase):
 
 
 class ProcScanTests(unittest.TestCase):
-    """--status without --store enumerates the process table."""
+    """--status and --stop without --store enumerate the process table."""
 
-    def fake_proc(self, entries: dict[str, dict[str, bytes]]) -> str:
-        """A /proc-shaped fixture tree: one dir per pid, file contents."""
-        root = tempfile.mkdtemp(prefix="gleam-proc-")
-        for name, files in entries.items():
-            pid_dir = os.path.join(root, name)
-            os.mkdir(pid_dir)
-            for filename, content in files.items():
-                with open(os.path.join(pid_dir, filename), "wb") as fh:
-                    fh.write(content)
-        return root
+    @contextmanager
+    def fake_proc(self, entries: dict[str, dict[str, bytes]]):
+        """A /proc-shaped fixture tree for the test's lifetime: one
+        dir per pid, file contents; removed afterwards."""
+        with tempfile.TemporaryDirectory(
+                prefix="gleam-proc-") as root:
+            for name, files in entries.items():
+                pid_dir = os.path.join(root, name)
+                os.mkdir(pid_dir)
+                for filename, content in files.items():
+                    with open(os.path.join(pid_dir, filename), "wb") as fh:
+                        fh.write(content)
+            yield root
+
+    @staticmethod
+    def serve(pid: int, port: int, store: str) -> dict[str, bytes]:
+        """One live serve process for the fixture tree."""
+        return {
+            "cmdline": ("python3\x00-m\x00gleam\x00serve\x00"
+                        f"--store\x00{store}\x00--port\x00{port}\x00"
+                        ).encode(),
+            "stat": f"{pid} (python3) S 1 {pid} {pid} 0 -1 0".encode(),
+        }
+
+    @staticmethod
+    def exit_on_sigterm(root: str):
+        """A kill stub: the signalled fixture process turns into a
+        zombie, so the real wait loop sees the exit and no signal ever
+        reaches a real pid."""
+        def kill(pid, sig):
+            with open(os.path.join(root, str(pid), "stat"), "w") as fh:
+                fh.write(f"{pid} (python3) Z 1 {pid} {pid} 0 -1 0")
+        return kill
 
     def test_serve_processes_reads_cmdline_and_store(self):
-        root = self.fake_proc({
+        with self.fake_proc({
             "4242": {
                 "cmdline": (b"python3\x00-m\x00gleam\x00serve\x00"
                             b"--store\x00/srv/runs\x00"
@@ -656,27 +680,68 @@ class ProcScanTests(unittest.TestCase):
                 "stat": (f"{os.getpid()} (python3) S 1 1 1 0 -1 0"
                          .encode()),
             },
-        })
-        self.assertEqual(serve_mod._serve_processes(root),
-                         [(4242, "127.0.0.1", 1234, "/srv/runs")])
+        }) as root:
+            self.assertEqual(serve_mod._serve_processes(root),
+                             [(4242, "127.0.0.1", 1234, "/srv/runs")])
 
     def test_default_store_resolves_against_the_process_cwd(self):
-        root = self.fake_proc({
+        with self.fake_proc({
             "4242": {
                 "cmdline": b"python3\x00-m\x00gleam\x00serve\x00"
                            b"--bind=0.0.0.0\x00",
                 "stat": b"4242 (python3) S 1 4242 4242 0 -1 0",
             },
-        })
-        project = os.path.join("/srv", "project")
-        os.symlink(project, os.path.join(root, "4242", "cwd"))
-        self.assertEqual(serve_mod._serve_processes(root),
-                         [(4242, "0.0.0.0", 8090,
-                           os.path.join(project, "runs"))])
+        }) as root:
+            project = os.path.join("/srv", "project")
+            os.symlink(project, os.path.join(root, "4242", "cwd"))
+            self.assertEqual(serve_mod._serve_processes(root),
+                             [(4242, "0.0.0.0", 8090,
+                               os.path.join(project, "runs"))])
 
     def test_status_without_store_needs_a_process_table(self):
         with patch("gleam.entries.serve._PROC", "/nonexistent-proc"):
             code, out, err = run_main(main, ["--status"])
+        self.assertEqual((out, code), ("", 2))
+        self.assertIn("pass --store", err)
+
+    def test_stop_without_store_nothing_running_exit0(self):
+        with self.fake_proc({}) as root, patch(
+                "gleam.entries.serve._PROC", root):
+            code, out, err = run_main(main, ["--stop"])
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out.strip(), "serve: not running")
+
+    def test_stop_without_store_stops_the_one_serve(self):
+        with self.fake_proc(
+                {"4242": self.serve(4242, 1234, "/srv/runs")}) as root, \
+                patch("gleam.entries.serve._PROC", root), patch(
+                    "gleam.entries.serve.os.kill",
+                    side_effect=self.exit_on_sigterm(root)) as kill:
+            code, out, err = run_main(main, ["--stop"])
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out.strip(), "serve: stopped (pid 4242)")
+        kill.assert_called_once_with(4242, signal.SIGTERM)
+
+    def test_stop_without_store_refuses_several_serves(self):
+        with self.fake_proc({
+            "4242": self.serve(4242, 1234, "/srv/a"),
+            "4243": self.serve(4243, 1235, "/srv/b"),
+        }) as root, patch("gleam.entries.serve._PROC", root), patch(
+                "gleam.entries.serve.os.kill",
+                side_effect=self.exit_on_sigterm(root)) as kill:
+            code, out, err = run_main(main, ["--stop"])
+        self.assertEqual((out, code), ("", 2))
+        kill.assert_not_called()
+        self.assertIn("several serve processes are running; "
+                      "name one with --store:", err)
+        self.assertIn("running pid 4242 on 127.0.0.1:1234 (store: /srv/a)",
+                      err)
+        self.assertIn("running pid 4243 on 127.0.0.1:1235 (store: /srv/b)",
+                      err)
+
+    def test_stop_without_store_needs_a_process_table(self):
+        with patch("gleam.entries.serve._PROC", "/nonexistent-proc"):
+            code, out, err = run_main(main, ["--stop"])
         self.assertEqual((out, code), ("", 2))
         self.assertIn("pass --store", err)
 

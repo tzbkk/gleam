@@ -1,6 +1,6 @@
 # Serve: declarative scheduler + read-only panel
 
-`gleam serve` is a single-process daemon that (1) loads the task files named with `--task`, (2) runs each task's steps on a fixed period (`every` or `interval`) via child processes (`python -m gleam ...`), one task at a time, most-overdue-first, and (3) serves `gleam sigma`, a read-only HTTP panel of the evidence store (two pages, the runs list and the run page; GET only). It stays in the foreground; lifecycle is signals plus the `--stop`/`--status` action flags, backed by a pid file (`--status` without `--store` reads the process table instead).
+`gleam serve` is a single-process daemon that (1) loads the task files named with `--task`, (2) runs each task's steps on a fixed period (`every` or `interval`) via child processes (`python -m gleam ...`), one task at a time, most-overdue-first, and (3) serves `gleam sigma`, a read-only HTTP panel of the evidence store (two pages, the runs list and the run page; GET only). It stays in the foreground; lifecycle is signals plus the `--stop`/`--status` action flags, backed by a pid file (`--stop` and `--status` without `--store` read the process table instead).
 
 ## The command
 
@@ -10,7 +10,7 @@ python -m gleam serve --task FILE [--task FILE ...]
 
 At least one `--task` is required. Each names a YAML task file; the task's name is the file name without `.yml`/`.yaml`, a lowercase slug. Serve validates every task file strictly when it starts (every problem is a usage error: exit 2, stderr diagnostic, nothing runs). Task files live with your code, outside the evidence store; only the scheduler's history and the tasks' variables stay in the store.
 
-Flags: `--store DIR` (default `runs`), `--kill-after D` (default `1h`; a child that runs longer is killed), `--bind ADDRESS` (default `127.0.0.1`), `--port N` (default 8090, 1..65535), `--json`, `--verbose`. `--stop` combines only with `--store` (and `--verbose`); `--status` reports one store's serve with `--store`, or every serve process of the current user without it; see Running in the background. A typical run:
+Flags: `--store DIR` (default `runs`), `--kill-after D` (default `1h`; a child that runs longer is killed), `--bind ADDRESS` (default `127.0.0.1`), `--port N` (default 8090, 1..65535), `--json`, `--verbose`. With `--store`, `--stop` and `--status` act on that store's serve; without it, both read the process table — `--status` reports every serve process of the current user, and `--stop` stops the one that is running (several are listed and refused). Both also take `--verbose` and nothing else; see Running in the background. A typical run:
 
 ```bash
 python -m gleam serve --task store-check.yml --task ncdu.yml --store runs
@@ -196,12 +196,13 @@ The only animation is a pulse on the note of a running run, and only when the br
 - exit 0 — clean stop; the `serve-stopped` Result reports `bind`, `port`, `store`, `uptime_s`, `tasks_executed` (cycles run), `cycles_completed`, `http_requests`, and `child_forced_kill` (children ended by timeout or shutdown kills).
 - exit 2 — usage errors, task-file/state validation failures, or a store whose pid file names a live serve (stderr diagnostic, no Result).
 - exit 1 — the panel address could not be bound (one stderr line, no Result).
-- `--stop`: exit 0 when nothing was running (a missing, stale, garbage, or foreign pid file is a success no-op that also removes the file) or when the process exited within the wait window; exit 1 with a stderr escalation line if it survived.
-- `--status`: exit 0 running, 1 not running, 2 when asked to enumerate serves on a platform with no process table (pass `--store` there).
+- `--stop`: exit 0 when nothing was running (a missing, stale, garbage, or foreign pid file is a success no-op that also removes the file) or when the process exited within the wait window; exit 1 with a stderr escalation line if it survived; exit 2 when several serves are running and no `--store` names one (the list is on stderr, nothing is signalled).
+- `--status`: exit 0 running, 1 not running.
+- exit 2 for either action when it has no `--store` and the platform has no process table (pass `--store` there).
 
 `--verbose` writes stderr narration: loading, binding, and the shutdown start, plus every cycle — its start, each child's verdict with the child's own first error message when it failed, and the cycle outcome with the failing error.
 
-Serve defines no `.env` key and reads nothing from `.env`; model configuration reaches children explicitly through the task file's parameters.
+Serve defines no `.env` key and reads nothing from `.env` itself. Its children read `./.env` from the working directory they inherit from the serve process, exactly like a manual run: start the serve from the directory that holds the `.env` its steps need (the model endpoint and key, the UDD DSN), because a task file cannot pass those along (`env_file` and `model_api_key` are refused there).
 
 ## Running in the background
 
@@ -225,7 +226,7 @@ TimeoutStopSec=45
 WantedBy=default.target
 ```
 
-`gleam serve --stop --store <store>` sends SIGTERM and waits (35 s) for that graceful exit; `gleam serve --status --store <store>` reports that store's pid and address, and `gleam serve --status` alone reports every serve process of the current user with the store each was started with (read from the process table; where there is none it asks for `--store`). `--stop` combines only with `--store` (and `--verbose`); `--status` combines only with `--store` and `--verbose`.
+`gleam serve --stop --store <store>` sends SIGTERM to that store's serve and waits (35 s) for its graceful exit; `gleam serve --status --store <store>` reports its pid and address. Without `--store`, both read the process table: `gleam serve --status` reports every serve process of the current user with the store each was started with, and `gleam serve --stop` stops the one serve that is running — when several run it lists them and refuses (exit 2) rather than guess. Where the platform has no process table, both ask for `--store` (exit 2). Each action combines only with `--store` and `--verbose`.
 
 ## Storage
 
