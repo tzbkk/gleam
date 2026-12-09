@@ -8,13 +8,17 @@ case fails in ``validate_datasets`` before any connection could be made.
 import json
 import os
 import tempfile
+import types
 import unittest
 from contextlib import chdir
 from pathlib import Path
 from unittest.mock import patch
 
+from gleam.core.config import ENV_KEYS
 from gleam.core.result import DiagnosticItem, GOLDEN_FIELD_ORDER, exit_code_for
 from gleam.core.sources.udd import UddResult, UddSqlResult, UddSqlStatement
+from gleam.core.sources.udd.pgdriver import parse_dsn
+from gleam.entries import help as help_entry
 from gleam.entries.udd import (
     KIND_LIST_DATASETS,
     KIND_QUERY_RESULT,
@@ -23,6 +27,9 @@ from gleam.entries.udd import (
     run,
 )
 from tests._helpers import capture_run
+
+#: The closed table's UDD default (not a literal: the rows pin wiring).
+DEFAULT_DSN = ENV_KEYS["GLEAM_UDD_DSN"].default
 
 UDD_WHERE = "gleam.core.sources.udd"
 
@@ -168,9 +175,11 @@ class QueryPath(unittest.TestCase):
         # client wiring: default dsn from the closed table + policy
         client_cls.assert_called_once()
         kwargs = client_cls.call_args.kwargs
+        self.assertEqual(kwargs["dsn"], DEFAULT_DSN)
+        parts = parse_dsn(kwargs["dsn"])
         self.assertEqual(
-            kwargs["dsn"], "postgresql://udd-mirror.debian.net/udd"
-        )
+            (parts.user, parts.host, parts.database),
+            ("udd-mirror", "udd-mirror.debian.net", "udd"))
         self.assertNotIn("psql_path", kwargs)
         client_cls.return_value.query.assert_called_once_with(
             ("sources",), "wizznic", release=None, limit=None
@@ -433,6 +442,57 @@ class SqlPath(unittest.TestCase):
             code, out, _ = run_main(self.ARGV)
         self.assertEqual(code, exit_code_for("partial"))
         self.assertIn("more available: 4 hidden by --max-rows 1", out)
+
+
+class DefaultDsnNeverLeaksItsCredentials(unittest.TestCase):
+    """The built-in default now carries the mirror's account, so every
+    output path of an unconfigured run is checked for its credentials.
+
+    The account's user and password are the same string, and that
+    string is also the start of the mirror's host name, so "the
+    password text is absent" cannot be the test: what must be absent is
+    the DSN's userinfo, and every remaining occurrence of the account
+    name must be part of ``udd-mirror.debian.net``."""
+
+    ARGV = ["--sql", "select 1 as a"]
+    HOST = "udd-mirror.debian.net"
+
+    def _failing_run(self, *extra: str) -> str:
+        """Everything an unconfigured run prints (stdout + stderr)."""
+
+        def refuse(*args, **kwargs):
+            raise RuntimeError("connection refused by the test double")
+
+        module = types.ModuleType("pg8000")
+        module.native = types.SimpleNamespace(Connection=refuse)
+        with patch("gleam.core.sources.udd.pgdriver.pg8000", module), \
+                tempfile.TemporaryDirectory() as cwd, chdir(cwd):
+            code, out, err = run_main([*self.ARGV, *extra])
+        self.assertEqual(code, 1)
+        self.assertIn("udd-connection-error", out + err)
+        return out + err
+
+    def assert_no_credentials(self, text: str) -> None:
+        parts = parse_dsn(DEFAULT_DSN)
+        self.assertNotIn(f"{parts.user}:{parts.password}@", text)
+        self.assertNotIn(f"{parts.user}@", text)
+        self.assertNotIn("@", text)
+
+    def test_json_output(self):
+        self.assert_no_credentials(self._failing_run("--json"))
+
+    def test_verbose_narration_and_diagnostics(self):
+        output = self._failing_run("--verbose")
+        self.assert_no_credentials(output)
+        self.assertIn(self.HOST, output)
+        parts = parse_dsn(DEFAULT_DSN)
+        self.assertEqual(output.count(parts.user), output.count(self.HOST))
+
+    def test_help_text(self):
+        code, out, err = capture_run(help_entry.main, ["udd"])
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("--dsn", out)
+        self.assert_no_credentials(out)
 
 
 if __name__ == "__main__":

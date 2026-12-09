@@ -34,9 +34,10 @@ Flags:
   --sql STATEMENT    read-only SQL statement (repeatable, at most 10)
   --max-rows N       rows kept per --sql statement, 1..5000
                      (default 1000)
-  --dsn URL          PostgreSQL DSN (default
-                     postgresql://udd-mirror.debian.net/udd; .env key
-                     GLEAM_UDD_DSN)
+  --dsn URL          PostgreSQL DSN (default: the public read-only
+                      mirror, postgresql://udd-mirror.debian.net/udd,
+                      with its published udd-mirror account; .env key
+                      GLEAM_UDD_DSN)
   --timeout SECONDS  query deadline: socket deadline plus a
                      per-statement budget (default 45)
   --list-datasets    catalog mode switch (see Modes)

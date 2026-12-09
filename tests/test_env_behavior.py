@@ -14,6 +14,7 @@ import unittest
 from pathlib import Path
 
 from gleam.core.config import (
+    ENV_KEYS,
     EnvFileError,
     EnvSyntaxError,
     bind,
@@ -23,8 +24,11 @@ from gleam.core.config import (
     parse_env_text,
 )
 from gleam.core.result import UsageError
+from gleam.core.sources.udd.pgdriver import parse_dsn
 
-DEFAULT_DSN = "postgresql://udd-mirror.debian.net/udd"
+#: The closed table's UDD default, whatever it currently is: the rows
+#: below pin precedence (nothing explicit -> the default), not a literal.
+DEFAULT_DSN = ENV_KEYS["GLEAM_UDD_DSN"].default
 
 
 class EnvFileSandbox(unittest.TestCase):
@@ -74,6 +78,14 @@ class PrecedenceTest(EnvFileSandbox):
         env_path = self.write_env("GLEAM_MODEL_TEMPERATURE=0.5\n")
         config = bind("udd", argv=[], env_file=env_path)
         self.assertEqual(config.dsn, DEFAULT_DSN)
+
+    def test_default_dsn_carries_the_mirrors_published_account(self):
+        # A DSN without a user makes the driver connect as the OS login,
+        # which the public mirror refuses; the default must carry one.
+        parts = parse_dsn(DEFAULT_DSN)
+        self.assertEqual(
+            (parts.user, parts.password, parts.host, parts.database),
+            ("udd-mirror", "udd-mirror", "udd-mirror.debian.net", "udd"))
 
     def test_function_override_beats_cli_and_env(self):
         env_path = self.write_env("GLEAM_MAX_ROUNDS=3\n")

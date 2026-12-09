@@ -159,9 +159,13 @@ class ParamSpec:
 # ---------------------------------------------------------------------------
 
 _KEY_TABLE: tuple[KeySpec, ...] = (
-    # Shared keys.
+    # Shared keys. The UDD default is the public mirror's own published
+    # read-only account (https://udd-mirror.debian.net/); without a user
+    # in the DSN the driver falls back to the OS login and the mirror
+    # refuses the connection.
     KeySpec("GLEAM_UDD_DSN", "str",
-            default="postgresql://udd-mirror.debian.net/udd",
+            default=("postgresql://udd-mirror:udd-mirror@"
+                     "udd-mirror.debian.net/udd"),
             maps="udd.dsn; investigate.dsn"),
     KeySpec("GLEAM_MODEL", "str", maps="investigate.model"),
     KeySpec("GLEAM_MODEL_BASE", "url", maps="investigate.model_base"),

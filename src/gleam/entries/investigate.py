@@ -27,8 +27,9 @@ Flags, grouped:
     --dataset NAME          dataset in scope for fetch_udd; repeatable
     --release NAME          release filter, e.g. sid or trixie
     --limit N               per-dataset row selection cap, 1..50
-    --dsn URL               UDD DSN (default
-                            postgresql://udd-mirror.debian.net/udd)
+    --dsn URL               UDD DSN (default: the public read-only
+                            mirror, postgresql://udd-mirror.debian.net/udd,
+                            with its published udd-mirror account)
     --timeout SECONDS       UDD query deadline (default 45)
 
   Endpoints:

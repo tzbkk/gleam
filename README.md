@@ -39,7 +39,7 @@ python -m gleam investigate --package wizznic --store runs \
 
 ### udd
 
-Query live package facts from the public read-only UDD mirror (`postgresql://udd-mirror.debian.net/udd`) through the pg8000 driver, running a fixed read-only template set per dataset. Runs are read-only and write nothing to disk.
+Query live package facts from the public read-only UDD mirror (`postgresql://udd-mirror.debian.net/udd`) through the pg8000 driver, running a fixed read-only template set per dataset. The built-in default DSN carries the mirror's published read-only account, so `udd` and `investigate` reach it without any configuration; set `GLEAM_UDD_DSN` (or pass `--dsn`) only to point at a different server. Runs are read-only and write nothing to disk.
 
 Flags: `--source NAME`, `--dataset NAME` (repeatable), `--release NAME`, `--limit N` (1..50 per dataset), `--sql STATEMENT` (repeatable, at most 10), `--max-rows N` (1..5000 rows kept per `--sql` statement, default 1000), `--dsn URL`, `--timeout SECONDS` (query deadline: socket deadline plus a per-statement budget), `--list-datasets`, `--json`, `--verbose`, `--env-file PATH`.
 
