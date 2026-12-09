@@ -1,6 +1,6 @@
 [project]
 name = "debian-gleam"
-version = "0.2.1"
+version = "0.2.2"
 description = "Debian QA evidence-investigation infrastructure with bounded probes, an append-only evidence store, and a local-model investigation agent; upstream archaeology is the first built-in workflow"
 readme = "README.md"
 keywords = ["debian", "qa", "evidence", "investigation"]
