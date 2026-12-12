@@ -16,6 +16,7 @@ import json
 import quopri
 import time
 import unittest
+import urllib.parse
 from unittest import mock
 
 from gleam.core.result import DiagnosticItem, UsageError
@@ -26,6 +27,7 @@ from gleam.core.sources.bts import (
     BtsClient,
     BtsPolicy,
     BtsResult,
+    DEFAULT_BTS_WEB_BASE,
     bug_page_url,
     build_mbox_url,
     build_soap_get_bug_log,
@@ -33,6 +35,7 @@ from gleam.core.sources.bts import (
     validate_bug_id,
 )
 from gleam.core.sources.bts.client import redact_sensitive_headers
+from gleam.core.sources.bts.challenge import handle_challenge
 from gleam.core.sources.bts.errors import BtsError
 from gleam.core.sources.bts.messages import (
     parse_mbox_messages,
@@ -447,6 +450,301 @@ class ChallengeTest(unittest.TestCase):
             "content-type": ["text/html"]})
         self.assertNotIn("SECRET", json.dumps(redacted))
         self.assertEqual(redacted["content-type"], ["text/html"])
+
+
+# ---- offline: handle_challenge orchestration (direct, stub deps) ----
+
+class HandleChallengeTest(unittest.TestCase):
+    """Direct unit tests for handle_challenge (plan C3.3): the challenge
+    orchestration driven through stub reserve/request callables and a
+    plain cookie jar -- no client instance, no transport seams. The
+    stub request honours the real request callable's contract (response
+    set-cookie headers enter the jar); reserve grants ``cap``
+    reservations then raises budget-exhausted."""
+
+    def deps(self, request_results, *, cookies=None, cap=10):
+        calls = []
+        jar = {} if cookies is None else cookies
+
+        def reserve(what):
+            if len(calls) >= cap:
+                raise BtsError(
+                    "budget-exhausted",
+                    f"stub cap {cap} reached before {what}")
+            calls.append(("reserve", what))
+
+        def request(url, *, method="GET", body=None, extra_headers=None,
+                    max_bytes=None):
+            calls.append(("request", method, url, body, extra_headers))
+            resp = request_results.pop(0)
+            for value in resp.get("headers", {}).get("set-cookie", []):
+                name, _, val = value.split(";", 1)[0].partition("=")
+                if name.strip() and val.strip():
+                    jar[name.strip()] = val.strip()
+            return resp
+
+        return {"cookies": jar, "reserve": reserve, "request": request,
+                "calls": calls, "trace": []}
+
+    def run_challenge(self, d, challenge, resp, **overrides):
+        kwargs = {
+            "url": DEFAULT_BTS_WEB_BASE + "/cgi-bin/soap.cgi",
+            "method": "GET", "body": None, "extra_headers": None,
+            "base": DEFAULT_BTS_WEB_BASE, "max_pow_seconds": 10.0,
+            "cookies": d["cookies"], "reserve": d["reserve"],
+            "request": d["request"], "challenge_trace": d["trace"],
+        }
+        kwargs.update(overrides)
+        return handle_challenge(challenge, resp, **kwargs)
+
+    def test_varnish_with_cookie_solves_sets_nonce_and_retries(self):
+        d = self.deps(
+            [{"status": 200,
+              "headers": {"content-type": ["text/xml; charset=utf-8"]},
+              "body": SOAP_ENVELOPE.encode(), "truncated": False,
+              "error": None}],
+            cookies={"pow_challenge": "abc"})
+        retry = self.run_challenge(
+            d,
+            {"type": "varnish-pow",
+             "detail": "302 to /.internal/challenge.html"},
+            {"status": 302, "headers": {}, "body": b"", "truncated": False,
+             "error": None},
+            method="POST", body=b"<envelope/>",
+            extra_headers={"Content-Type": "text/xml; charset=utf-8"})
+        self.assertEqual(retry["status"], 200)
+        nonce = d["cookies"]["pow_nonce"]
+        self.assertTrue(hashlib.sha256(
+            f"abc;{nonce}".encode()).hexdigest().startswith("00"))
+        # the retry reserves one slot and carries the original attempt
+        # verbatim (method, body, headers)
+        self.assertEqual(d["calls"], [
+            ("reserve", "retry after challenge"),
+            ("request", "POST",
+             DEFAULT_BTS_WEB_BASE + "/cgi-bin/soap.cgi", b"<envelope/>",
+             {"Content-Type": "text/xml; charset=utf-8"})])
+        [entry] = d["trace"]
+        self.assertEqual(entry["type"], "debian-varnish-pow")
+        self.assertTrue(entry["solved"])
+        self.assertEqual(entry["tries"], int(nonce))
+        self.assertEqual(entry["pow_nonce_sha256"],
+                         hashlib.sha256(nonce.encode()).hexdigest())
+        self.assertEqual(entry["cookie_names"],
+                         ["pow_challenge", "pow_nonce"])
+        self.assertIn("in memory only", entry["note"])
+
+    def test_varnish_fetches_page_when_cookie_missing(self):
+        d = self.deps([
+            {"status": 200,
+             "headers": {"set-cookie": ["pow_challenge=SECRETVAL"],
+                         "content-type": ["text/html"]},
+             "body": VARNISH_CHALLENGE_PAGE, "truncated": False,
+             "error": None},
+            {"status": 200, "headers": {}, "body": b"ok",
+             "truncated": False, "error": None}])
+        original = (DEFAULT_BTS_WEB_BASE
+                    + "/cgi-bin/bugreport.cgi?bug=620025&mbox=yes")
+        retry = self.run_challenge(
+            d,
+            {"type": "varnish-pow",
+             "detail": "302 to /.internal/challenge.html"},
+            {"status": 302, "headers": {}, "body": b"", "truncated": False,
+             "error": None},
+            url=original)
+        self.assertEqual(retry["status"], 200)
+        self.assertEqual(
+            [c[:2] for c in d["calls"]],
+            [("reserve", "challenge page fetch"),
+             ("request", "GET"),
+             ("reserve", "retry after challenge"),
+             ("request", "GET")])
+        # the page fetch carries the quoted original URL once
+        self.assertEqual(
+            d["calls"][1][2],
+            DEFAULT_BTS_WEB_BASE + "/.internal/challenge.html?original="
+            + urllib.parse.quote(original))
+        self.assertEqual(d["cookies"]["pow_challenge"], "SECRETVAL")
+        # cookie values never enter the audit trace
+        self.assertNotIn("SECRETVAL", json.dumps(d["trace"]))
+
+    def test_varnish_page_without_pow_cookie_is_challenge_unknown(self):
+        d = self.deps([
+            {"status": 200, "headers": {},
+             "body": b"<html><body>broken challenge page</body></html>",
+             "truncated": False, "error": None}])
+        with self.assertRaises(BtsError) as ctx:
+            self.run_challenge(
+                d,
+                {"type": "varnish-pow",
+                 "detail": "302 to /.internal/challenge.html"},
+                {"status": 302, "headers": {}, "body": b"",
+                 "truncated": False, "error": None})
+        self.assertEqual(ctx.exception.kind, "challenge-unknown")
+        self.assertIn("no pow_challenge cookie", ctx.exception.message)
+        self.assertIn("page status 200", ctx.exception.message)
+        self.assertIn("refusing to guess", ctx.exception.message)
+        # the page was fetched (reserve + request) before the refusal
+        self.assertEqual(
+            d["calls"],
+            [("reserve", "challenge page fetch"),
+             ("request", "GET",
+              DEFAULT_BTS_WEB_BASE + "/.internal/challenge.html?original="
+              + urllib.parse.quote(DEFAULT_BTS_WEB_BASE
+                                   + "/cgi-bin/soap.cgi"), None, None)])
+
+    def test_varnish_pow_cpu_budget_exhausted_is_honest_failure(self):
+        d = self.deps([], cookies={"pow_challenge": "abc"})
+        with self.assertRaises(BtsError) as ctx:
+            self.run_challenge(
+                d,
+                {"type": "varnish-pow", "detail": "d"},
+                {"status": 302, "headers": {}, "body": b"",
+                 "truncated": False, "error": None},
+                max_pow_seconds=0.0)
+        self.assertEqual(ctx.exception.kind, "challenge")
+        self.assertIn("CPU budget", ctx.exception.message)
+        self.assertIn("honest failure", ctx.exception.message)
+        self.assertEqual(d["calls"], [])  # no retry reserved or requested
+        self.assertNotIn("pow_nonce", d["cookies"])
+
+    def test_varnish_retry_reserve_refusal_is_budget_exhausted(self):
+        d = self.deps([], cookies={"pow_challenge": "abc"}, cap=0)
+        with self.assertRaises(BtsError) as ctx:
+            self.run_challenge(
+                d,
+                {"type": "varnish-pow", "detail": "d"},
+                {"status": 302, "headers": {}, "body": b"",
+                 "truncated": False, "error": None})
+        self.assertEqual(ctx.exception.kind, "budget-exhausted")
+        self.assertIn("retry after challenge", ctx.exception.message)
+        # the solve itself completed before the reservation veto
+        self.assertIn("pow_nonce", d["cookies"])
+
+    def test_varnish_challenge_persisted_after_retry_fails(self):
+        d = self.deps(
+            [{"status": 302,
+              "headers": {"location": ["/.internal/challenge.html"]},
+              "body": b"", "truncated": False, "error": None}],
+            cookies={"pow_challenge": "abc"})
+        with self.assertRaises(BtsError) as ctx:
+            self.run_challenge(
+                d,
+                {"type": "varnish-pow", "detail": "d"},
+                {"status": 302, "headers": {}, "body": b"",
+                 "truncated": False, "error": None})
+        self.assertEqual(ctx.exception.kind, "challenge")
+        self.assertIn("challenge persisted", ctx.exception.message)
+        self.assertEqual(d["calls"], [
+            ("reserve", "retry after challenge"),
+            ("request", "GET", DEFAULT_BTS_WEB_BASE + "/cgi-bin/soap.cgi",
+             None, None)])
+
+    def test_unsupported_challenge_type_fails_with_detail(self):
+        d = self.deps([])
+        with self.assertRaises(BtsError) as ctx:
+            self.run_challenge(
+                d,
+                {"type": "forbidden-html",
+                 "detail": "403 with HTML body (possible challenge variant)"},
+                {"status": 403, "headers": {}, "body": b"<html></html>",
+                 "truncated": False, "error": None})
+        self.assertEqual(ctx.exception.kind, "challenge")
+        self.assertIn("forbidden-html", ctx.exception.message)
+        self.assertIn("403 with HTML body", ctx.exception.message)
+        self.assertEqual(d["calls"], [])  # nothing reserved or requested
+
+    def test_pow_challenge_unrecognized_body_is_challenge_unknown(self):
+        d = self.deps([])
+        with self.assertRaises(BtsError) as ctx:
+            self.run_challenge(
+                d,
+                {"type": "pow-challenge",
+                 "detail": "challenge marker 'anubis' in HTML response"},
+                {"status": 200, "headers": {}, "body": MBOX_FIXTURE,
+                 "truncated": False, "error": None})
+        self.assertEqual(ctx.exception.kind, "challenge-unknown")
+        self.assertIn("not a recognized documented flow",
+                      ctx.exception.message)
+        self.assertIn("refusing to guess", ctx.exception.message)
+        self.assertEqual(d["calls"], [])
+
+    def test_anubis_missing_or_empty_fields_is_challenge_unknown(self):
+        d = self.deps([])
+        for payload in ({"challenge": "", "difficulty": 1},
+                        {"challenge": "abc", "difficulty": 0},
+                        {"challenge": "abc", "difficulty": "garbage"}):
+            page = (
+                b'<script id="anubis_challenge_data" '
+                b'type="application/json">'
+                + json.dumps(payload).encode() + b"</script>")
+            with self.subTest(payload=payload):
+                with self.assertRaises(BtsError) as ctx:
+                    self.run_challenge(
+                        d,
+                        {"type": "pow-challenge", "detail": "marker"},
+                        {"status": 200, "headers": {}, "body": page,
+                         "truncated": False, "error": None})
+                self.assertEqual(ctx.exception.kind, "challenge-unknown")
+                self.assertIn("missing challenge/difficulty",
+                              ctx.exception.message)
+        self.assertEqual(d["calls"], [])
+
+    def test_anubis_solved_submits_then_retries(self):
+        d = self.deps([
+            {"status": 200, "headers": {}, "body": b"",
+             "truncated": False, "error": None},
+            {"status": 200, "headers": {}, "body": MBOX_FIXTURE,
+             "truncated": False, "error": None}])
+        original = (DEFAULT_BTS_WEB_BASE
+                    + "/cgi-bin/bugreport.cgi?bug=620025&mbox=yes")
+        retry = self.run_challenge(
+            d,
+            {"type": "pow-challenge", "detail": "challenge marker 'anubis'"},
+            {"status": 200, "headers": {}, "body": ANUBIS_CHALLENGE_PAGE,
+             "truncated": False, "error": None},
+            url=original)
+        self.assertEqual(retry["status"], 200)
+        submission = d["calls"][1]
+        self.assertEqual(d["calls"][0], ("reserve", "challenge submission"))
+        self.assertEqual(submission[1], "POST")
+        self.assertEqual(submission[2], DEFAULT_BTS_WEB_BASE
+                         + "/.within.website/x/cmd/anubis/api/pass-challenge")
+        form = submission[3].decode()
+        self.assertIn("challenge=abc123", form)
+        self.assertIn("&nonce=", form)
+        self.assertIn("&hash=", form)
+        self.assertIn("redir=" + urllib.parse.quote(original), form)
+        self.assertEqual(submission[4],
+                         {"Content-Type":
+                          "application/x-www-form-urlencoded"})
+        [hashcash_entry, submission_entry] = d["trace"]
+        self.assertEqual(hashcash_entry["type"], "anubis-hashcash")
+        self.assertTrue(hashcash_entry["solved"])
+        self.assertEqual(hashcash_entry["difficulty"], 1)
+        self.assertRegex(hashcash_entry["nonce_sha256"], r"^[0-9a-f]{64}$")
+        # the raw nonce (visible in the wire form) never enters the
+        # audit trace; only its sha256 digest does
+        raw_nonce = form.split("&nonce=")[1].split("&")[0]
+        self.assertNotIn(raw_nonce, json.dumps(d["trace"]))
+        self.assertEqual(submission_entry["type"], "challenge-submission")
+        self.assertEqual(submission_entry["status"], 200)
+
+    def test_anubis_submission_rejected_is_honest_failure(self):
+        d = self.deps([
+            {"status": 500, "headers": {}, "body": b"",
+             "truncated": False, "error": None}])
+        with self.assertRaises(BtsError) as ctx:
+            self.run_challenge(
+                d,
+                {"type": "pow-challenge", "detail": "challenge marker"},
+                {"status": 200, "headers": {}, "body": ANUBIS_CHALLENGE_PAGE,
+                 "truncated": False, "error": None})
+        self.assertEqual(ctx.exception.kind, "challenge")
+        self.assertIn("submission rejected (HTTP 500)",
+                      ctx.exception.message)
+        self.assertEqual(
+            [c[:2] for c in d["calls"]],
+            [("reserve", "challenge submission"), ("request", "POST")])
 
 
 # ---- fake connections: client behavior ----

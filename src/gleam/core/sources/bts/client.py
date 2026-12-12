@@ -63,11 +63,8 @@ from gleam.core.transport import (FetchError, open_connection, public_address,
 from gleam.core.verbose import QUIET, robots_line
 
 from .challenge import (
-    BTS_CHALLENGE_PATH,
     detect_challenge,
-    extract_anubis_challenge,
-    solve_hashcash,
-    solve_varnish_pow,
+    handle_challenge,
 )
 from .errors import BtsError
 from .messages import (
@@ -423,129 +420,19 @@ class BtsClient:
     def _handle_challenge(self, challenge: dict, resp: dict, url: str,
                           method: str, body: bytes | None,
                           extra_headers: dict | None) -> dict:
-        """On a challenge: solve within the documented client flow and
-        retry once; unrecognized/unsolvable shapes fail honestly
-        (``challenge`` / ``challenge-unknown``).
+        """Solve and retry one detected challenge (see
+        ``challenge.handle_challenge`` for the frozen flow; cookies
+        stay in instance memory and are never persisted)."""
 
-        varnish-pow (observed Debian shape): ``pow_challenge`` arrives
-        with the challenge response as a cookie (when missing, the
-        challenge page is fetched once to obtain it); after solving,
-        the answer is returned via the ``pow_nonce`` cookie and the
-        original URL is retried. Cookies stay in instance memory and
-        are never persisted."""
-
-        ctype = challenge["type"]
-        if ctype == "varnish-pow":
-            pow_value = self._cookies.get("pow_challenge")
-            if pow_value is None:
-                self._reserve("challenge page fetch")
-                page_resp = self._request(
-                    self.base + BTS_CHALLENGE_PATH
-                    + "?original=" + urllib.parse.quote(url))
-                if "pow_challenge" not in self._cookies:
-                    raise BtsError(
-                        "challenge-unknown",
-                        "Varnish challenge presented no pow_challenge "
-                        "cookie (page status "
-                        f"{page_resp['status']}); refusing to guess")
-                pow_value = self._cookies["pow_challenge"]
-            solved = solve_varnish_pow(
-                pow_value, float(self.policy["max_pow_seconds"]))
-            if solved is None:
-                raise BtsError(
-                    "challenge",
-                    f"Varnish PoW not solved within "
-                    f"{self.policy['max_pow_seconds']}s CPU budget; "
-                    f"honest failure")
-            tries, digest, elapsed = solved
-            self._cookies["pow_nonce"] = str(tries)
-            self.challenge_trace.append({
-                "type": "debian-varnish-pow",
-                "difficulty": "sha256 first byte zero (diff=2)",
-                "solved": True, "cpu_seconds": round(elapsed, 3),
-                "tries": tries,
-                "pow_nonce_sha256":
-                    hashlib.sha256(str(tries).encode()).hexdigest(),
-                "cookie_names": sorted(self._cookies),
-                "note": "cookie values stay in memory only; nonce digest "
-                        "logged for audit",
-            })
-            self._reserve("retry after challenge")
-            retry = self._request(url, method=method, body=body,
-                                  extra_headers=extra_headers)
-            again = detect_challenge(retry["status"], retry["headers"],
-                                     retry["body"])
-            if again is not None:
-                raise BtsError("challenge",
-                               "challenge persisted after documented "
-                               "solve flow; honest failure")
-            return retry
-        if ctype != "pow-challenge":
-            raise BtsError("challenge",
-                           f"{ctype}: {challenge['detail']}")
-        anubis = extract_anubis_challenge(resp["body"])
-        if anubis is None:
-            raise BtsError(
-                "challenge-unknown",
-                f"PoW challenge detected ({challenge['detail']}) but its "
-                f"format is not a recognized documented flow; refusing to "
-                f"guess; body excerpt preserved by the managed caller")
-        challenge_str = str(anubis.get("challenge", ""))
-        try:
-            difficulty = int(anubis.get("difficulty", 0))
-        except (TypeError, ValueError):
-            difficulty = 0
-        if not challenge_str or difficulty <= 0:
-            raise BtsError("challenge-unknown",
-                           "Anubis challenge data missing challenge/"
-                           "difficulty fields")
-        solved = solve_hashcash(challenge_str, difficulty,
-                                float(self.policy["max_pow_seconds"]))
-        if solved is None:
-            raise BtsError(
-                "challenge",
-                f"hashcash not solved within "
-                f"{self.policy['max_pow_seconds']}s CPU budget "
-                f"(difficulty {difficulty}); honest failure")
-        nonce, digest, elapsed = solved
-        self.challenge_trace.append({
-            "type": "anubis-hashcash", "difficulty": difficulty,
-            "solved": True, "cpu_seconds": round(elapsed, 3),
-            "nonce_sha256": hashlib.sha256(nonce.encode()).hexdigest(),
-            "note": "nonce value not logged; only its digest for audit",
-        })
-        # Anubis documented submission endpoint (same-site fixed path;
-        # never model-controlled)
-        pass_url = (self.base
-                    + "/.within.website/x/cmd/anubis/api/pass-challenge")
-        self._reserve("challenge submission")
-        pass_resp = self._request(
-            pass_url, method="POST",
-            body=(f"challenge={urllib.parse.quote(challenge_str)}"
-                  f"&nonce={urllib.parse.quote(nonce)}"
-                  f"&hash={digest}"
-                  f"&redir={urllib.parse.quote(url)}"
-                  f"&elapsedMilliseconds=0").encode("utf-8"),
-            extra_headers={"Content-Type":
-                           "application/x-www-form-urlencoded"})
-        self.challenge_trace.append({
-            "type": "challenge-submission", "status": pass_resp["status"],
-            "cookie_names": sorted(self._cookies),
-        })
-        if pass_resp["status"] not in (200, 302, 303):
-            raise BtsError("challenge",
-                           f"challenge submission rejected "
-                           f"(HTTP {pass_resp['status']}); honest failure")
-        self._reserve("retry after challenge")
-        retry = self._request(url, method=method, body=body,
-                              extra_headers=extra_headers)
-        again = detect_challenge(retry["status"], retry["headers"],
-                                 retry["body"])
-        if again is not None:
-            raise BtsError("challenge",
-                           "challenge persisted after documented solve "
-                           "flow; honest failure")
-        return retry
+        return handle_challenge(
+            challenge, resp, url,
+            method=method, body=body, extra_headers=extra_headers,
+            cookies=self._cookies,
+            reserve=self._reserve,
+            request=self._request,
+            base=self.base,
+            max_pow_seconds=float(self.policy["max_pow_seconds"]),
+            challenge_trace=self.challenge_trace)
 
     # -- main entry ------------------------------------------------------
 
