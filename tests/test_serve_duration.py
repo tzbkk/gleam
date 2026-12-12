@@ -8,10 +8,13 @@ the anchor plus one period (pure addition, never a clock grid).
 
 from __future__ import annotations
 
+import time
 import unittest
 
 from gleam.core.result import UsageError
+from gleam.core.serve import duration as duration_module
 from gleam.core.serve.duration import (
+    COMPLETION_FORMAT,
     MIN_EVERY_S,
     next_due_epoch,
     parse_duration,
@@ -100,6 +103,21 @@ class NextDueEpochTest(unittest.TestCase):
         self.assertEqual(
             next_due_epoch("2026-11-28T14:37:21Z", 5400, 10.0), 1795882041.0
         )
+
+
+class CompletionFormatTest(unittest.TestCase):
+    """The one anchored-timestamp format is public (shared with state)."""
+
+    def test_constant_is_the_utc_second_resolution_format(self):
+        self.assertEqual(COMPLETION_FORMAT, "%Y-%m-%dT%H:%M:%SZ")
+
+    def test_it_is_the_format_next_due_epoch_parses(self):
+        anchor = time.strftime(COMPLETION_FORMAT, time.gmtime(1795876641))
+        self.assertEqual(anchor, "2026-11-28T14:37:21Z")
+        self.assertEqual(next_due_epoch(anchor, 3600, 0), 1795880241.0)
+
+    def test_constant_is_exported(self):
+        self.assertIn("COMPLETION_FORMAT", duration_module.__all__)
 
 
 if __name__ == "__main__":

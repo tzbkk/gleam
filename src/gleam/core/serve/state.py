@@ -42,7 +42,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Mapping
 
 from gleam.core.result import UsageError
-from gleam.core.serve.duration import _COMPLETION_FORMAT
+from gleam.core.serve.duration import COMPLETION_FORMAT
 from gleam.core.serve.model import TaskSpec
 
 STATE_FILENAME = "gleam-sigma.state.json"
@@ -281,7 +281,7 @@ def reconcile_in_flight(state: ServeState, tasks: Iterable[TaskSpec],
     failure count stay as they were and the note is cleared. Saves
     once when anything was recorded.
     """
-    finished = time.strftime(_COMPLETION_FORMAT, time.gmtime(restarted_at))
+    finished = time.strftime(COMPLETION_FORMAT, time.gmtime(restarted_at))
     paths = {task.name: task.path for task in tasks}
     recorded: list[str] = []
     for name, entry in state.snapshot()["tasks"].items():
@@ -325,7 +325,7 @@ def _is_timestamp(value: Any) -> bool:
     (``last_start`` or ``last_completion``; its one format definition,
     imported)."""
     try:
-        time.strptime(value, _COMPLETION_FORMAT)
+        time.strptime(value, COMPLETION_FORMAT)
     except (TypeError, ValueError):
         return False
     return True

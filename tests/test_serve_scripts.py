@@ -69,6 +69,20 @@ class CompileTest(SnippetHarness):
         self.assertEqual((expr.source, expr.where), ("added", WHERE))
         self.assertTrue(expr.program.is_expression)
 
+    def test_loop_bound_names_is_empty_without_a_loop(self):
+        snippet = compile_snippet("seen = []\nextra = 1\n", WHERE)
+        self.assertEqual(snippet.loop_bound_names(), set())
+
+    def test_loop_bound_names_collects_top_level_loop_targets(self):
+        source = ("counts = {}\nfor name in [\"a\", \"b\"]:\n"
+                  "    counts[name] = 1\nif ok:\n"
+                  "    for key, value in items:\n"
+                  "        counts[key] = value\nelse:\n"
+                  "    for z in []:\n        pass\n")
+        snippet = compile_snippet(source, WHERE)
+        self.assertEqual(snippet.loop_bound_names(),
+                         {"name", "key", "value", "z"})
+
     def test_blank_or_non_text_source_is_a_usage_error(self):
         for source in ("", "   \n\t", None, 7):
             expected = f"{WHERE}: expected a Starlark snippet, got {source!r}"

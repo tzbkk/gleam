@@ -216,6 +216,22 @@ def _write_bytes_atomic(path: str, data: bytes) -> None:
     os.replace(tmp, path)
 
 
+def _cleanup_partial(base: str, base_existed: bool, run_dir: str) -> None:
+    """Best-effort removal of everything a ``RunStore.create()`` call made.
+
+    Directories that existed before the attempt are never touched;
+    ``os.rmdir`` only succeeds on empty directories, so a store that
+    held other runs stays intact.
+    """
+    if os.path.isdir(run_dir):
+        shutil.rmtree(run_dir, ignore_errors=True)
+    if not base_existed and os.path.isdir(base):
+        try:
+            os.rmdir(base)
+        except OSError:
+            pass
+
+
 def observation_id_for(record: dict) -> str:
     """Content-addressed observation ID.
 
@@ -280,7 +296,7 @@ class RunStore:
             for sub in LAYOUT_DIRS:
                 os.mkdir(os.path.join(run_dir, sub))
         except OSError as exc:
-            store._cleanup_partial(base_existed, run_dir)
+            _cleanup_partial(store.base, base_existed, run_dir)
             raise StorageError(
                 f"could not create run directory {run_dir}: {exc}"
             ) from exc
@@ -288,22 +304,6 @@ class RunStore:
         store.run_dir = run_dir
         store.started_at = utc_now()
         return store
-
-    def _cleanup_partial(self, base_existed: bool,
-                         run_dir: str) -> None:
-        """Best-effort removal of everything this create() call made.
-
-        Directories that existed before the attempt are never touched;
-        ``os.rmdir`` only succeeds on empty directories, so a store that
-        held other runs stays intact.
-        """
-        if os.path.isdir(run_dir):
-            shutil.rmtree(run_dir, ignore_errors=True)
-        if not base_existed and os.path.isdir(self.base):
-            try:
-                os.rmdir(self.base)
-            except OSError:
-                pass
 
     # ---- in-run writes ------------------------------------------------------
 

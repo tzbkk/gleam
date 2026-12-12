@@ -76,6 +76,14 @@ class Snippet:
     where: str
     program: Any
 
+    def loop_bound_names(self) -> set[str]:
+        """Names a top-level ``for`` target binds as module globals.
+
+        They are loop bookkeeping, not assignments the snippet made, so
+        :func:`run_snippet` excludes them from the names it returns.
+        """
+        return _loop_bound(self.program._file.statements)
+
 
 @dataclass(frozen=True)
 class Expr:
@@ -264,7 +272,7 @@ def run_snippet(
             max_steps=MAX_STEPS,
             max_allocs=MAX_ALLOC_BYTES,
         )
-        loop_bound = _loop_bound(snippet.program._file.statements)
+        loop_bound = snippet.loop_bound_names()
         assigned = {
             name: _from_starlark(where, value)
             for name, value in module.globals.items()

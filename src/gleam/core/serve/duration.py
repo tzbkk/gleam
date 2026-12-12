@@ -21,12 +21,17 @@ import pytimeparse
 
 from gleam.core.result import UsageError
 
-__all__ = ["MIN_EVERY_S", "next_due_epoch", "parse_duration"]
+__all__ = [
+    "COMPLETION_FORMAT",
+    "MIN_EVERY_S",
+    "next_due_epoch",
+    "parse_duration",
+]
 
 MIN_EVERY_S = 60
 
 _DURATION = re.compile(r"[0-9]+(?:\.[0-9]+)?[smhdw]")
-_COMPLETION_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+COMPLETION_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 
 def parse_duration(text: Any, *, where: str, minimum_s: int) -> int:
@@ -49,5 +54,5 @@ def next_due_epoch(anchor: str | None, period_s: int, start: float) -> float:
     """Epoch of ``anchor`` + ``period_s``; ``start`` for a never-run task."""
     if anchor is None:
         return start
-    last = calendar.timegm(time.strptime(anchor, _COMPLETION_FORMAT))
+    last = calendar.timegm(time.strptime(anchor, COMPLETION_FORMAT))
     return float(last + period_s)
