@@ -85,48 +85,23 @@ Examples:
   python -m gleam serve --stop --store runs
 """
 
-# Dev notes: this module owns the flag surface and the process
-# lifecycle; the scheduling/panel capability lives in core.serve.
-# parser -> bind over the declarative flag surface (port range
-# validated there). run -> run mode ONLY (the blocking foreground
-# serve, returning the serve-stopped Result at shutdown); the
-# --stop/--status actions print plain text and return exit codes, so
-# they are handled by main() before run() and run() rejects action
-# flags with a usage error. Start path: refuse a store a live serve
-# already owns (its pid file) BEFORE recording the cycles a killed
-# serve left in flight (state.reconcile_in_flight), or the live
-# serve's running cycle reads as a killed one. Shutdown ladder:
-# first SIGINT/SIGTERM stops the HTTP server, requests the scheduler stop
-# (an in-flight child is brought down the scheduler's SIGTERM/grace/SIGKILL
-# ladder), joins both threads bounded, saves state, removes the pid file,
-# emits the Result; a SECOND signal SIGKILLs the in-flight child's group
-# immediately and hard-exits 130 (INT) / 143 (TERM) —
-# the one place gleam installs handlers (tests/test_faults.py
-# allowlists exactly this module). The in-flight child's pid is
-# observed through run_child's spawn_hook (a wrapper runner injects
-# it; the scheduler itself stays untouched). Cycle counters ride a
-# wrapper around ServeState.record_cycle (single writer: the
-# scheduler thread). Bind failure raises the module-private
-# _BindFailure: one stderr line, exit 1, no Result (S6). Exit codes:
-# usage/task-file/state -> 2; clean stop -> 0; bind failure -> 1;
-# second signal -> 130/143.
+# Dev notes: this entry owns the flag surface, the SIGINT/SIGTERM
+# handler pair (allowlisted alone in tests/test_faults.py), and the
+# --stop/--status CLI actions; the foreground lifecycle lives in
+# core.serve.runner and the /proc + pidfile backend in core.serve.proc.
+# _execute builds ServeDeps at call time so test patches on this module
+# keep intercepting every seam.
 
 from __future__ import annotations
 
 import os
 import signal
 import sys
-import threading
 import time
 from typing import Callable, Sequence
 
 from gleam.core.config import BoundConfig, bind
-from gleam.core.result import (
-    Result,
-    UsageError,
-    finalize,
-)
-from gleam.core.serve.duration import parse_duration
+from gleam.core.result import Result, UsageError
 from gleam.core.serve.http import make_panel_server
 from gleam.core.serve.proc import (
     DEFAULT_PROC_ROOT,
@@ -139,13 +114,15 @@ from gleam.core.serve.proc import (
     write_pidfile,
 )
 from gleam.core.serve.registry import load_tasks
-from gleam.core.serve.scheduler import (
-    STOP_WAIT_S,
-    Scheduler,
-    run_child,
-    sigkill_group,
+from gleam.core.serve.runner import (
+    KIND_SERVE_STOPPED,
+    BindFailure,
+    ChildTracker,
+    ServeDeps,
+    run_serve,
 )
-from gleam.core.serve.state import load_state, reconcile_in_flight
+from gleam.core.serve.scheduler import Scheduler
+from gleam.core.serve.state import load_state
 from gleam.core.verbose import make_verbose
 from gleam.entries._cli import emit_result
 from gleam.entries._human import problem_lines
@@ -160,45 +137,9 @@ __all__ = [
 ]
 
 _MODULE = "serve"
-
-#: Stable kind vocabulary of the serve entry (run mode's shutdown
-#: Result; the --stop/--status actions print text, never a Result).
-KIND_SERVE_STOPPED = "serve-stopped"
-
-#: The pid file inside the store root (S1): written right after the
-#: successful bind, removed at clean shutdown, self-cleaning when a
-#: --stop/--status discovery finds it stale.
 _PIDFILE = PIDFILE
-
-#: serve_forever poll cadence for the HTTP thread (fast shutdown).
-_POLL_INTERVAL_S = 0.05
-
-#: Bounded joins on the shutdown ladder. The scheduler's own worst
-#: case is the child ladder (30s grace) plus a cycle close, well
-#: under STOP_WAIT_S (35) + this margin.
-_JOIN_HTTP_S = 5.0
-_JOIN_SCHEDULER_S = STOP_WAIT_S + 10.0
-
-#: The process table root: discovery and --status enumeration read
-#: ``<root>/<pid>/cmdline`` and ``<root>/<pid>/stat``. Only Linux has
-#: one; tests point it at a fixture tree.
 _PROC = DEFAULT_PROC_ROOT
-
-#: Child statuses that mean the child was force-killed (timeout or
-#: shutdown interruption) — feeds the Result's child_forced_kill.
-_FORCED_CHILD_STATUSES = frozenset({"timeout", "interrupted"})
-
-
-class _BindFailure(Exception):
-    """The panel's address could not be bound: one stderr line and
-    exit 1, deliberately NOT a Result (S6: no Result is possible
-    before the serve loop exists)."""
-
-    def __init__(self, bind: str, port: int, cause: OSError) -> None:
-        super().__init__(
-            f"{_MODULE}: cannot listen on {bind}:{port}: {cause}")
-        self.bind = bind
-        self.port = port
+_BindFailure = BindFailure
 
 
 def parser(
@@ -206,13 +147,7 @@ def parser(
     env_file: str | None = None,
     **overrides: object,
 ) -> BoundConfig:
-    """Bind one serve call from argv/defaults.
-
-    The flag surface is declarative (``MODULE_SPECS["serve"]``);
-    unknown flags, stray positionals, and out-of-range ports raise
-    ``UsageError`` here. Serve defines no env key and no --env-file:
-    it reads nothing from .env.
-    """
+    """Bind one serve call from argv/defaults (``MODULE_SPECS["serve"]``)."""
     return bind(_MODULE, argv=argv, env_file=env_file, **overrides)
 
 
@@ -221,15 +156,9 @@ def run(
     env_file: str | None = None,
     **overrides: object,
 ) -> Result:
-    """Function API for RUN MODE with the same capability as
-    :func:`main`: loads the task files and state, binds the panel,
-    runs the scheduler, and returns the finalized serve-stopped
-    :class:`gleam.core.result.Result` once shutdown completes (the
-    caller renders it and maps the exit code). Blocking: it returns
-    only after a stop. The --stop/--status actions print text and
-    return exit codes instead of Results, so passing them here is a
-    usage error; drive them through :func:`main`.
-    """
+    """Function API for run mode: blocks until stopped and returns the
+    finalized serve-stopped Result. Action flags (--stop/--status) are
+    rejected here; drive them through :func:`main`."""
     config = parser(argv=argv, env_file=env_file, **overrides)
     if config.stop or config.status:
         raise UsageError(
@@ -246,174 +175,38 @@ def run(
 # ---------------------------------------------------------------------------
 
 
-class _ChildTracker:
-    """The in-flight child's process group, observed through
-    :func:`run_child`'s spawn_hook.
-
-    Holds a pid only while the wrapped runner is executing a child;
-    the clear-on-return keeps the window so small that a reaped-pid
-    race degrades into killpg's ProcessLookupError (passed), never a
-    wrong-process kill.
-    """
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._pgid: int | None = None
-
-    def note(self, pid: int) -> None:
-        with self._lock:
-            self._pgid = pid
-
-    def clear(self) -> None:
-        with self._lock:
-            self._pgid = None
-
-    def kill(self) -> None:
-        """SIGKILL the in-flight child's group, if any (second
-        signal: immediate escalation, no ladder)."""
-        with self._lock:
-            pgid = self._pgid
-        if pgid is not None:
-            sigkill_group(pgid)
-
-
-class _Counters:
-    """Result-data counters, fed by wrappers around the scheduler's
-    own calls (single writer: the scheduler thread; read by the main
-    thread only after it joined that thread)."""
-
-    def __init__(self) -> None:
-        self.tracker = _ChildTracker()
-        self.cycles = 0
-        self.completed = 0
-        self.forced_kills = 0
-
-    def observe_cycle(self, cycle: dict) -> None:
-        self.cycles += 1
-        if cycle["status"] == "completed":
-            self.completed += 1
-        self.forced_kills += sum(
-            1 for child in cycle["children"]
-            if child["status"] in _FORCED_CHILD_STATUSES)
-
-
-def _tracking_runner(counters: _Counters) -> Callable:
-    """A runner wrapper that routes the real :func:`run_child` and
-    feeds it a spawn_hook, so the scheduler's own call signature (and
-    therefore every landed fake runner) stays untouched."""
-    tracker = counters.tracker
-
-    def runner(argv: Sequence[str], **kwargs: object):
-        kwargs["spawn_hook"] = tracker.note
-        try:
-            return run_child(argv, **kwargs)
-        finally:
-            tracker.clear()
-
-    return runner
-
-
 def _execute(config: BoundConfig,
              verbose: Callable[[str], None]) -> Result:
-    """The foreground serve: load, bind, run, and shut down
-    gracefully (S6). Returns the serve-stopped Result; usage-class
-    failures raise before any thread starts, a store a live serve
-    already owns is refused, and a bind failure raises
-    :class:`_BindFailure` (no Result is possible)."""
-    store = config.store
-    started = time.time()
-    kill_after_s = parse_duration(config.kill_after,
-                                  where="flag --kill-after", minimum_s=1)
-    tasks = load_tasks(config.task)
-    state = load_state(store, [task.name for task in tasks])
-    pid, _, _ = _discover(store)
-    if pid is not None:
-        raise UsageError(
-            f"serve: store {store} is already served by pid {pid}; "
-            "stop it first (gleam serve --stop)")
-    for name in reconcile_in_flight(state, tasks, started):
-        verbose(f"task {name}: a cycle a killed serve left in flight "
-                "recorded interrupted")
-    verbose(f"tasks: {len(tasks)} loaded; kill-after {kill_after_s}s")
-    try:
-        server = make_panel_server(store, bind=config.bind, port=config.port)
-    except OSError as exc:
-        raise _BindFailure(config.bind, config.port, exc) from exc
-
-    counters = _Counters()
-    stop_event = threading.Event()
-    _install_signal_handlers(lambda signum: stop_event.set(),
-                             counters.tracker)
-
-    _write_pidfile(store)
-    verbose(f"pidfile {_PIDFILE} written")
-
-    original_record = state.record_cycle
-
-    def _counting_record(name: str, cycle: dict) -> None:
-        counters.observe_cycle(cycle)
-        original_record(name, cycle)
-
-    state.record_cycle = _counting_record
-    scheduler = Scheduler(store, tasks, state,
-                          runner=_tracking_runner(counters),
-                          kill_after_s=kill_after_s,
-                          verbose=verbose)
-    scheduler_thread = threading.Thread(
-        target=scheduler.run, name="gleam-serve-scheduler", daemon=True)
-    http_thread = threading.Thread(
-        target=server.serve_forever,
-        kwargs={"poll_interval": _POLL_INTERVAL_S},
-        name="gleam-serve-http", daemon=True)
-    scheduler_thread.start()
-    http_thread.start()
-    verbose(f"panel listening on http://{config.bind}:{config.port}")
-
-    stop_event.wait()
-
-    # Graceful ladder (S6): stop the HTTP server, stop the scheduler
-    # (an in-flight child goes down the scheduler's own
-    # SIGTERM/grace/SIGKILL ladder), join both threads bounded, save
-    # state, remove the pidfile, emit the Result.
-    verbose("stop requested; shutting down")
-    server.shutdown()
-    scheduler.request_stop()
-    scheduler.interrupt_child()
-    http_thread.join(_JOIN_HTTP_S)
-    scheduler_thread.join(_JOIN_SCHEDULER_S)
-    server.server_close()
-    state.save()
-    _remove_pidfile(store)
-    return finalize(Result(
-        status="ok",
-        kind=KIND_SERVE_STOPPED,
-        data={
-            "bind": config.bind,
-            "port": config.port,
-            "store": store,
-            "uptime_s": round(time.time() - started, 3),
-            "tasks_executed": counters.cycles,
-            "cycles_completed": counters.completed,
-            "http_requests": server.http_requests,
-            "child_forced_kill": counters.forced_kills,
-        },
-    ))
+    """Delegate the foreground lifecycle to :func:`run_serve` with
+    call-time seams resolved from this module's globals."""
+    deps = ServeDeps(
+        install_signal_handlers=lambda on_stop, tracker: (
+            _install_signal_handlers(on_stop, tracker)),
+        make_panel_server=lambda store, *, bind, port: (
+            make_panel_server(store, bind=bind, port=port)),
+        scheduler_cls=lambda *args, **kwargs: Scheduler(*args, **kwargs),
+        write_pidfile=lambda store: _write_pidfile(store),
+        remove_pidfile=lambda store: _remove_pidfile(store),
+        discover=lambda store: _discover(store),
+        load_tasks=lambda paths: load_tasks(paths),
+        load_state=lambda store, names: load_state(store, names),
+        clock=lambda: time.time(),
+        verbose=verbose,
+        pidfile_name=_PIDFILE,
+    )
+    return run_serve(config, deps=deps)
 
 
 def _install_signal_handlers(
     on_stop: Callable[[int], None],
-    tracker: _ChildTracker,
+    tracker: ChildTracker,
 ) -> None:
     """Install the serve SIGINT/SIGTERM handlers (main thread only).
 
-    The FIRST signal invokes ``on_stop(signum)`` (the run loop then
-    walks the graceful ladder in the main thread); any LATER signal
-    escalates immediately: SIGKILL the in-flight child's process
-    group and ``os._exit(128 + signum)`` (130 for SIGINT, 143 for
-    SIGTERM) — the pid file may then be stale, which the next
-    --stop/--status discovery self-cleans. This is the only place
-    gleam installs handlers (tests/test_faults.py pins that
-    contract with exactly this module allowlisted)."""
+    First signal invokes ``on_stop(signum)`` for the graceful ladder;
+    any later signal SIGKILLs the in-flight child's group and hard-exits
+    130 (SIGINT) / 143 (SIGTERM). This module is the sole allowlisted
+    signal-handler installer in gleam (tests/test_faults.py)."""
     stopping: dict[str, bool] = {"stopping": False}
 
     def handler(signum: int, frame: object) -> None:
