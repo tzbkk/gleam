@@ -339,10 +339,15 @@ def _execute(config: BoundConfig,
         server = make_panel_server(store, bind=config.bind, port=config.port)
     except OSError as exc:
         raise _BindFailure(config.bind, config.port, exc) from exc
+
+    counters = _Counters()
+    stop_event = threading.Event()
+    _install_signal_handlers(lambda signum: stop_event.set(),
+                             counters.tracker)
+
     _write_pidfile(store)
     verbose(f"pidfile {_PIDFILE} written")
 
-    counters = _Counters()
     original_record = state.record_cycle
 
     def _counting_record(name: str, cycle: dict) -> None:
@@ -364,9 +369,6 @@ def _execute(config: BoundConfig,
     http_thread.start()
     verbose(f"panel listening on http://{config.bind}:{config.port}")
 
-    stop_event = threading.Event()
-    _install_signal_handlers(lambda signum: stop_event.set(),
-                             counters.tracker)
     stop_event.wait()
 
     # Graceful ladder (S6): stop the HTTP server, stop the scheduler

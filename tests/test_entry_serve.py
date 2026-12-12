@@ -859,6 +859,79 @@ class RunModeUnitTests(unittest.TestCase):
         self.assertIn("serve: stopped", out)
         self.assertIn("cycles run: 0", out)
 
+    def test_signal_handlers_installed_before_pidfile_and_panel_serve(self):
+        """SIGINT/SIGTERM handlers are installed before the pid file is
+        published and before the panel starts serving, so a stop arriving
+        through the pid file or panel cannot kill serve with SIG_DFL."""
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            previous = signal.getsignal(sig)
+            self.addCleanup(signal.signal, sig, previous)
+            signal.signal(sig, signal.SIG_DFL)
+
+        store = make_store()
+        task = make_tasks({"store-check.yml": IDLE_TASK})[0]
+        served = threading.Event()
+        seen: dict[str, object] = {}
+        installed: dict[str, object] = {}
+        stop_threads: list[threading.Thread] = []
+
+        class RecordingPanelServer(FakePanelServer):
+            def serve_forever(self, **kwargs):
+                seen["serve_forever_sigterm"] = signal.getsignal(
+                    signal.SIGTERM)
+                seen["serve_forever_sigint"] = signal.getsignal(
+                    signal.SIGINT)
+                served.set()
+
+        real_write_pidfile = serve_mod._write_pidfile
+        real_install = serve_mod._install_signal_handlers
+
+        def record_pidfile(target_store: str) -> None:
+            seen["pidfile_sigterm"] = signal.getsignal(signal.SIGTERM)
+            seen["pidfile_sigint"] = signal.getsignal(signal.SIGINT)
+            real_write_pidfile(target_store)
+
+        def install_and_stop(on_stop, tracker) -> None:
+            real_install(on_stop, tracker)
+            installed["sigterm"] = signal.getsignal(signal.SIGTERM)
+            installed["sigint"] = signal.getsignal(signal.SIGINT)
+
+            def trigger() -> None:
+                served.wait(timeout=5.0)
+                handler = installed["sigterm"]
+                if callable(handler):
+                    handler(signal.SIGTERM, None)
+                else:
+                    on_stop(signal.SIGTERM)
+
+            thread = threading.Thread(target=trigger, daemon=True)
+            stop_threads.append(thread)
+            thread.start()
+
+        with patch("gleam.entries.serve.make_panel_server",
+                   return_value=RecordingPanelServer()), \
+                patch("gleam.entries.serve.Scheduler", FakeScheduler), \
+                patch("gleam.entries.serve._write_pidfile",
+                      side_effect=record_pidfile), \
+                patch("gleam.entries.serve._install_signal_handlers",
+                      side_effect=install_and_stop):
+            result = run(argv=["--store", store, "--task", task])
+
+        for thread in stop_threads:
+            thread.join(timeout=5.0)
+
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.kind, KIND_SERVE_STOPPED)
+        self.assertTrue(served.is_set())
+        self.assertTrue(callable(installed["sigterm"]))
+        self.assertIsNot(installed["sigterm"], signal.SIG_DFL)
+        self.assertIsNot(seen["pidfile_sigterm"], signal.SIG_DFL)
+        self.assertIs(seen["pidfile_sigterm"], installed["sigterm"])
+        self.assertIsNot(seen["serve_forever_sigterm"], signal.SIG_DFL)
+        self.assertIs(seen["serve_forever_sigterm"], installed["sigterm"])
+        self.assertIs(seen["pidfile_sigint"], installed["sigint"])
+        self.assertIs(seen["serve_forever_sigint"], installed["sigint"])
+
 
 # ---------------------------------------------------------------------------
 # offline E2E #1: SIGINT graceful stop
