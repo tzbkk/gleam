@@ -80,7 +80,7 @@ def _candidate_addresses(host: str) -> list[str]:
     return v4 + v6
 
 
-def _public_address(host: str) -> str:
+def public_address(host: str) -> str:
     """Resolve host and return the first address passing the public-unicast
     checks; raise FetchError when no candidate qualifies."""
 
@@ -113,12 +113,12 @@ def check_host(host: str) -> HostCheck:
     literals): allowed hosts carry the pinned address to connect to."""
 
     try:
-        return HostCheck(host, True, address=_public_address(host))
+        return HostCheck(host, True, address=public_address(host))
     except FetchError as exc:
         return HostCheck(host, False, error_kind=exc.kind, reason=exc.message)
 
 
-def _validate_url(url: str) -> urllib.parse.ParseResult:
+def validate_url(url: str) -> urllib.parse.ParseResult:
     """Validate URL shape; every malformation (including IPv6/port parsing
     ValueErrors) becomes a FetchError so a single bad endpoint never aborts
     the whole round with an uncaught exception."""
@@ -149,7 +149,7 @@ def origin_key(url_or_parsed) -> str | None:
     """Normalized origin key (scheme://host:port); None for malformed input."""
 
     try:
-        parsed = (_validate_url(url_or_parsed)
+        parsed = (validate_url(url_or_parsed)
                   if isinstance(url_or_parsed, str) else url_or_parsed)
     except FetchError:
         return None

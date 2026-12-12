@@ -503,9 +503,9 @@ def patch_transport(testcase, route):
     FakeConnection.instances = []
     FakeConnection.route = staticmethod(route)
     testcase.patches = [
-        mock.patch("gleam.core.sources.bts.client._public_address",
+        mock.patch("gleam.core.sources.bts.client.public_address",
                    lambda host: "203.0.113.9"),
-        mock.patch("gleam.core.sources.bts.client._open_connection",
+        mock.patch("gleam.core.sources.bts.client.open_connection",
                    lambda scheme, host, port, pinned_ip, timeout:
                    FakeConnection(scheme, host, port, pinned_ip, timeout)),
     ]

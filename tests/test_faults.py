@@ -443,7 +443,7 @@ class TransportFaults(unittest.TestCase):
                                {"url": "http://93.184.216.34/x"}),
                 prose_result("host unreachable; stopping"),
             ])
-            with patch("gleam.core.transport.net._open_connection",
+            with patch("gleam.core.transport.net.open_connection",
                        return_value=RefusedConnection()), \
                     model_patch(script):
                 result = inv.run(**run_kwargs(store))

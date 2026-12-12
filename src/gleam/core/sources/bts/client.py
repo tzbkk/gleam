@@ -38,7 +38,7 @@ Frozen semantics:
   ``UsageError``.
 
 No test-only injection seams exist: tests patch
-``_open_connection`` / ``_public_address`` at this module boundary
+``open_connection`` / ``public_address`` at this module boundary
 (the connection primitives are the transport-internal seams prepared
 for this adapter).
 """
@@ -58,8 +58,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from gleam.core.result import DiagnosticItem, UsageError
-from gleam.core.transport.net import _open_connection
-from gleam.core.transport.safety import FetchError, _public_address, _validate_url
+from gleam.core.transport import (FetchError, open_connection, public_address,
+                                  validate_url)
 from gleam.core.verbose import QUIET, robots_line
 
 from .challenge import (
@@ -244,7 +244,7 @@ class BtsClient:
                  extra_headers: dict | None = None,
                  max_bytes: int | None = None) -> dict:
         try:
-            parsed = _validate_url(url)
+            parsed = validate_url(url)
         except FetchError as exc:
             raise BtsError("unsafe-destination", exc.message) from exc
         if (parsed.hostname or "").lower() not in BTS_ALLOWED_HOSTS:
@@ -253,7 +253,7 @@ class BtsClient:
         host = parsed.hostname
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
         try:
-            pinned_ip = _public_address(host)
+            pinned_ip = public_address(host)
         except FetchError as exc:
             # DNS/address failures are transport failures (honest kind)
             raise BtsError("transport-error",
@@ -262,8 +262,8 @@ class BtsClient:
         if parsed.query:
             path += "?" + parsed.query
         self._throttle()
-        conn = _open_connection(parsed.scheme, host, port, pinned_ip,
-                                float(self.policy["timeout_s"]))
+        conn = open_connection(parsed.scheme, host, port, pinned_ip,
+                               float(self.policy["timeout_s"]))
         headers = {
             "User-Agent": self.policy["user_agent"],
             "Accept": "*/*",

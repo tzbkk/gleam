@@ -14,7 +14,11 @@ from unittest import mock
 from gleam.core import transport
 from gleam.core.transport import extract as extract_mod
 from gleam.core.transport import safety
-from gleam.core.transport.net import DEFAULT_POLICY, Fetcher
+from gleam.core.transport import net as net_mod
+from gleam.core.transport import (FetchError, open_connection, public_address,
+                                  validate_url)
+from gleam.core.transport.net import (DEFAULT_POLICY, Fetcher,
+                                      PinnedHTTPConnection)
 from gleam.core.transport.extract import extract_text
 from gleam.core.transport.outcomes import (ABSTAIN, ABSTAIN_KINDS, HTTP_ERROR,
                                            OK, OUTCOMES, TRANSPORT_ERROR,
@@ -96,7 +100,7 @@ def patch_env(testcase, dns_records, route):
     patchers = [
         mock.patch("gleam.core.transport.safety.socket.getaddrinfo",
                    fake_dns(dns_records)),
-        mock.patch("gleam.core.transport.net._open_connection", conn_factory),
+        mock.patch("gleam.core.transport.net.open_connection", conn_factory),
     ]
     for p in patchers:
         p.start()
@@ -169,6 +173,34 @@ class CheckHostTest(unittest.TestCase):
             verdict = safety.check_host("dual.example")
         self.assertTrue(verdict.allowed, verdict.reason)
         self.assertEqual(verdict.address, PUBLIC_IP)
+
+
+# --------------------------------------------------------- public API surface
+
+class PublicApiSurfaceTest(unittest.TestCase):
+    """The connection/SSRF primitives are importable directly from the
+    ``gleam.core.transport`` package (the public surface), and the
+    package-level names behave as the module-level ones."""
+
+    def test_package_re_exports_the_module_objects(self):
+        self.assertIs(transport.open_connection, net_mod.open_connection)
+        self.assertIs(transport.public_address, safety.public_address)
+        self.assertIs(transport.validate_url, safety.validate_url)
+
+    def test_validate_url_accepts_and_rejects(self):
+        parsed = validate_url("https://example.com/path?q=1")
+        self.assertEqual(parsed.scheme, "https")
+        self.assertEqual(parsed.hostname, "example.com")
+        with self.assertRaises(FetchError):
+            validate_url("file:///etc/passwd")
+
+    def test_public_address_resolves_public_literal_offline(self):
+        self.assertEqual(public_address(PUBLIC_IP), PUBLIC_IP)
+
+    def test_open_connection_builds_pinned_http_connection(self):
+        conn = open_connection("http", "example.com", 80, PUBLIC_IP, 5.0)
+        self.assertIsInstance(conn, PinnedHTTPConnection)
+        self.assertEqual(conn._pinned_ip, PUBLIC_IP)
 
 
 # ------------------------------------------------------------- fetching

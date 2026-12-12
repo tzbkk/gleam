@@ -43,7 +43,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import assert_never
 
-from .safety import FetchError, _public_address, _validate_url, origin_key
+from .safety import FetchError, origin_key, public_address, validate_url
 from ..user_agent import USER_AGENT
 from ..verbose import QUIET, robots_line
 
@@ -113,8 +113,8 @@ def _ssl_context() -> ssl.SSLContext:
     return _SSL_CONTEXT
 
 
-def _open_connection(scheme: str, host: str, port: int, pinned_ip: str,
-                     timeout: float):
+def open_connection(scheme: str, host: str, port: int, pinned_ip: str,
+                    timeout: float):
     """Connection factory; tests inject fake connections by replacing it."""
 
     if scheme == "https":
@@ -136,15 +136,15 @@ def _response_headers(response) -> dict:
 def _single_request(url: str, timeout: float, max_bytes: int, user_agent: str,
                     method: str = "GET",
                     extra_headers: dict | None = None) -> HopResult:
-    parsed = _validate_url(url)
+    parsed = validate_url(url)
     host = parsed.hostname
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    pinned_ip = _public_address(host)
+    pinned_ip = public_address(host)
     path = parsed.path or "/"
     if parsed.query:
         path += "?" + parsed.query
 
-    conn = _open_connection(parsed.scheme, host, port, pinned_ip, timeout)
+    conn = open_connection(parsed.scheme, host, port, pinned_ip, timeout)
     headers = {
         "User-Agent": user_agent,
         "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5",
@@ -326,7 +326,7 @@ class Fetcher:
                 raise FetchError("transport-error",
                                  "robots redirect without Location header")
             target = urllib.parse.urljoin(current, location)
-            _validate_url(target)  # re-validate scheme/userinfo per hop; the
+            validate_url(target)  # re-validate scheme/userinfo per hop; the
             current = target       # address check happens inside the request
         raise FetchError("redirect-cap",
                          f"robots fetch exceeded max redirects "
@@ -422,7 +422,7 @@ class Fetcher:
         """robots verdict for one URL; rules are cached per origin, the
         path is judged fresh every time."""
 
-        parsed = _validate_url(url)
+        parsed = validate_url(url)
         host = (parsed.hostname or "").lower()
         if host in self.exempt_hosts:
             # No robots.txt fetch, no abstain logic for listed
@@ -462,7 +462,7 @@ class Fetcher:
         """
 
         try:
-            _validate_url(url)
+            validate_url(url)
         except FetchError as exc:
             return FetchOutcome(ok=False, error={"kind": exc.kind,
                                                  "message": exc.message})
@@ -489,7 +489,7 @@ class Fetcher:
                     hop = self._request_counted(current, headers=headers)
                 except FetchError as exc:
                     # Address pinning failed inside the request (raised
-                    # by _public_address before any connection); only
+                    # by public_address before any connection); only
                     # the two address-rejection kinds narrate a dns line
                     if exc.kind in ("unsafe-destination", "dns-error"):
                         self._verbose(
@@ -517,7 +517,7 @@ class Fetcher:
                     target = urllib.parse.urljoin(current, location)
                     # Full re-validation on every hop (scheme/userinfo/DNS/
                     # public address); any unsafe hop aborts the fetch
-                    _validate_url(target)
+                    validate_url(target)
                     chain.append({"from": current, "to": target,
                                   "status": hop.status})
                     current = target
