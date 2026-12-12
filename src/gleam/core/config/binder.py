@@ -17,9 +17,8 @@ validates itself at import time. Required-ness and mode exclusivity are
 entry-layer concerns and are deliberately not checked here.
 
 This module never reads the process environment; the only file
-inputs are the env file itself and, for the investigate entry, the
-operator-owned robots exemption list
-(:func:`load_robots_exempt_hosts`).
+input is the env file itself. The operator-owned robots exemption
+list parser lives in :mod:`gleam.core.config.env`.
 """
 
 from __future__ import annotations
@@ -48,7 +47,6 @@ __all__ = [
     "bind",
     "bind_keys",
     "coerce_param_value",
-    "load_robots_exempt_hosts",
 ]
 
 _INT_TEXT = re.compile(r"[+-]?[0-9]+\Z")
@@ -56,10 +54,6 @@ _FLOAT_TEXT = re.compile(
     r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\Z"
 )
 _BUG_ID_MAX = 9_999_999
-#: Hostname-list entry shape: letters/digits/hyphens per label,
-#: dot-separated with at least one dot — and nothing else (no scheme,
-#: path, port, wildcard, or whitespace can match).
-_EXEMPT_HOST = re.compile(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\Z")
 
 
 class BoundConfig:
@@ -496,42 +490,3 @@ def bind_keys(
             choices=key_spec.choices,
         )
     return resolved
-
-
-def load_robots_exempt_hosts(path: str | Path) -> frozenset[str]:
-    """Read the operator-owned robots.txt exemption list.
-
-    One hostname per line, lowercased into a frozenset; ``#`` comment
-    lines and blank lines are ignored. An absent file is the normal
-    no-exemptions case (empty frozenset). Any other line that is not a
-    bare dot-containing hostname (letters/digits/hyphens/dots only —
-    no scheme, path, port, wildcard, or whitespace) raises
-    :class:`gleam.core.result.UsageError` naming the file, the line
-    number, and the offending text (the exit-2 startup path; no run is
-    created).
-    """
-
-    file_path = Path(path)
-    try:
-        text = file_path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return frozenset()
-    except OSError as exc:
-        raise UsageError(
-            f"robots exemption file {str(path)!r} is not readable: "
-            f"{type(exc).__name__}: {exc}"
-        ) from exc
-    hosts: set[str] = set()
-    for number, line in enumerate(text.splitlines(), start=1):
-        if not line or line.startswith("#"):
-            continue
-        if not _EXEMPT_HOST.fullmatch(line):
-            raise UsageError(
-                f"robots exemption file {str(path)!r} line {number}: "
-                f"invalid hostname entry {line!r} (expected a bare "
-                f"hostname: letters/digits/hyphens/dots with at least "
-                f"one dot; no scheme, path, port, wildcard, or "
-                f"whitespace)"
-            )
-        hosts.add(line.lower())
-    return frozenset(hosts)

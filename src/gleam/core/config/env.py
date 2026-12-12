@@ -41,6 +41,7 @@ __all__ = [
     "parse_env_text",
     "parse_env_file",
     "load_default_env",
+    "load_robots_exempt_hosts",
 ]
 
 #: File name of the default env file in the current working directory
@@ -49,6 +50,10 @@ DEFAULT_ENV_NAME = ".env"
 
 _KEY_SHAPE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 _BOM = "\ufeff"
+#: Hostname-list entry shape: letters/digits/hyphens per label,
+#: dot-separated with at least one dot — and nothing else (no scheme,
+#: path, port, wildcard, or whitespace can match).
+_EXEMPT_HOST = re.compile(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\Z")
 
 
 class EnvSyntaxError(UsageError):
@@ -150,3 +155,42 @@ def load_default_env() -> dict[str, str]:
             f"default env file is not valid UTF-8: {path}: {exc}"
         ) from None
     return parse_env_text(text, origin=str(path))
+
+
+def load_robots_exempt_hosts(path: str | Path) -> frozenset[str]:
+    """Read the operator-owned robots.txt exemption list.
+
+    One hostname per line, lowercased into a frozenset; ``#`` comment
+    lines and blank lines are ignored. An absent file is the normal
+    no-exemptions case (empty frozenset). Any other line that is not a
+    bare dot-containing hostname (letters/digits/hyphens/dots only —
+    no scheme, path, port, wildcard, or whitespace) raises
+    :class:`gleam.core.result.UsageError` naming the file, the line
+    number, and the offending text (the exit-2 startup path; no run is
+    created).
+    """
+
+    file_path = Path(path)
+    try:
+        text = file_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return frozenset()
+    except OSError as exc:
+        raise UsageError(
+            f"robots exemption file {str(path)!r} is not readable: "
+            f"{type(exc).__name__}: {exc}"
+        ) from exc
+    hosts: set[str] = set()
+    for number, line in enumerate(text.splitlines(), start=1):
+        if not line or line.startswith("#"):
+            continue
+        if not _EXEMPT_HOST.fullmatch(line):
+            raise UsageError(
+                f"robots exemption file {str(path)!r} line {number}: "
+                f"invalid hostname entry {line!r} (expected a bare "
+                f"hostname: letters/digits/hyphens/dots with at least "
+                f"one dot; no scheme, path, port, wildcard, or "
+                f"whitespace)"
+            )
+        hosts.add(line.lower())
+    return frozenset(hosts)

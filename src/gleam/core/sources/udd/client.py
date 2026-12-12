@@ -345,6 +345,46 @@ class UddClient:
         # unset); process-stream only, never a Result payload.
         self._verbose = verbose or QUIET
 
+    def _run_readonly_envelope(self, statements, params, template_version):
+        """Run one read-only driver request inside the shared envelope.
+
+        Builds the :class:`DriverRequest` under the policy caps,
+        narrates the connect line, times the single run, and returns
+        ``(outcome, base, error)``: the raw driver outcome, the result
+        meta fields every success and failure carries (``fetched_at``,
+        ``duration_s``, ``dsn_display``, ``template_version``,
+        ``response_sha256``), and the classified driver failure as a
+        :class:`DiagnosticItem` (``None`` on success).
+        """
+        request = DriverRequest(
+            dsn=self.dsn, policy=self.policy, statements=statements,
+            params=params,
+            caps=ResultCaps(
+                max_cell_chars=self.policy.max_cell_chars,
+                max_total_row_chars=self.policy.max_total_row_chars))
+        self._verbose(f"connect {_connect_target(self.dsn)}")
+        started = time.monotonic()
+        outcome = run_readonly(request)
+        base = dict(
+            fetched_at=_utc_now(),
+            duration_s=round(time.monotonic() - started, 3),
+            dsn_display=dsn_display(self.dsn),
+            template_version=template_version,
+            response_sha256=_response_digest(outcome))
+        if isinstance(outcome, DriverFailure):
+            details: dict[str, Any] = {
+                "dsn_display": base["dsn_display"],
+                "duration_s": base["duration_s"],
+            }
+            if outcome.notes:
+                details["driver_notes"] = list(outcome.notes)
+            error = DiagnosticItem(
+                code=outcome.code, message=outcome.message,
+                where=WHERE, details=details)
+        else:
+            error = None
+        return outcome, base, error
+
     def query(self, datasets, source: str, release: str | None = None,
               limit: int | None = None) -> UddResult:
         """Run one bounded read-only query for one source package.
@@ -382,38 +422,13 @@ class UddClient:
         params = {"source": pkg, "release": rel or "",
                   "limit1": lim + 1}
 
-        def _base(**extra: Any) -> dict[str, Any]:
-            return dict(
-                source=pkg, release=rel, datasets=tuple(ds_list),
-                dsn_display=dsn_display(self.dsn),
-                template_version=DATASETS_TEMPLATE_VERSION,
-                fetched_at=_utc_now(), **extra)
+        outcome, base, error = self._run_readonly_envelope(
+            statements, params, DATASETS_TEMPLATE_VERSION)
+        base = dict(source=pkg, release=rel, datasets=tuple(ds_list),
+                    **base)
 
-        request = DriverRequest(
-            dsn=self.dsn, policy=self.policy, statements=statements,
-            params=params,
-            caps=ResultCaps(
-                max_cell_chars=self.policy.max_cell_chars,
-                max_total_row_chars=self.policy.max_total_row_chars))
-        self._verbose(f"connect {_connect_target(self.dsn)}")
-        started = time.monotonic()
-        outcome = run_readonly(request)
-        duration = round(time.monotonic() - started, 3)
-        sha = _response_digest(outcome)
-
-        if isinstance(outcome, DriverFailure):
-            details: dict[str, Any] = {
-                "dsn_display": dsn_display(self.dsn),
-                "duration_s": duration,
-            }
-            if outcome.notes:
-                details["driver_notes"] = list(outcome.notes)
-            return UddResult(
-                status="failed",
-                errors=[DiagnosticItem(
-                    code=outcome.code, message=outcome.message,
-                    where=WHERE, details=details)],
-                **_base(duration_s=duration, response_sha256=sha))
+        if error is not None:
+            return UddResult(status="failed", errors=[error], **base)
 
         # Statement attribution: the meta statement (owner None)
         # feeds ``server``; each dataset statement owns its rows.
@@ -489,7 +504,7 @@ class UddClient:
                     "server_now": meta.get("server_now")}
             if meta else None,
             notes=notes,
-            **_base(duration_s=duration, response_sha256=sha))
+            **base)
 
     def sql(self, statements: Sequence[Any], *,
             max_rows: int = DEFAULT_MAX_SQL_ROWS) -> UddSqlResult:
@@ -521,38 +536,11 @@ class UddClient:
             driver_statements.append((f"names:{index}", names_sql))
             driver_statements.append((f"rows:{index}", rows_sql))
 
-        request = DriverRequest(
-            dsn=self.dsn, policy=self.policy, statements=driver_statements,
-            params={"limit1": lim + 1},
-            caps=ResultCaps(
-                max_cell_chars=self.policy.max_cell_chars,
-                max_total_row_chars=self.policy.max_total_row_chars))
-        self._verbose(f"connect {_connect_target(self.dsn)}")
-        started = time.monotonic()
-        outcome = run_readonly(request)
-        duration = round(time.monotonic() - started, 3)
-        sha = _response_digest(outcome)
+        outcome, base, error = self._run_readonly_envelope(
+            driver_statements, {"limit1": lim + 1}, SQL_TEMPLATE_VERSION)
 
-        def _base() -> dict[str, Any]:
-            return dict(
-                fetched_at=_utc_now(), duration_s=duration,
-                dsn_display=dsn_display(self.dsn),
-                template_version=SQL_TEMPLATE_VERSION,
-                response_sha256=sha)
-
-        if isinstance(outcome, DriverFailure):
-            details: dict[str, Any] = {
-                "dsn_display": dsn_display(self.dsn),
-                "duration_s": duration,
-            }
-            if outcome.notes:
-                details["driver_notes"] = list(outcome.notes)
-            return UddSqlResult(
-                status="failed",
-                errors=[DiagnosticItem(
-                    code=outcome.code, message=outcome.message,
-                    where=WHERE, details=details)],
-                **_base())
+        if error is not None:
+            return UddSqlResult(status="failed", errors=[error], **base)
 
         names: dict[int, tuple[str, ...]] = {}
         rows_by_index: dict[int, list] = {}
@@ -586,9 +574,9 @@ class UddClient:
                         errors=[DiagnosticItem(
                             code="udd-sql-decode-error",
                             message=f"--sql #{index}: {exc}", where=WHERE,
-                            details={"dsn_display": dsn_display(self.dsn),
-                                     "duration_s": duration})],
-                        **_base())
+                            details={"dsn_display": base["dsn_display"],
+                                     "duration_s": base["duration_s"]})],
+                        **base)
                 decoded.append(payload)
                 provenance.append(f"udd:sql#{index}#row={number}")
             executed.append(UddSqlStatement(
@@ -621,4 +609,4 @@ class UddClient:
         ]
         return UddSqlResult(
             status="ok", statements=executed, provenance=provenance,
-            row_count=total, truncated=truncated, notes=notes, **_base())
+            row_count=total, truncated=truncated, notes=notes, **base)

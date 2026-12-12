@@ -29,6 +29,7 @@ from gleam.core.config import (
     coerce_param_value,
     load_robots_exempt_hosts,
 )
+from gleam.core.config import env as config_env
 from gleam.core.result import UsageError
 from gleam.entries.investigate import build_config
 
@@ -569,6 +570,10 @@ class RobotsExemptFileTest(unittest.TestCase):
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         self.enterContext(chdir(tmp))
         self.dir = Path(tmp)
+
+    def test_env_module_owns_load_robots_exempt_hosts(self):
+        self.assertIs(config_env.load_robots_exempt_hosts,
+                      load_robots_exempt_hosts)
 
     def test_valid_file_comments_blanks_and_mixed_case(self):
         (self.dir / "robots-exempt.txt").write_text(

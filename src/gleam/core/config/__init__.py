@@ -33,13 +33,13 @@ from gleam.core.config.binder import (
     bind,
     bind_keys,
     coerce_param_value,
-    load_robots_exempt_hosts,
 )
 from gleam.core.config.env import (
     DEFAULT_ENV_NAME,
     EnvFileError,
     EnvSyntaxError,
     load_default_env,
+    load_robots_exempt_hosts,
     parse_env_file,
     parse_env_text,
 )
