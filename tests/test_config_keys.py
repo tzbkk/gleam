@@ -21,6 +21,8 @@ from gleam.core.config import (
     ENV_KEYS,
     MODULES,
     MODULE_SPECS,
+    ParamSpec,
+    coerce_param_value,
     load_robots_exempt_hosts,
 )
 from gleam.core.result import UsageError
@@ -452,6 +454,70 @@ class SpecReuseAndBoundariesTest(unittest.TestCase):
         )
         self.assertEqual(bug_id.kind, "bug_id")
         self.assertIsNone(bug_id.env_key)
+
+class CoerceParamValueTest(unittest.TestCase):
+    """The public per-param coercion helper."""
+
+    def param(self, module: str, name: str) -> ParamSpec:
+        return next(p for p in MODULE_SPECS[module] if p.name == name)
+
+    def test_env_backed_param_uses_the_closed_table_authority(self):
+        # model_max_tokens defers kind/default/range to
+        # GLEAM_MODEL_MAX_TOKENS (8192 default, cap 65536); the param
+        # itself carries none of that.
+        param = self.param("investigate", "model_max_tokens")
+        self.assertIsNotNone(param.env_key)
+        self.assertIsNone(param.default)
+        self.assertEqual(
+            coerce_param_value(param, "8192", "flag --model-max-tokens"),
+            8192)
+        self.assertEqual(
+            coerce_param_value(param, 4096, "argument model_max_tokens"),
+            4096)
+        with self.assertRaises(UsageError) as caught:
+            coerce_param_value(param, 70000, "flag --model-max-tokens")
+        self.assertEqual(
+            str(caught.exception),
+            "flag --model-max-tokens: must be at most 65536, got 70000")
+        self.assertEqual(caught.exception.exit_code, 2)
+
+    def test_param_only_constraints_apply(self):
+        # udd --limit has no env key: its own 1..50 int contract rules.
+        param = self.param("udd", "limit")
+        self.assertIsNone(param.env_key)
+        self.assertEqual(coerce_param_value(param, "25", "flag --limit"), 25)
+        self.assertEqual(coerce_param_value(param, 50, "flag --limit"), 50)
+        with self.assertRaises(UsageError) as caught:
+            coerce_param_value(param, 0, "flag --limit")
+        self.assertEqual(
+            str(caught.exception), "flag --limit: must be at least 1, got 0")
+        with self.assertRaises(UsageError) as caught:
+            coerce_param_value(param, 51, "flag --limit")
+        self.assertEqual(
+            str(caught.exception), "flag --limit: must be at most 50, got 51")
+
+    def test_boolean_param_requires_a_real_bool(self):
+        param = self.param("investigate", "no_bts")
+        self.assertTrue(param.boolean)
+        self.assertIs(coerce_param_value(param, True, "flag --no-bts"), True)
+        self.assertIs(coerce_param_value(param, False, "flag --no-bts"), False)
+        for raw in ("true", "yes", 1, None):
+            with self.subTest(raw=raw):
+                with self.assertRaises(UsageError) as caught:
+                    coerce_param_value(param, raw, "flag --no-bts")
+                self.assertEqual(
+                    str(caught.exception),
+                    f"flag --no-bts: expected a boolean, got {raw!r}")
+                self.assertEqual(caught.exception.exit_code, 2)
+
+    def test_usage_error_formatting_names_the_label(self):
+        param = self.param("bts", "source")
+        with self.assertRaises(UsageError) as caught:
+            coerce_param_value(param, "xml", "flag --source")
+        self.assertEqual(
+            str(caught.exception),
+            "flag --source: expected one of (auto, soap, mbox), got 'xml'")
+        self.assertEqual(caught.exception.exit_code, 2)
 
 class RobotsExemptFileTest(unittest.TestCase):
     """The operator exemption list file -> frozenset[str].

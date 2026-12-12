@@ -16,6 +16,7 @@ from gleam.core.config.spec import MODULE_SPECS
 from gleam.core.result import UsageError
 from gleam.core.serve.model import (
     MODULES,
+    SERVE_RUNNABLE_MODULES,
     StepSpec,
     TaskSpec,
     check_plain_value,
@@ -57,9 +58,26 @@ class ModuleParamsTest(unittest.TestCase):
                 self.assertEqual(set(params),
                                  {p.name for p in MODULE_SPECS[module]})
 
+    def test_serve_runnable_modules_is_the_modules_alias(self):
+        self.assertIs(MODULES, SERVE_RUNNABLE_MODULES)
+        self.assertEqual(
+            SERVE_RUNNABLE_MODULES,
+            ("udd", "bts", "repology", "check", "investigate", "searxng"))
+
+    def test_params_are_the_spec_objects_by_name(self):
+        for module in SERVE_RUNNABLE_MODULES:
+            with self.subTest(module=module):
+                params = module_params(module)
+                spec_by_name = {p.name: p for p in MODULE_SPECS[module]}
+                self.assertEqual(set(params), set(spec_by_name))
+                for name, param in params.items():
+                    self.assertIs(param, spec_by_name[name], name)
+
     def test_unknown_module_raises_key_error(self):
-        with self.assertRaises(KeyError):
-            module_params("serve")
+        for module in ("serve", "help", "version"):
+            with self.subTest(module=module):
+                with self.assertRaises(KeyError):
+                    module_params(module)
 
     def test_params_are_keyed_by_field_name_not_by_flag(self):
         datasets = module_params("udd")["datasets"]

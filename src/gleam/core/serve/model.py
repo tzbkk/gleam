@@ -15,21 +15,13 @@ import sys
 from dataclasses import dataclass
 from typing import Any, Mapping
 
-from gleam.core.config import binder
-from gleam.core.config.spec import (
-    _BTS_PARAMS,
-    _CHECK_PARAMS,
-    _INVESTIGATE_PARAMS,
-    _REPOLOGY_PARAMS,
-    _SEARXNG_PARAMS,
-    _UDD_PARAMS,
-    ParamSpec,
-)
+from gleam.core.config import MODULE_SPECS, ParamSpec, coerce_param_value
 from gleam.core.result import UsageError
 from gleam.core.serve.scripts import Snippet
 
 __all__ = [
     "MODULES",
+    "SERVE_RUNNABLE_MODULES",
     "StepSpec",
     "TaskSpec",
     "check_plain_value",
@@ -38,15 +30,12 @@ __all__ = [
     "render_argv",
 ]
 
-_PARAM_TABLES: Mapping[str, tuple[ParamSpec, ...]] = {
-    "udd": _UDD_PARAMS,
-    "bts": _BTS_PARAMS,
-    "repology": _REPOLOGY_PARAMS,
-    "check": _CHECK_PARAMS,
-    "investigate": _INVESTIGATE_PARAMS,
-    "searxng": _SEARXNG_PARAMS,
-}
-MODULES: tuple[str, ...] = tuple(_PARAM_TABLES)
+#: The modules a task step may run, in canonical order; the six
+#: request-field entries (serve/help/version are not schedulable).
+SERVE_RUNNABLE_MODULES: tuple[str, ...] = (
+    "udd", "bts", "repology", "check", "investigate", "searxng"
+)
+MODULES: tuple[str, ...] = SERVE_RUNNABLE_MODULES
 
 _REFUSED_ALWAYS = frozenset({"json", "verbose", "env_file"})
 _REFUSED_BY_MODULE: Mapping[str, frozenset[str]] = {
@@ -108,22 +97,16 @@ def _coerce(param: ParamSpec, raw: Any, label: str) -> Any:
             f"{label}: expected a plain value (string, number or boolean), "
             f"got {raw!r}"
         )
-    constraints = binder._constraints_of(param)
-    return binder._coerce_value(
-        constraints["kind"],
-        raw if param.boolean else str(raw),
-        label,
-        minimum=constraints["minimum"],
-        maximum=constraints["maximum"],
-        exclusive_minimum=constraints["exclusive_minimum"],
-        exclusive_maximum=constraints["exclusive_maximum"],
-        choices=constraints["choices"],
+    return coerce_param_value(
+        param, raw if param.boolean else str(raw), label
     )
 
 
 def module_params(module: str) -> Mapping[str, ParamSpec]:
     """The module's parameters by name (``KeyError`` for an unknown module)."""
-    return {param.name: param for param in _PARAM_TABLES[module]}
+    if module not in SERVE_RUNNABLE_MODULES:
+        raise KeyError(module)
+    return {param.name: param for param in MODULE_SPECS[module]}
 
 
 def is_refused(module: str, name: str) -> bool:

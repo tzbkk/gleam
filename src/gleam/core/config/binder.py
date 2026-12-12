@@ -43,7 +43,13 @@ from gleam.core.config.spec import (
     SOURCE_NAME_PATTERN,
 )
 
-__all__ = ["BoundConfig", "bind", "bind_keys", "load_robots_exempt_hosts"]
+__all__ = [
+    "BoundConfig",
+    "bind",
+    "bind_keys",
+    "coerce_param_value",
+    "load_robots_exempt_hosts",
+]
 
 _INT_TEXT = re.compile(r"[+-]?[0-9]+\Z")
 _FLOAT_TEXT = re.compile(
@@ -287,6 +293,27 @@ def _constraints_of(param: ParamSpec) -> dict[str, Any]:
     }
 
 
+def coerce_param_value(param: ParamSpec, raw: Any, label: str) -> Any:
+    """Validate one explicit value with the param's own rules.
+
+    Resolves the param's kind/default/range authority (:func:`_constraints_of`;
+    the closed env-key table wins over the param's own fields) and coerces
+    ``raw`` with the same path :func:`bind` uses, reporting violations under
+    ``label``. Accepts both text (CLI/env origin) and native Python values.
+    """
+    constraints = _constraints_of(param)
+    return _coerce_value(
+        constraints["kind"],
+        raw,
+        label,
+        minimum=constraints["minimum"],
+        maximum=constraints["maximum"],
+        exclusive_minimum=constraints["exclusive_minimum"],
+        exclusive_maximum=constraints["exclusive_maximum"],
+        choices=constraints["choices"],
+    )
+
+
 # ---------------------------------------------------------------------------
 # argv parsing (driven purely by the declarative specs)
 # ---------------------------------------------------------------------------
@@ -399,7 +426,6 @@ def bind(
         env_values = load_default_env()
     fields: dict[str, Any] = {}
     for param in params:
-        constraints = _constraints_of(param)
         if param.name in overrides:
             raw: Any = overrides[param.name]
             where = f"argument {param.name}"
@@ -410,34 +436,16 @@ def bind(
             raw = env_values[param.env_key]
             where = f"env {param.env_key}"
         else:
-            fields[param.name] = constraints["default"]
+            fields[param.name] = _constraints_of(param)["default"]
             continue
         if param.repeatable:
             items = raw if isinstance(raw, (list, tuple)) else [raw]
             fields[param.name] = tuple(
-                _coerce_value(
-                    constraints["kind"],
-                    item,
-                    f"{where}[{position}]",
-                    minimum=constraints["minimum"],
-                    maximum=constraints["maximum"],
-                    exclusive_minimum=constraints["exclusive_minimum"],
-                    exclusive_maximum=constraints["exclusive_maximum"],
-                    choices=constraints["choices"],
-                )
+                coerce_param_value(param, item, f"{where}[{position}]")
                 for position, item in enumerate(items)
             )
         else:
-            fields[param.name] = _coerce_value(
-                constraints["kind"],
-                raw,
-                where,
-                minimum=constraints["minimum"],
-                maximum=constraints["maximum"],
-                exclusive_minimum=constraints["exclusive_minimum"],
-                exclusive_maximum=constraints["exclusive_maximum"],
-                choices=constraints["choices"],
-            )
+            fields[param.name] = coerce_param_value(param, raw, where)
     return BoundConfig(module, fields)
 
 

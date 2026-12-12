@@ -7,6 +7,9 @@ end-to-end tests):
   precedence explicit args > CLI > ``.env`` > defaults.
 - :func:`bind_keys` — the same precedence for arbitrary closed-table
   key subsets (capability-domain policy consumers).
+- :func:`coerce_param_value` — validate one explicit value with a
+  single :class:`ParamSpec`'s own rules (the closed env-key table
+  wins over the param's fields).
 - :func:`load_robots_exempt_hosts` — the operator-owned robots.txt
   exemption list parser (absent file = empty set, invalid
   lines raise :class:`gleam.core.result.UsageError`).
@@ -29,6 +32,7 @@ from gleam.core.config.binder import (
     BoundConfig,
     bind,
     bind_keys,
+    coerce_param_value,
     load_robots_exempt_hosts,
 )
 from gleam.core.config.env import (
@@ -67,6 +71,7 @@ __all__ = [
     "SOURCE_NAME_PATTERN",
     "bind",
     "bind_keys",
+    "coerce_param_value",
     "load_default_env",
     "load_robots_exempt_hosts",
     "parse_env_file",
