@@ -1,6 +1,5 @@
 """investigate core domain: evidence-grounded report validation,
-conversation context capping, and the investigation prompt/document
-surface.
+conversation context capping, prompt/document builders, and run ledgers.
 
 Public surface (consumed by the investigate entry and direct unit tests):
 - validation: ``ValidationContext``, ``Candidate``, ``CANDIDATE_KEYS``,
@@ -16,6 +15,9 @@ Public surface (consumed by the investigate entry and direct unit tests):
   ``BTS_POLICY_KEYS``, ``REPOLOGY_POLICY_KEYS``, ``TOOL_POLICY_KEYS``,
   ``count_phrase``, ``user_task``, ``attempt_document``,
   ``round_document``
+- ledger: ``error_dict``, ``last_response_body``, ``body_fields``,
+  ``source_document``, ``SharedRequestBudget``,
+  ``GithubCoverageLedger``, ``UddBudgetLedger``, ``EvidenceLedger``
 
 This package performs no I/O, produces no terminal output, and never
 imports from ``gleam.entries``.
@@ -23,6 +25,16 @@ imports from ``gleam.entries``.
 
 from __future__ import annotations
 
+from .ledger import (
+    EvidenceLedger,
+    GithubCoverageLedger,
+    SharedRequestBudget,
+    UddBudgetLedger,
+    body_fields,
+    error_dict,
+    last_response_body,
+    source_document,
+)
 from .prompts import (
     BTS_BODY_CAP_CEIL,
     BTS_BODY_CAP_FLOOR,
@@ -75,17 +87,25 @@ __all__ = [
     "UDD_POLICY_KEYS",
     "UDD_RESULT_CHAR_BUDGET",
     "Candidate",
+    "EvidenceLedger",
+    "GithubCoverageLedger",
+    "SharedRequestBudget",
+    "UddBudgetLedger",
     "ValidationContext",
     "attempt_document",
+    "body_fields",
     "cap_context",
     "collect_dismissals",
     "count_phrase",
+    "error_dict",
     "github_repo_of_url",
     "is_2xx",
     "is_github_site_path",
+    "last_response_body",
     "norm_url",
     "quote_verbatim",
     "round_document",
+    "source_document",
     "uncovered_github_repos",
     "user_task",
     "validate_report",

@@ -150,7 +150,6 @@ Examples:
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import json
 import sys
@@ -163,6 +162,16 @@ from gleam.core.config import (
     bind,
     bind_keys,
     load_robots_exempt_hosts,
+)
+from gleam.core.investigate.ledger import (
+    EvidenceLedger,
+    GithubCoverageLedger,
+    SharedRequestBudget,
+    UddBudgetLedger,
+    body_fields,
+    error_dict,
+    last_response_body,
+    source_document,
 )
 from gleam.core.investigate.prompts import (
     BTS_BODY_CAP_CEIL,
@@ -186,7 +195,6 @@ from gleam.core.investigate.validate import (
     REPORT_KEYS,
     TRUNCATION_ENVELOPE_PREFIX,
     TRUNCATION_MARKER,
-    Candidate,
     cap_context,
     collect_dismissals,
     github_repo_of_url,
@@ -253,8 +261,6 @@ from gleam.core.transport import (
     Fetcher,
     HopResult,
     extract_text,
-    origin_key,
-    outcome_for,
 )
 from gleam.core.verbose import (
     QUIET,
@@ -325,71 +331,10 @@ _quote_verbatim = quote_verbatim
 _norm_url = norm_url
 _is_2xx = is_2xx
 _collect_dismissals = collect_dismissals
-
-
-def _error_dict(item: DiagnosticItem) -> dict:
-    """Adapter DiagnosticItem -> the tool-level ``{"kind","message"}``
-    error shape the model sees (stable adapter codes become kinds)."""
-
-    return {"kind": item.code, "message": item.message}
-
-
-def _last_response_body(hops) -> bytes:
-    """Body of the most recent hop that obtained a response (partial
-    bodies of failed fetches are preserved too)."""
-
-    for hop in reversed(hops):
-        if hop.status is not None:
-            return hop.body
-    return b""
-
-
-def _body_fields(data: bytes) -> dict:
-    """Body bytes as JSON-safe document fields: text when the bytes
-    decode as UTF-8, base64 otherwise, with the encoding explicit."""
-
-    try:
-        return {"body_encoding": "utf-8", "body": data.decode("utf-8")}
-    except UnicodeDecodeError:
-        return {"body_encoding": "base64",
-                "body": base64.b64encode(data).decode("ascii")}
-
-
-def _source_document(source: str, *, requested_url: str, url: str,
-                     status, hops, body_bytes: bytes, body_text,
-                     truncated: bool, extra: dict) -> dict:
-    """Normalized per-source document envelope: ONE document per
-    fetch-family observation carrying the wrapped payload bytes, the
-    per-hop history with STRUCTURED headers, and the tool-specific
-    ``extra`` context.
-
-    ``content_sha256`` hashes the ORIGINAL body bytes, never the
-    encoded ``body`` text; ``body_text`` is the text form of
-    ``body_bytes`` (see :func:`_body_fields`) and the encoding marker
-    is derived from the same bytes so hash and encoding can never
-    disagree; ``hops[].headers`` keeps the ``{name: [values]}``
-    mapping from :class:`HopResult` verbatim (never a text
-    dump). ``requested_url`` is what the tool call asked for, ``url``
-    the final URL after redirects, ``status`` the final response
-    status.
-    """
-
-    return {
-        "source": source,
-        "requested_url": requested_url,
-        "url": url,
-        "status": status,
-        "hops": [{"url": hop.url, "status": hop.status,
-                  "pinned_ip": hop.pinned_ip,
-                  "headers": dict(hop.headers or {})}
-                 for hop in hops],
-        "content_sha256": hashlib.sha256(body_bytes).hexdigest(),
-        "content_bytes": len(body_bytes),
-        "truncated": bool(truncated),
-        "body_encoding": _body_fields(body_bytes)["body_encoding"],
-        "body": body_text,
-        "extra": dict(extra),
-    }
+_error_dict = error_dict
+_last_response_body = last_response_body
+_body_fields = body_fields
+_source_document = source_document
 
 
 # ---------------------------------------------------------------------------
@@ -425,7 +370,6 @@ class InvestigationContext:
         self.run_id = run_id
         self.package = package
         self.limits = limits
-        self.display = display
         # UDD connection/query values are FIXED for the whole run: the
         # model only selects dataset names, and only inside the
         # operator-configured scope (empty scope = all 18).
@@ -434,12 +378,9 @@ class InvestigationContext:
         self.udd_dataset_scope = tuple(udd_dataset_scope)
         self.default_release = default_release
         self.udd_limit = udd_limit
-        self.udd_max_calls = int(udd_max_calls)
-        self.udd_max_rows = int(udd_max_rows)
         self.udd_enabled = udd_enabled
         self._udd_client: UddClient | None = None  # lazy: zero prefetch
         self.fetcher = fetcher
-        self.request_cap = int(request_cap)
         self.search_enabled = search_enabled
         self.search_client = search_client
         self.github_base = github_base
@@ -461,48 +402,151 @@ class InvestigationContext:
         # context constructs; the [investigate …] prefix is owned HERE
         # (no client hardcodes a module label -- frozen contract).
         self.verbose = verbose or QUIET
-        self.records: list[dict] = []
-        self.evidence: dict[str, dict] = {}  # obs_id -> evidence entry
-        # Follow-up ledger: GitHub repositories observed on the
-        # two discovery surfaces (search_web result URLs, fetch_url
-        # page links) versus repositories this run engaged (any
-        # github call, or a github.com/{owner}/{repo}... page
-        # fetch). github list payloads (forks lists) deliberately
-        # never enter discovery -- those stay governed by the rubric's
-        # fork-liveness duties, not the finish-time gate.
-        self.discovered_github_repos: dict[str, str] = {}  # key -> display
-        self.covered_github_repos: set[str] = set()
-        # Eligible live-UDD row citations: only provenance entries of
-        # rows actually exposed (never trimmed away) enter; citations
-        # in any other form are always invalid.
-        self.fact_citations: set[str] = set()
-        self.fact_citation_index: dict[str, list[str]] = {}
-        self.udd_calls = 0
-        self.udd_rows_used = 0
-        self._robots_written: dict[str, dict[str, str]] = {}
-        # Requests spent OUTSIDE the entry fetcher (search reservations,
-        # BTS requests, absorbed GitHub-client usage) -- together with
-        # ``fetcher.request_count`` they form the SHARED request budget.
-        self._extra_requests = 0
+        self._request_budget = SharedRequestBudget(
+            request_cap,
+            fetcher_count=lambda: (
+                int(self.fetcher.request_count)
+                if self.fetcher is not None
+                else 0
+            ),
+        )
+        self._github = GithubCoverageLedger()
+        self._udd_budget = UddBudgetLedger(
+            max_calls=udd_max_calls,
+            max_rows=udd_max_rows,
+        )
+        self._evidence_ledger = EvidenceLedger(
+            store=store,
+            run_id=run_id,
+            package=package,
+            display=display,
+            utc_now=lambda: utc_now(),
+        )
         # Per-tool call/error counters (persisted in run.json).
         self.tool_counts: dict[str, dict] = {}
+
+    @property
+    def request_cap(self) -> int:
+        return self._request_budget.request_cap
+
+    @request_cap.setter
+    def request_cap(self, value: int) -> None:
+        self._request_budget.request_cap = int(value)
+
+    @property
+    def _extra_requests(self) -> int:
+        return self._request_budget.extra_requests
+
+    @_extra_requests.setter
+    def _extra_requests(self, value: int) -> None:
+        self._request_budget.extra_requests = int(value)
+
+    @property
+    def discovered_github_repos(self) -> dict[str, str]:
+        return self._github.discovered
+
+    @discovered_github_repos.setter
+    def discovered_github_repos(self, value: dict[str, str]) -> None:
+        self._github.discovered = value
+
+    @property
+    def covered_github_repos(self) -> set[str]:
+        return self._github.covered
+
+    @covered_github_repos.setter
+    def covered_github_repos(self, value: set[str]) -> None:
+        self._github.covered = value
+
+    @property
+    def udd_max_calls(self) -> int:
+        return self._udd_budget.max_calls
+
+    @udd_max_calls.setter
+    def udd_max_calls(self, value: int) -> None:
+        self._udd_budget.max_calls = int(value)
+
+    @property
+    def udd_max_rows(self) -> int:
+        return self._udd_budget.max_rows
+
+    @udd_max_rows.setter
+    def udd_max_rows(self, value: int) -> None:
+        self._udd_budget.max_rows = int(value)
+
+    @property
+    def udd_calls(self) -> int:
+        return self._udd_budget.calls
+
+    @udd_calls.setter
+    def udd_calls(self, value: int) -> None:
+        self._udd_budget.calls = int(value)
+
+    @property
+    def udd_rows_used(self) -> int:
+        return self._udd_budget.rows_used
+
+    @udd_rows_used.setter
+    def udd_rows_used(self, value: int) -> None:
+        self._udd_budget.rows_used = int(value)
+
+    @property
+    def records(self) -> list[dict]:
+        return self._evidence_ledger.records
+
+    @records.setter
+    def records(self, value: list[dict]) -> None:
+        self._evidence_ledger.records = value
+
+    @property
+    def evidence(self) -> dict[str, dict]:
+        return self._evidence_ledger.evidence
+
+    @evidence.setter
+    def evidence(self, value: dict[str, dict]) -> None:
+        self._evidence_ledger.evidence = value
+
+    @property
+    def display(self) -> dict:
+        return self._evidence_ledger.display
+
+    @display.setter
+    def display(self, value: dict) -> None:
+        self._evidence_ledger.display = value
+
+    @property
+    def fact_citations(self) -> set[str]:
+        return self._evidence_ledger.fact_citations
+
+    @fact_citations.setter
+    def fact_citations(self, value: set[str]) -> None:
+        self._evidence_ledger.fact_citations = value
+
+    @property
+    def fact_citation_index(self) -> dict[str, list[str]]:
+        return self._evidence_ledger.fact_citation_index
+
+    @fact_citation_index.setter
+    def fact_citation_index(self, value: dict[str, list[str]]) -> None:
+        self._evidence_ledger.fact_citation_index = value
+
+    @property
+    def _robots_written(self) -> dict[str, dict[str, str]]:
+        return self._evidence_ledger.robots_written
+
+    @_robots_written.setter
+    def _robots_written(self, value: dict[str, dict[str, str]]) -> None:
+        self._evidence_ledger.robots_written = value
 
     # -- shared request budget --------------------------------------------
 
     def total_requests(self) -> int:
-        return int(self.fetcher.request_count) + self._extra_requests
+        return self._request_budget.total()
 
     def _reserve_shared_request(self, what: str) -> dict | None:
         """Trusted search and BTS requests count against the same
         request cap as the public fetcher (honest sharing, no bypass)."""
 
-        if self.total_requests() >= self.request_cap:
-            return {"kind": "budget-exhausted",
-                    "message": f"shared request cap {self.request_cap} "
-                               f"reached before {what}; call "
-                               f"finish_investigation now"}
-        self._extra_requests += 1
-        return None
+        return self._request_budget.reserve(what)
 
     # -- dispatch -----------------------------------------------------------
 
@@ -638,33 +682,9 @@ class InvestigationContext:
                 return "ok"
 
     def report_state(self, dismissed: set[str] | None = None) -> dict:
-        """Return the current GitHub discovery and coverage ledger.
+        """Return the current GitHub discovery and coverage ledger."""
 
-        ``dismissed`` is a draft's valid dismissal keys: subtracting
-        them keeps a rejection payload (and a draft preview) agreeing
-        with its own ``problems`` instead of claiming repositories the
-        draft already handled are still uncovered.
-        """
-
-        excluded = self.covered_github_repos | set(dismissed or ())
-        uncovered = uncovered_github_repos(
-            self.discovered_github_repos, excluded)
-        links = [
-            {"repository": repo, "url": display,
-             "covered": repo in self.covered_github_repos}
-            for repo, display in sorted(self.discovered_github_repos.items())
-        ]
-        state = {
-            "github_links": links,
-            "covered_repositories": sorted(self.covered_github_repos),
-            "uncovered_repositories": uncovered,
-            "dismissal_rule": (
-                "Only an observed, uncovered link may be dismissed with a "
-                "reason. If a repository is already covered, remove it from "
-                "dismissed_links.")}
-        if dismissed:
-            state["dismissed_repositories"] = sorted(dismissed)
-        return state
+        return self._github.report_state(dismissed=dismissed)
 
     def tool_inspect_report_state(self, args: dict) -> dict:
         """Expose the current report-relevant ledger without ending a run."""
@@ -690,25 +710,7 @@ class InvestigationContext:
     # -- observation recording (storage domain) ----------------------------
 
     def _flush_robots(self) -> None:
-        """Store every fetched robots body (content-addressed per body
-        hash). Each distinct parsed body lands as its own
-        ``robots/<sha>.json`` document: a changed body
-        mid-run writes a NEW file (no skip guard) while an identical
-        body dedups to one file via ``write_source_document``.
-        ``_robots_written`` keeps the per-origin LAST written body for
-        observation provenance."""
-        for key, body in getattr(self.fetcher, "_robots_bodies", {}).items():
-            sha = hashlib.sha256(body).hexdigest()
-            document = {"source": "robots", "origin": key,
-                        "url": key + "/robots.txt",
-                        "content_sha256": sha,
-                        "content_bytes": len(body),
-                        "body": body.decode("utf-8", "replace"),
-                        "extra": {}}
-            stored = self.store.write_source_document("robots", document)
-            self._robots_written[key] = {"origin": key,
-                                         "content_sha256": sha,
-                                         "path": stored["path"]}
+        self._evidence_ledger.flush_robots(self.fetcher)
 
     def _observe(self, *, url: str, label: str, result: FetchOutcome,
                  source: str, extra: dict | None = None,
@@ -717,203 +719,51 @@ class InvestigationContext:
                  policy: dict | None = None,
                  stored_document: dict | None = None,
                  record_extra: dict | None = None) -> str:
-        """Write one fetch as an append-only observation (managed
-        storage; ids are content hashes).
-
-        ``source`` is the per-source directory of this observation's
-        document, resolved by the caller through the label map
-        (:func:`gleam.core.storage.source_dir_for_label`). ``extra``
-        carries the tool-specific context of the normalized source
-        document (search query, github action/repository, bug id...).
-        ``policy`` overrides the disclosed fetch policy for
-        observations whose request rode a different fetcher than the
-        main one (the repology client's fetcher discloses its
-        own effective robots_exempt list).
-
-        ``stored_document`` links an ALREADY-WRITTEN per-source
-        document (the envelope returned by ``write_source_document``)
-        instead of deriving one from the fetch outcome -- used by UDD,
-        whose document is built literally by the caller (no HTTP
-        envelope, no hops). ``record_extra`` becomes the observation
-        record's top-level ``extra`` summary (UDD: per-dataset row
-        counts); it exists only when a caller provides it, so every
-        other observation record keeps its exact shape.
-        """
-
-        candidate = Candidate(url, label, "web",
-                              f"{self.package}:agent:{label}")
-        self._flush_robots()
-        outcome = outcome_for(result)
-        source_document = None
-        got_response = result.status is not None or any(
-            h.status is not None for h in result.hops)
-        if got_response:
-            # ONE normalized per-source document per observation: the
-            # wrapped payload bytes, the structured
-            # hop headers, and the tool context. The path is
-            # content-addressed, so identical fetches map to one file
-            # and observation records stay dedupable. With no
-            # response obtained (robots abstain, transport error, UDD
-            # subprocess) no document is written; the observation
-            # record carries ``source_document: null`` instead.
-            body_bytes = _last_response_body(result.hops) or result.body
-            document = _source_document(
-                source,
-                requested_url=url,
-                url=result.final_url or url,
-                status=result.status,
-                hops=result.hops,
-                body_bytes=body_bytes,
-                body_text=_body_fields(body_bytes)["body"],
-                truncated=result.body_truncated,
-                extra=extra or {},
-            )
-            source_document = self.store.write_source_document(
-                source, document)
-        if stored_document is not None:
-            # UDD: the document was built literally by the caller
-            # and is already on disk; link the stored envelope verbatim.
-            source_document = stored_document
-        # Robots provenance: the transport decision (the per-origin
-        # last one) merged with the hash and path of the robots body it
-        # used. Exempt hosts and every outcome without a parsed body
-        # (404/410, 401/403/5xx, truncated body, fetch failure) carry
-        # ``content_sha256: null, path: null`` -- no robots document
-        # exists for them; a decision whose origin has a body always
-        # points at the exact bytes that produced it.
-        robots_entry = None
-        if result.robots:
-            decision_url = result.robots.get("url")
-            origin = (origin_key(decision_url) if decision_url else
-                      origin_key(result.final_url or url))
-            provenance = self._robots_written.get(origin) or {}
-            robots_entry = {
-                "origin": origin,
-                "result": result.robots.get("result"),
-                "detail": result.robots.get("detail"),
-                "url": decision_url,
-                "cached": bool(result.robots.get("cached")),
-                "content_sha256": provenance.get("content_sha256"),
-                "path": provenance.get("path"),
-            }
-        rec = {
-            "run_id": self.run_id,
-            "package": self.package,
-            "endpoint": {
-                "url": candidate.url,
-                "label": candidate.label,
-                "kind": candidate.kind,
-                "origin": candidate.provenance,
-            },
-            "observed_at": utc_now(),
-            "method": method,
-            "outcome": outcome,
-            "reason": reason,
-            "status_code": result.status,
-            "final_url": result.final_url,
-            "redirect_chain": result.redirect_chain,
-            "content_sha256": result.content_sha256,
-            "content_bytes": result.content_bytes,
-            "body_truncated": result.body_truncated,
-            "error": result.error,
-            "robots": robots_entry,
-            "source_document": source_document,
-            "policy": (dict(policy) if policy is not None
-                       else dict(self.fetcher.policy))
-                       if self.fetcher else {},
-            "interpretation_notes": [
-                "hash change = representation change only, not proof "
-                "of life",
-                "error/timeout/HTTP error = unknown, never proof of "
-                "death",
-            ],
-        }
-        if record_extra is not None:
-            # Present only when a caller provides it (UDD row counts),
-            # so every other observation record keeps its exact shape
-            # (preimage stability for untouched observations).
-            rec["extra"] = record_extra
-        obs_id = self.store.write_observation(rec)
-        rec["observation_id"] = obs_id
-        self.records.append(rec)
-        return obs_id
+        return self._evidence_ledger.observe(
+            url=url,
+            label=label,
+            result=result,
+            source=source,
+            fetcher=self.fetcher,
+            extra=extra,
+            method=method,
+            reason=reason,
+            policy=policy,
+            stored_document=stored_document,
+            record_extra=record_extra,
+        )
 
     # -- evidence registry (anti-forgery bookkeeping) ----------------------
 
     def _register_evidence(self, *, obs_id, requested_url, final_url,
                            redirects, ok, links, full_text, exposed_text,
                            kind="page-fetch", extra_urls=None):
-        """Register evidence: per-observation eligible URL set plus the
-        text segments ACTUALLY exposed to the model (quote validation
-        only trusts exposed windows); the full text stays available for
-        read_evidence paging.
-
-        kind="search": eligible URLs are the normalized result URLs
-        (third-party summaries, weak evidence). kind="github-api":
-        eligible URLs are the API-extracted canonical URLs (html_url
-        etc.), never the API endpoint itself. kind="udd": eligible URLs
-        are URL fields of the rows (database facts, weaker than page
-        content). kind="bts": the bug page plus URLs found in message
-        bodies.
-        """
-
-        sources = ([requested_url, final_url]
-                   + [hop.get("to") for hop in (redirects or [])])
-        if not ok:
-            sources = []  # failed fetch: requested_url is only an echo
-        qualifying: set[str] = set()
-        if kind == "page-fetch":
-            for url in sources + list(links or []):
-                if isinstance(url, str) and url:
-                    qualifying.add(_norm_url(url))
-        elif kind in ("search", "github-api", "bts", "udd",
-                      "repology-api"):
-            # Normalize on registration (fragment strip): report
-            # validation compares via _norm_url and a verbatim
-            # registration would wrongly reject fragment-carrying URLs.
-            qualifying = {_norm_url(u) for u in (extra_urls or [])
-                          if isinstance(u, str) and u}
-        self.evidence[obs_id] = {
-            "observation_id": obs_id,
-            "kind": kind,
-            "requested_url": requested_url,
-            "final_url": final_url,
-            "qualifying_urls_norm": qualifying,
-            "full_text": full_text or "",
-            "exposed_segments": [exposed_text or ""],
-            "links": list(links or []),
-        }
+        self._evidence_ledger.register(
+            obs_id=obs_id,
+            requested_url=requested_url,
+            final_url=final_url,
+            redirects=redirects,
+            ok=ok,
+            links=links,
+            full_text=full_text,
+            exposed_text=exposed_text,
+            kind=kind,
+            extra_urls=extra_urls,
+        )
 
     def _expose_segment(self, obs_id: str, text: str) -> None:
-        """A read_evidence window exposed new body text: grow the
-        exposure record (quotes may hit any exposed segment; repeated
-        windows are not registered twice)."""
+        self._evidence_ledger.expose_segment(obs_id, text)
 
-        entry = self.evidence.get(obs_id)
-        if entry is None:
-            return
-        if text and text.strip() and text not in entry["exposed_segments"]:
-            entry["exposed_segments"].append(text)
+    def _record_fact_citation(self, citation: object, obs_id: str) -> None:
+        self._evidence_ledger.record_fact_citation(citation, obs_id)
 
     # -- GitHub follow-up ledger ------------------------------------------
 
     def _discover_github_repo(self, url: object) -> None:
-        """A discovery surface (search result entry, fetched-page link)
-        showed a GitHub repository; the first-seen spelling wins the
-        display form."""
-
-        parsed = github_repo_of_url(url)
-        if parsed is not None:
-            self.discovered_github_repos.setdefault(*parsed)
+        self._github.discover(url)
 
     def _cover_github_repos(self, urls) -> None:
-        """This run engaged repositories via github.com/{owner}/{repo}
-        ... page fetches (requested URL, redirect targets, final URL)."""
-
-        for url in urls:
-            parsed = github_repo_of_url(url)
-            if parsed is not None:
-                self.covered_github_repos.add(parsed[0])
+        self._github.cover_urls(urls)
 
     # -- fetch_url -----------------------------------------------------------
 
@@ -1168,18 +1018,10 @@ class InvestigationContext:
         repo = args.get("repo")
         page = args.get("page")
         per_page = args.get("per_page")
-        # ANY github call (any action, any outcome) engages
-        # owner/repo for the finish-time uncovered-repository gate.
-        if isinstance(owner, str) and owner.strip() \
-                and isinstance(repo, str) and repo.strip():
-            self.covered_github_repos.add(f"{owner}/{repo}".lower())
-        remaining = self.request_cap - self.total_requests()
+        self._github.cover_repo(owner, repo)
+        remaining = self._request_budget.remaining()
         if remaining <= 0:
-            return {"error": {
-                "kind": "budget-exhausted",
-                "message": f"shared request cap {self.request_cap} "
-                           f"reached before github; call "
-                           f"finish_investigation now"}}
+            return {"error": self._request_budget.exhausted_error("github")}
         fetch_policy = {
             "max_bytes": int(self.fetcher.policy.get("max_bytes", 262144)),
             "timeout_s": float(self.fetcher.policy.get("timeout_s", 15.0)),
@@ -1200,8 +1042,7 @@ class InvestigationContext:
             return {"error": {"kind": "argument-invalid",
                               "message": str(exc)}}
         finally:
-            # Absorb the requests the GitHub client actually spent.
-            self._extra_requests += int(client.request_count)
+            self._request_budget.absorb(client.request_count)
         error = (_error_dict(result.errors[0]) if result.errors else None)
         fetch_outcome = FetchOutcome(
             ok=(result.status == "ok"), status=result.http_status,
@@ -1462,22 +1303,11 @@ class InvestigationContext:
         else:
             override_note = None
         limit = self._udd_effective_limit()
-        # Budgets are judged BEFORE the real fetch (a rejected call
-        # consumes neither a UDD call nor rows).
-        if self.udd_calls + 1 > self.udd_max_calls:
-            return {"error": {
-                "kind": "budget-exhausted",
-                "message": f"UDD fetch call cap {self.udd_max_calls} "
-                           f"reached; finish or use known rows"}}
         projected = sum(
             min(limit, DATASETS[d]["row_cap"] or limit) for d in seen)
-        if self.udd_rows_used + projected > self.udd_max_rows:
-            return {"error": {
-                "kind": "budget-exhausted",
-                "message": f"UDD row budget exceeded: "
-                           f"{self.udd_rows_used} rows already used + "
-                           f"{projected} projected > {self.udd_max_rows}; "
-                           f"narrow the datasets or lower the limit"}}
+        budget_error = self._udd_budget.check(projected)
+        if budget_error:
+            return {"error": budget_error}
         try:
             result = self._udd().query(
                 seen, source=self.package, release=self.default_release,
@@ -1490,8 +1320,7 @@ class InvestigationContext:
                               "message": str(exc)},
                     "note": ("error means unknown; never proof that the "
                              "package lacks UDD rows or bugs")}
-        # The real query ran: count honestly regardless of outcome.
-        self.udd_calls += 1
+        self._udd_budget.record_call()
         ok = result.status == "ok"
         error = (_error_dict(result.errors[0]) if result.errors else None)
         field_cap = int(self.display["field_char_cap"])
@@ -1637,19 +1466,12 @@ class InvestigationContext:
             entry["note"] = trim_note
             payload["trimmed"] = True
             payload["trim_note"] = trim_note
-        # Row budget counts EXPOSED rows (post-trim row_count).
-        self.udd_rows_used += sum(
+        self._udd_budget.record_rows(sum(
             int(entry.get("row_count", 0))
-            for entry in payload["datasets_data"].values())
-        # Only surviving rows are citable (trimmed rows never enter).
+            for entry in payload["datasets_data"].values()))
         for entry in payload["datasets_data"].values():
             for citation in entry["provenance"]:
-                if not isinstance(citation, str) or not citation:
-                    continue
-                self.fact_citations.add(citation)
-                known = self.fact_citation_index.setdefault(citation, [])
-                if obs_id not in known:
-                    known.append(obs_id)
+                self._record_fact_citation(citation, obs_id)
         evidence_urls = self._udd_candidate_urls(result)
         self._register_evidence(
             obs_id=obs_id, requested_url=result.dsn_display,
@@ -1856,8 +1678,7 @@ class InvestigationContext:
                              "count": len(links),
                              "total_links": len(entry["links"])},
             "next_links_offset": next_links_offset,
-            "record": next((r for r in self.records
-                            if r["observation_id"] == obs_id), None),
+            "record": self._evidence_ledger.record_for(obs_id),
         }
 
 

@@ -1,14 +1,18 @@
-"""Direct unit tests for gleam.core.investigate.validate and prompts.
+"""Direct unit tests for gleam.core.investigate.{validate,prompts,ledger}.
 
 Exercises validate_report, collect_dismissals, cap_context,
 github_repo_of_url, and uncovered_github_repos directly against a
-minimal ValidationContext stub, plus the prompt constants, policy key
-tables, and round/attempt document builders of prompts.py -- all with
-zero dependency on gleam.entries.investigate.
+minimal ValidationContext stub, the prompt constants, policy key
+tables, and round/attempt document builders of prompts.py, and the pure
+document helpers plus SharedRequestBudget, GithubCoverageLedger,
+UddBudgetLedger, and EvidenceLedger of ledger.py -- all with zero
+dependency on gleam.entries.investigate.
 """
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import unittest
 from dataclasses import dataclass, field
@@ -16,7 +20,17 @@ from typing import Any
 
 from gleam.core.config import ENV_KEYS
 import gleam.core.investigate as inv_pkg
-from gleam.core.investigate import prompts
+from gleam.core.investigate import ledger, prompts
+from gleam.core.investigate.ledger import (
+    EvidenceLedger,
+    GithubCoverageLedger,
+    SharedRequestBudget,
+    UddBudgetLedger,
+    body_fields,
+    error_dict,
+    last_response_body,
+    source_document,
+)
 from gleam.core.investigate.prompts import (
     BTS_BODY_CAP_CEIL,
     BTS_BODY_CAP_FLOOR,
@@ -44,6 +58,8 @@ from gleam.core.investigate.validate import (
     uncovered_github_repos,
     validate_report,
 )
+from gleam.core.result import DiagnosticItem
+from gleam.core.transport import FetchOutcome, HopResult
 
 
 @dataclass
@@ -759,9 +775,9 @@ class PolicyKeysInEnvTests(unittest.TestCase):
 
 
 class PackageReExportTests(unittest.TestCase):
-    """The package re-exports the full 14-symbol prompts surface."""
+    """The package re-exports the full prompts and ledger surfaces."""
 
-    PLANNED_SYMBOLS = (
+    PLANNED_PROMPT_SYMBOLS = (
         "SEARCH_ENGINE",
         "UDD_RESULT_CHAR_BUDGET",
         "BTS_BODY_CAP_FLOOR",
@@ -778,13 +794,554 @@ class PackageReExportTests(unittest.TestCase):
         "round_document",
     )
 
+    PLANNED_LEDGER_SYMBOLS = (
+        "error_dict",
+        "last_response_body",
+        "body_fields",
+        "source_document",
+        "SharedRequestBudget",
+        "GithubCoverageLedger",
+        "UddBudgetLedger",
+        "EvidenceLedger",
+    )
+
     def test_package_reexports_full_prompts_surface(self):
-        for name in self.PLANNED_SYMBOLS:
+        for name in self.PLANNED_PROMPT_SYMBOLS:
             with self.subTest(symbol=name):
                 self.assertIn(name, prompts.__all__)
                 self.assertIn(name, inv_pkg.__all__)
                 self.assertIs(getattr(inv_pkg, name),
                               getattr(prompts, name))
+
+    def test_package_reexports_full_ledger_surface(self):
+        self.assertEqual(set(ledger.__all__),
+                         set(self.PLANNED_LEDGER_SYMBOLS))
+        for name in self.PLANNED_LEDGER_SYMBOLS:
+            with self.subTest(symbol=name):
+                self.assertIn(name, ledger.__all__)
+                self.assertIn(name, inv_pkg.__all__)
+                self.assertIs(getattr(inv_pkg, name),
+                              getattr(ledger, name))
+
+
+class _MemoryStore:
+    def __init__(self) -> None:
+        self.source_docs: list[tuple[str, dict[str, Any]]] = []
+        self.observations: list[dict[str, Any]] = []
+
+    def write_source_document(
+        self, source: str, document: dict[str, Any]
+    ) -> dict[str, Any]:
+        snapshot = json.loads(json.dumps(document))
+        self.source_docs.append((source, snapshot))
+        sha = document.get("content_sha256") or f"doc-{len(self.source_docs)}"
+        return {
+            "source": source,
+            "path": f"{source}/{sha[:12]}.json",
+            "content_sha256": sha,
+        }
+
+    def write_observation(self, rec: dict[str, Any]) -> str:
+        snapshot = json.loads(json.dumps(rec))
+        self.observations.append(snapshot)
+        return f"obs-{len(self.observations)}"
+
+
+class _StubFetcher:
+    def __init__(
+        self,
+        *,
+        request_count: int = 0,
+        policy: dict[str, Any] | None = None,
+        robots_bodies: dict[str, bytes] | None = None,
+    ) -> None:
+        self.request_count = request_count
+        self.policy = dict(policy or {"max_bytes": 1024})
+        self._robots_bodies = dict(robots_bodies or {})
+
+
+class LedgerDocHelpersTests(unittest.TestCase):
+    def test_error_dict_maps_code_and_message_only(self):
+        item = DiagnosticItem(
+            code="rate-limited",
+            message="retry later",
+            where="github",
+            details={"retry_after": 60},
+        )
+        self.assertEqual(
+            error_dict(item),
+            {"kind": "rate-limited", "message": "retry later"},
+        )
+
+    def test_last_response_body_picks_most_recent_hop_with_status(self):
+        hops = [
+            HopResult(url="https://a.example/", status=302, body=b"redir"),
+            HopResult(url="https://b.example/", status=500, body=b"partial"),
+            HopResult(url="https://c.example/", status=None, body=b"ignored"),
+        ]
+        self.assertEqual(last_response_body(hops), b"partial")
+        self.assertEqual(last_response_body([]), b"")
+        self.assertEqual(
+            last_response_body(
+                [HopResult(url="https://x.example/", status=None, body=b"x")]
+            ),
+            b"",
+        )
+
+    def test_body_fields_utf8_and_base64_fallback(self):
+        self.assertEqual(
+            body_fields("café\n".encode("utf-8")),
+            {"body_encoding": "utf-8", "body": "café\n"},
+        )
+        raw = b"\x80\xff\x00binary"
+        self.assertEqual(
+            body_fields(raw),
+            {
+                "body_encoding": "base64",
+                "body": base64.b64encode(raw).decode("ascii"),
+            },
+        )
+
+    def test_source_document_hashes_raw_bytes_and_preserves_structured_hops(
+        self,
+    ):
+        raw = b"\x80\xffraw-bytes"
+        fields = body_fields(raw)
+        hops = [
+            HopResult(
+                url="https://example.org/a",
+                status=301,
+                pinned_ip="93.184.216.34",
+                headers={"location": ["https://example.org/b"]},
+                body=b"",
+            ),
+            HopResult(
+                url="https://example.org/b",
+                status=200,
+                pinned_ip="93.184.216.34",
+                headers=None,
+                body=raw,
+            ),
+        ]
+        doc = source_document(
+            "fetch_url",
+            requested_url="https://example.org/a",
+            url="https://example.org/b",
+            status=200,
+            hops=hops,
+            body_bytes=raw,
+            body_text=fields["body"],
+            truncated=True,
+            extra={"tool": "fetch_url"},
+        )
+        self.assertEqual(
+            set(doc),
+            {
+                "source",
+                "requested_url",
+                "url",
+                "status",
+                "hops",
+                "content_sha256",
+                "content_bytes",
+                "truncated",
+                "body_encoding",
+                "body",
+                "extra",
+            },
+        )
+        self.assertEqual(doc["content_sha256"], hashlib.sha256(raw).hexdigest())
+        self.assertEqual(doc["content_bytes"], len(raw))
+        self.assertEqual(doc["body_encoding"], "base64")
+        self.assertEqual(doc["body"], fields["body"])
+        self.assertTrue(doc["truncated"])
+        self.assertEqual(
+            doc["hops"][0]["headers"],
+            {"location": ["https://example.org/b"]},
+        )
+        self.assertEqual(doc["hops"][1]["headers"], {})
+        self.assertEqual(doc["extra"], {"tool": "fetch_url"})
+        json.dumps(doc)
+
+
+class SharedRequestBudgetTests(unittest.TestCase):
+    def test_shared_accounting_remaining_exhausted_and_absorb(self):
+        fetcher = _StubFetcher(request_count=2)
+        budget = SharedRequestBudget(
+            5, fetcher_count=lambda: fetcher.request_count
+        )
+        self.assertEqual(budget.total(), 2)
+        self.assertEqual(budget.remaining(), 3)
+        self.assertFalse(budget.exhausted())
+
+        self.assertIsNone(budget.reserve("search_web"))
+        self.assertEqual(budget.extra_requests, 1)
+        self.assertEqual(budget.total(), 3)
+        self.assertEqual(budget.remaining(), 2)
+
+        fetcher.request_count += 1
+        budget.absorb(1)
+        self.assertEqual(budget.total(), 5)
+        self.assertEqual(budget.remaining(), 0)
+        self.assertTrue(budget.exhausted())
+
+        err = budget.reserve("fetch_bug soap")
+        self.assertIsNotNone(err)
+        self.assertEqual(err["kind"], "budget-exhausted")
+        self.assertIn("5", err["message"])
+        self.assertIn("fetch_bug soap", err["message"])
+        self.assertEqual(budget.extra_requests, 2)
+
+    def test_zero_cap_exhausted_immediately_and_negative_absorb_rejected(self):
+        budget = SharedRequestBudget(0)
+        self.assertEqual(budget.total(), 0)
+        self.assertEqual(budget.remaining(), 0)
+        self.assertTrue(budget.exhausted())
+        err = budget.reserve("repology")
+        self.assertIsNotNone(err)
+        self.assertEqual(err["kind"], "budget-exhausted")
+        budget.absorb(0)
+        with self.assertRaises(ValueError):
+            budget.absorb(-1)
+
+
+class GithubCoverageLedgerTests(unittest.TestCase):
+    def test_discovery_keeps_first_spelling_and_skips_non_repo_urls(self):
+        gh = GithubCoverageLedger()
+        gh.discover("https://github.com/Alice/Tool/releases")
+        gh.discover("https://github.com/alice/tool")
+        gh.discover("https://github.com/topics/debian")
+        gh.discover("https://github.com/github/roadmap")
+        gh.discover("https://gitlab.com/alice/tool")
+        gh.discover("https://github.com/only-owner")
+        gh.discover(None)
+
+        self.assertEqual(
+            gh.discovered,
+            {
+                "alice/tool": "github.com/Alice/Tool",
+                "topics/debian": "github.com/topics/debian",
+                "github/roadmap": "github.com/github/roadmap",
+            },
+        )
+        self.assertEqual(
+            gh.uncovered(),
+            ["github.com/Alice/Tool", "github.com/github/roadmap"],
+        )
+
+    def test_cover_urls_cover_repo_and_report_state_with_dismissals(self):
+        gh = GithubCoverageLedger()
+        gh.discover("https://github.com/Org/One")
+        gh.discover("https://github.com/Org/Two")
+        gh.discover("https://github.com/Org/Three")
+        gh.discover("https://github.com/features/actions")
+
+        gh.cover_urls(
+            [
+                "https://github.com/org/one/tree/main",
+                "https://example.org/unrelated",
+                None,
+            ]
+        )
+        gh.cover_repo("ORG", "Two")
+        gh.cover_repo("  ", "ignored")
+        gh.cover_repo("ignored", None)
+
+        self.assertEqual(gh.covered, {"org/one", "org/two"})
+        self.assertEqual(gh.uncovered(), ["github.com/Org/Three"])
+        self.assertEqual(gh.uncovered(dismissed={"org/three"}), [])
+
+        plain_state = gh.report_state()
+        self.assertNotIn("dismissed_repositories", plain_state)
+        self.assertEqual(
+            plain_state["covered_repositories"], ["org/one", "org/two"]
+        )
+        self.assertEqual(
+            plain_state["uncovered_repositories"], ["github.com/Org/Three"]
+        )
+        self.assertEqual(
+            [link["repository"] for link in plain_state["github_links"]],
+            ["features/actions", "org/one", "org/three", "org/two"],
+        )
+        covered_by_repo = {
+            link["repository"]: link["covered"]
+            for link in plain_state["github_links"]
+        }
+        self.assertTrue(covered_by_repo["org/one"])
+        self.assertTrue(covered_by_repo["org/two"])
+        self.assertFalse(covered_by_repo["org/three"])
+        self.assertFalse(covered_by_repo["features/actions"])
+
+        dismissed_state = gh.report_state(dismissed={"org/three"})
+        self.assertEqual(dismissed_state["uncovered_repositories"], [])
+        self.assertEqual(
+            dismissed_state["dismissed_repositories"], ["org/three"]
+        )
+
+
+class UddBudgetLedgerTests(unittest.TestCase):
+    def test_call_and_row_accounting_and_rejections_do_not_consume(self):
+        udd = UddBudgetLedger(max_calls=2, max_rows=10)
+        self.assertEqual(udd.remaining_calls(), 2)
+        self.assertEqual(udd.remaining_rows(), 10)
+        self.assertIsNone(udd.check(6))
+
+        udd.record_call()
+        udd.record_rows(6)
+        self.assertEqual(udd.calls, 1)
+        self.assertEqual(udd.rows_used, 6)
+        self.assertEqual(udd.remaining_calls(), 1)
+        self.assertEqual(udd.remaining_rows(), 4)
+
+        row_err = udd.check(5)
+        self.assertIsNotNone(row_err)
+        self.assertEqual(row_err["kind"], "budget-exhausted")
+        self.assertIn("6 rows already used + 5 projected > 10",
+                      row_err["message"])
+        self.assertEqual(udd.calls, 1)
+        self.assertEqual(udd.rows_used, 6)
+
+        self.assertIsNone(udd.check(4))
+        udd.record_call()
+        udd.record_rows(4)
+        self.assertEqual(udd.remaining_calls(), 0)
+        self.assertEqual(udd.remaining_rows(), 0)
+
+        call_err = udd.check(0)
+        self.assertIsNotNone(call_err)
+        self.assertEqual(call_err["kind"], "budget-exhausted")
+        self.assertIn("UDD fetch call cap 2", call_err["message"])
+
+    def test_zero_caps_reject_immediately_with_call_cap_precedence(self):
+        udd = UddBudgetLedger(max_calls=0, max_rows=0)
+        self.assertEqual(udd.remaining_calls(), 0)
+        self.assertEqual(udd.remaining_rows(), 0)
+        err = udd.check(5)
+        self.assertIsNotNone(err)
+        self.assertEqual(err["kind"], "budget-exhausted")
+        self.assertIn("UDD fetch call cap 0", err["message"])
+        self.assertEqual(udd.calls, 0)
+        self.assertEqual(udd.rows_used, 0)
+
+
+class EvidenceLedgerTests(unittest.TestCase):
+    def test_observe_uses_injectable_clock_flushes_robots_and_links_doc(self):
+        ticks = iter([
+            "2026-04-01T10:00:00Z",
+            "2026-04-01T10:00:05Z",
+            "2026-04-01T10:00:10Z",
+        ])
+        store = _MemoryStore()
+        display = {"min_quote_chars": 8}
+        ev = EvidenceLedger(
+            store=store,
+            run_id="run-1",
+            package="wizznic",
+            display=display,
+            utc_now=lambda: next(ticks),
+        )
+        self.assertIs(ev.display, display)
+
+        robots_bytes = b"User-agent: *\nAllow: /\n"
+        fetcher = _StubFetcher(
+            policy={"max_bytes": 4096},
+            robots_bodies={"https://example.org:443": robots_bytes},
+        )
+        hop = HopResult(
+            url="https://example.org/home",
+            status=200,
+            pinned_ip="93.184.216.34",
+            headers={"content-type": ["text/plain"]},
+            body=b"hello upstream",
+        )
+        ok_outcome = FetchOutcome(
+            ok=True,
+            status=200,
+            final_url="https://example.org/home",
+            body=b"hello upstream",
+            hops=[hop],
+            robots={
+                "url": "https://example.org/home",
+                "result": "allow",
+                "detail": "allowed",
+                "cached": False,
+            },
+        )
+        obs1 = ev.observe(
+            url="https://example.org/home",
+            label="agent-fetch",
+            result=ok_outcome,
+            source="fetch_url",
+            fetcher=fetcher,
+        )
+        self.assertEqual(obs1, "obs-1")
+        self.assertEqual(len(ev.records), 1)
+        rec1 = ev.records[0]
+        self.assertEqual(rec1["observed_at"], "2026-04-01T10:00:00Z")
+        self.assertEqual(rec1["observation_id"], "obs-1")
+        self.assertNotIn("observation_id", store.observations[0])
+        self.assertNotIn("extra", rec1)
+        self.assertEqual(rec1["policy"], {"max_bytes": 4096})
+        self.assertEqual(
+            rec1["robots"]["content_sha256"],
+            hashlib.sha256(robots_bytes).hexdigest(),
+        )
+        self.assertTrue(rec1["robots"]["path"].startswith("robots/"))
+        self.assertTrue(
+            rec1["source_document"]["path"].startswith("fetch_url/")
+        )
+
+        udd_outcome = FetchOutcome(
+            ok=True, status=None, final_url="udd://mirror", body=b""
+        )
+        stored_ref = {"source": "fetch_udd", "path": "fetch_udd/abc.json"}
+        obs2 = ev.observe(
+            url="udd://mirror",
+            label="agent-udd",
+            result=udd_outcome,
+            source="fetch_udd",
+            fetcher=fetcher,
+            method="PG8000-READONLY",
+            stored_document=stored_ref,
+            record_extra={"row_counts": {"sources": {"row_count": 1}}},
+        )
+        self.assertEqual(obs2, "obs-2")
+        self.assertEqual(ev.records[1]["observed_at"], "2026-04-01T10:00:05Z")
+        self.assertEqual(ev.records[1]["source_document"], stored_ref)
+        self.assertEqual(
+            ev.records[1]["extra"],
+            {"row_counts": {"sources": {"row_count": 1}}},
+        )
+
+        abstain_outcome = FetchOutcome(
+            ok=False,
+            status=None,
+            final_url="https://example.org/blocked",
+            body=b"",
+            error={"kind": "robots-disallowed", "message": "disallowed"},
+        )
+        obs3 = ev.observe(
+            url="https://example.org/blocked",
+            label="agent-fetch",
+            result=abstain_outcome,
+            source="fetch_url",
+            policy={"max_bytes": 512},
+        )
+        self.assertEqual(obs3, "obs-3")
+        self.assertEqual(ev.records[2]["observed_at"], "2026-04-01T10:00:10Z")
+        self.assertIsNone(ev.records[2]["source_document"])
+        self.assertEqual(ev.records[2]["policy"], {"max_bytes": 512})
+        self.assertIs(ev.record_for("obs-1"), ev.records[0])
+        self.assertIsNone(ev.record_for("obs-missing"))
+
+    def test_register_expose_segment_and_fact_citations(self):
+        ev = EvidenceLedger()
+        self.assertEqual(ev.display, {})
+
+        ev.register(
+            obs_id="obs-ok",
+            requested_url="HTTPS://Example.org/start/#frag",
+            final_url="https://example.org/end/",
+            redirects=[{"from": "https://example.org/start/",
+                        "to": "https://example.org/mid/"}],
+            ok=True,
+            links=["https://example.org/linked/#sec"],
+            full_text="Full body text segment one and segment two.",
+            exposed_text="Full body text segment one",
+        )
+        self.assertEqual(
+            ev.evidence["obs-ok"]["qualifying_urls_norm"],
+            {
+                "https://example.org/start",
+                "https://example.org/mid",
+                "https://example.org/end",
+                "https://example.org/linked",
+            },
+        )
+        ev.register(
+            obs_id="obs-fail",
+            requested_url="https://example.org/bad",
+            final_url="https://example.org/bad",
+            redirects=[],
+            ok=False,
+            links=[],
+            full_text="",
+            exposed_text="",
+        )
+        self.assertEqual(ev.evidence["obs-fail"]["qualifying_urls_norm"], set())
+
+        ev.register(
+            obs_id="obs-search",
+            requested_url="http://127.0.0.1:8888/search?q=x",
+            final_url="http://127.0.0.1:8888/search?q=x",
+            redirects=[],
+            ok=True,
+            links=[],
+            full_text="snippet",
+            exposed_text="snippet",
+            kind="search",
+            extra_urls=["https://GitHub.com/Org/Repo/#readme"],
+        )
+        self.assertEqual(
+            ev.evidence["obs-search"]["qualifying_urls_norm"],
+            {"https://github.com/Org/Repo"},
+        )
+
+        ev.expose_segment("obs-ok", "segment two.")
+        ev.expose_segment("obs-ok", "segment two.")
+        ev.expose_segment("obs-ok", "   ")
+        ev.expose_segment("obs-unknown", "ignored")
+        self.assertEqual(
+            ev.evidence["obs-ok"]["exposed_segments"],
+            ["Full body text segment one", "segment two."],
+        )
+
+        ev.record_fact_citation("udd:sources#row=1", "obs-1")
+        ev.record_fact_citation("udd:sources#row=1", "obs-1")
+        ev.record_fact_citation("udd:sources#row=1", "obs-2")
+        ev.record_fact_citation("", "obs-1")
+        ev.record_fact_citation(None, "obs-1")
+        self.assertEqual(ev.fact_citations, {"udd:sources#row=1"})
+        self.assertEqual(
+            ev.fact_citation_index,
+            {"udd:sources#row=1": ["obs-1", "obs-2"]},
+        )
+
+    def test_default_utc_now_and_midrun_robots_body_update(self):
+        store = _MemoryStore()
+        ev = EvidenceLedger(store=store, run_id="run-2", package="wizznic")
+        origin = "https://example.org:443"
+        first_body = b"User-agent: *\nAllow: /\n"
+        second_body = b"User-agent: *\nDisallow: /private\n"
+        fetcher = _StubFetcher(robots_bodies={origin: first_body})
+        ev.flush_robots(fetcher)
+        self.assertEqual(
+            ev.robots_written[origin]["content_sha256"],
+            hashlib.sha256(first_body).hexdigest(),
+        )
+        fetcher._robots_bodies[origin] = second_body
+        outcome = FetchOutcome(
+            ok=True,
+            status=200,
+            final_url="https://example.org/p",
+            body=b"ok",
+            robots={"url": "https://example.org/p", "result": "allow"},
+        )
+        ev.observe(
+            url="https://example.org/p",
+            label="agent-fetch",
+            result=outcome,
+            source="fetch_url",
+            fetcher=fetcher,
+        )
+        rec = ev.records[0]
+        self.assertRegex(
+            rec["observed_at"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$"
+        )
+        self.assertEqual(
+            rec["robots"]["content_sha256"],
+            hashlib.sha256(second_body).hexdigest(),
+        )
 
 
 if __name__ == "__main__":
