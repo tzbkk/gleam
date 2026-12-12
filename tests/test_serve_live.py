@@ -18,6 +18,14 @@ from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 from gleam.core.serve import live, query
+from tests._fakes import (
+    age as _age_at,
+    make_run,
+    make_running_dir as _make_running_dir,
+    read_run_json,
+    settle as _settle_at,
+    write_json,
+)
 
 #: Two run-id shape writers (stamp-package-uuid).
 UUID_A = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
@@ -33,69 +41,22 @@ STAMP = "20260102T030405Z"
 STAMP_ISO = "2026-01-02T03:04:05Z"
 
 
-def write_json(path: str, doc: object) -> None:
-    """Write ``doc`` as JSON to ``path`` (parent directories created)."""
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump(doc, fh)
-
-
-def make_run(store: str, run_id: str, package: str = "wizznic",
-             started_at: str | None = STAMP_ISO,
-             status: str = "completed",
-             status_detail: str | None = None,
-             origin: str | None = None, extra: dict | None = None,
-             files: list[tuple[str, str]] = ()) -> str:
-    """Seed one terminal run dir (run.json plus optional evidence
-    files); returns the run directory."""
-    run_dir = os.path.join(store, run_id)
-    doc = {"run_id": run_id, "package": package, "status": status,
-           "observation_ids": []}
-    if started_at is not None:
-        doc["started_at"] = started_at
-        doc["finished_at"] = started_at
-    if status_detail is not None:
-        doc["status_detail"] = status_detail
-    if origin is not None:
-        doc["origin"] = origin
-    doc.update(extra or {})
-    write_json(os.path.join(run_dir, "run.json"), doc)
-    for rel, payload in files:
-        path = os.path.join(run_dir, rel)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write(payload)
-    return run_dir
-
-
 def make_running_dir(store: str, stamp: str = STAMP,
                      package: str = "wizznic", uuid: str = UUID_A,
                      rounds: int = 0,
                      files: list[tuple[str, str]] = ()) -> tuple[str, str]:
     """Seed one IN-FLIGHT run dir (evidence layout, no run.json);
-    returns ``(run_id, run_dir)``."""
-    run_id = f"{stamp}-{package}-{uuid}"
-    run_dir = os.path.join(store, run_id)
-    os.makedirs(os.path.join(run_dir, "rounds"), exist_ok=True)
-    for index in range(1, rounds + 1):
-        write_json(os.path.join(run_dir, "rounds", f"{index:04d}.json"),
-                   round_doc(index))
-    for rel, payload in files:
-        path = os.path.join(run_dir, rel)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write(payload)
-    return run_id, run_dir
+    returns ``(run_id, run_dir)``. Round files use the module's
+    :func:`round_doc` fixture."""
+    return _make_running_dir(store, stamp=stamp, package=package,
+                             uuid=uuid, rounds=rounds, files=files,
+                             round_doc=round_doc)
 
 
 def age(run_dir: str, seconds: float) -> None:
     """Age every file under ``run_dir`` AND the directory itself to
     ``seconds`` before :data:`NOW`."""
-    when = NOW_EPOCH - seconds
-    for root, _dirs, names in os.walk(run_dir):
-        for name in names:
-            os.utime(os.path.join(root, name), (when, when))
-    os.utime(run_dir, (when, when))
+    _age_at(run_dir, seconds, now=NOW_EPOCH)
 
 
 def report(summary: str = "Upstream moved.", uncertainties: str = "Few "
@@ -695,18 +656,6 @@ def observation(path: object = None) -> dict:
                                 "path": path}}
 
 
-def read_run_json(run_dir: str) -> dict | None:
-    """The document http.py hands to ``run_view``: run.json, or None
-    while it has not landed (or is unreadable)."""
-    try:
-        with open(os.path.join(run_dir, "run.json"),
-                  encoding="utf-8") as fh:
-            doc = json.load(fh)
-    except (OSError, ValueError):
-        return None
-    return doc if isinstance(doc, dict) else None
-
-
 class RunViewTest(unittest.TestCase):
     """``run_view``: the run page's data."""
 
@@ -1280,13 +1229,7 @@ def settle(store: str, seconds: float = 0) -> None:
     """Give the store root, every directory and every file under it
     ONE mtime: ``seconds`` before :data:`NOW` (so ``changed`` is a
     known number and a landing is a visible advance)."""
-    when = NOW_EPOCH - seconds
-    for root, dirs, names in os.walk(store):
-        for name in names:
-            os.utime(os.path.join(root, name), (when, when))
-        for name in dirs:
-            os.utime(os.path.join(root, name), (when, when))
-    os.utime(store, (when, when))
+    _settle_at(store, NOW_EPOCH - seconds)
 
 
 def stamp_file(path: str, seconds: float = 5) -> None:

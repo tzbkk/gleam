@@ -38,6 +38,7 @@ from gleam.core.sources.bts.messages import (
     parse_mbox_messages,
     parse_soap_bug_log,
 )
+from tests._fakes import FakeConnection, FakeResponse
 
 
 def fast_policy(**overrides):
@@ -450,58 +451,12 @@ class ChallengeTest(unittest.TestCase):
 
 # ---- fake connections: client behavior ----
 
-class FakeResponse:
-    def __init__(self, status, headers=None, body=b""):
-        self.status = status
-        self._headers = headers or {}
-        self._body = body
-        self._pos = 0
-
-    def getheaders(self):
-        flat = []
-        for key, value in self._headers.items():
-            values = value if isinstance(value, list) else [value]
-            flat.extend((key, item) for item in values)
-        return flat
-
-    def read(self, n=-1):
-        if self._pos >= len(self._body):
-            return b""
-        chunk = self._body[self._pos:self._pos + n] if n and n > 0 \
-            else self._body[self._pos:]
-        self._pos += len(chunk)
-        return chunk
-
-
-class FakeConnection:
-    instances = []
-
-    def __init__(self, scheme, host, port, pinned_ip, timeout):
-        self.host = host
-        self.route = FakeConnection.route
-        self.sock = None
-        self.requests = []
-        self.request_bodies = []
-        FakeConnection.instances.append(self)
-
-    def request(self, method, path, body=None, headers=None):
-        self.requests.append((method, path, headers))
-        self.request_bodies.append(body)
-
-    def getresponse(self):
-        method, path, headers = self.requests[-1]
-        result = self.route(self.host, path, headers or {})
-        if isinstance(result, Exception):
-            raise result
-        return result
-
-    def close(self):
-        pass
-
 
 def patch_transport(testcase, route):
-    FakeConnection.instances = []
+    FakeConnection.instances.clear()
     FakeConnection.route = staticmethod(route)
+    testcase.addCleanup(setattr, FakeConnection, "route", None)
+    testcase.addCleanup(FakeConnection.instances.clear)
     testcase.patches = [
         mock.patch("gleam.core.sources.bts.client.public_address",
                    lambda host: "203.0.113.9"),

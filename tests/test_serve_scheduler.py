@@ -36,6 +36,7 @@ from gleam.core.serve.state import (
     load_state,
     reconcile_in_flight,
 )
+from tests._fakes import FakeClock as _SharedClock
 
 UTC = timezone.utc
 T0 = datetime(2026, 11, 20, 10, 0, 0, tzinfo=UTC).timestamp()
@@ -109,17 +110,11 @@ def child_key(argv: list[str]) -> str:
     return "-"
 
 
-class FakeClock:
-    """Injectable clock: hand-advanced POSIX seconds."""
+class FakeClock(_SharedClock):
+    """Injectable clock: hand-advanced POSIX seconds, starting at T0."""
 
     def __init__(self, start: float = T0) -> None:
-        self.now = float(start)
-
-    def __call__(self) -> float:
-        return self.now
-
-    def advance(self, seconds: float) -> None:
-        self.now += seconds
+        super().__init__(start)
 
 
 class FakeRunner:

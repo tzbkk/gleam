@@ -23,6 +23,7 @@ from gleam.core.transport.extract import extract_text
 from gleam.core.transport.outcomes import (ABSTAIN, ABSTAIN_KINDS, HTTP_ERROR,
                                            OK, OUTCOMES, TRANSPORT_ERROR,
                                            outcome_for)
+from tests._fakes import FakeConnection, FakeResponse
 
 PUBLIC_IP = "93.184.216.34"
 
@@ -42,58 +43,6 @@ def fake_dns(records):
     return getaddrinfo
 
 
-class FakeResponse:
-    def __init__(self, status, headers=None, body=b"", exc=None):
-        self.status = status
-        self._headers = headers or {}
-        self._body = body
-        self._pos = 0
-        self._exc = exc  # raised after the body is drained (mid-stream cut)
-
-    def getheaders(self):
-        return list(self._headers.items())
-
-    def read(self, n=-1):
-        if self._pos >= len(self._body):
-            if self._exc:
-                raise self._exc
-            return b""
-        if n and n > 0:
-            chunk = self._body[self._pos:self._pos + n]
-        else:
-            chunk = self._body[self._pos:]
-        self._pos += len(chunk)
-        return chunk
-
-
-class FakeConnection:
-    instances = []
-
-    def __init__(self, scheme, host, port, pinned_ip, timeout, route):
-        self.scheme = scheme
-        self.host = host
-        self.port = port
-        self.pinned_ip = pinned_ip
-        self.timeout = timeout
-        self.route = route
-        self.sock = None
-        self.requests = []
-        FakeConnection.instances.append(self)
-
-    def request(self, method, path, body=None, headers=None):
-        self.requests.append((method, path))
-
-    def getresponse(self):
-        method, path = self.requests[-1]
-        result = self.route(self.host, path)
-        if isinstance(result, Exception):
-            raise result
-        return result
-
-    def close(self):
-        pass
-
-
 def patch_env(testcase, dns_records, route):
     conn_factory = lambda scheme, host, port, pinned_ip, timeout: FakeConnection(
         scheme, host, port, pinned_ip, timeout, route)
@@ -106,6 +55,7 @@ def patch_env(testcase, dns_records, route):
         p.start()
         testcase.addCleanup(p.stop)
     FakeConnection.instances.clear()
+    testcase.addCleanup(FakeConnection.instances.clear)
 
 
 def make_fetcher(**policy):

@@ -40,7 +40,6 @@ import os
 import re
 import tempfile
 import threading
-import time
 import unittest
 import urllib.error
 import urllib.parse
@@ -52,6 +51,13 @@ from inspect import Parameter
 from unittest import mock
 
 from gleam.core.serve import http, live, render
+from tests._fakes import (
+    age,
+    make_run,
+    make_running_dir,
+    settle,
+    write_json,
+)
 
 JSON = (str | int | float | bool | None | list["JSON"]
         | dict[str, "JSON"])
@@ -60,12 +66,8 @@ JSON = (str | int | float | bool | None | list["JSON"]
 #: so no intermediary normalizes them away).
 BAD_RUN_IDS = ("%2e%2e", "%2e", "%2ehidden")
 
-#: A run-id shape fixture writer (stamp-package-uuid).
-UUID_A = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
-
 #: One fixed start stamp in both stored forms.
 STARTED = "2026-01-02T03:04:05Z"
-STAMP = "20260102T030405Z"
 
 #: The stamps of the report fixture's rounds.
 REQUESTED = "2026-01-02T03:04:06Z"
@@ -130,13 +132,6 @@ REPORT = {
 ERRORS = ["quote not verbatim", "url not observed"]
 
 
-def write_json(path: str, doc: JSON) -> None:
-    """Write ``doc`` as JSON to ``path`` (parent directories created)."""
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump(doc, fh)
-
-
 def land(path: str, doc: JSON) -> None:
     """Write ``doc`` to ``path`` ATOMICALLY, the way the store's
     writer lands a file: through a ``.tmp-json-`` name in the same
@@ -146,49 +141,6 @@ def land(path: str, doc: JSON) -> None:
                        ".tmp-json-" + os.path.basename(path))
     write_json(tmp, doc)
     os.replace(tmp, path)
-
-
-def make_run(store: str, run_id: str, package: str = "wizznic",
-             started_at: str = STARTED, status: str = "completed",
-             status_detail: str | None = None,
-             origin: str | None = None, extra: dict | None = None,
-             files: list[tuple[str, bytes | str]] = ()) -> str:
-    """Seed one terminal run dir: run.json plus optional evidence
-    files (relative paths, str or bytes payloads); returns the run
-    directory."""
-    run_dir = os.path.join(store, run_id)
-    doc = {
-        "run_id": run_id,
-        "package": package,
-        "started_at": started_at,
-        "finished_at": started_at,
-        "status": status,
-        "observation_ids": [],
-    }
-    if status_detail is not None:
-        doc["status_detail"] = status_detail
-    if origin is not None:
-        doc["origin"] = origin
-    doc.update(extra or {})
-    write_json(os.path.join(run_dir, "run.json"), doc)
-    for rel, payload in files:
-        path = os.path.join(run_dir, rel)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        mode = "wb" if isinstance(payload, bytes) else "w"
-        with open(path, mode) as fh:
-            fh.write(payload)
-    return run_dir
-
-
-def make_running_dir(store: str, stamp: str = STAMP,
-                     package: str = "wizznic",
-                     uuid: str = UUID_A) -> tuple[str, str]:
-    """Seed one IN-FLIGHT run dir (the evidence layout, no run.json)
-    and return ``(run_id, run_dir)``."""
-    run_id = f"{stamp}-{package}-{uuid}"
-    run_dir = os.path.join(store, run_id)
-    os.makedirs(os.path.join(run_dir, "rounds"), exist_ok=True)
-    return run_id, run_dir
 
 
 def make_report_run(store: str, run_id: str, validation: str = "ok",
@@ -218,28 +170,6 @@ def make_report_run(store: str, run_id: str, validation: str = "ok",
                 {"id": ORPHAN_OBS})),
             (f"fetch_url/{TARGET}", '{"body": "target text"}'),
         ])
-
-
-def age(run_dir: str, seconds: float) -> None:
-    """Age every file under ``run_dir`` AND the directory itself to
-    ``seconds`` before the wall clock the server reads (an in-flight
-    directory silent for twice STALE_AFTER_S reads interrupted)."""
-    when = time.time() - seconds
-    for root, _dirs, names in os.walk(run_dir):
-        for name in names:
-            os.utime(os.path.join(root, name), (when, when))
-    os.utime(run_dir, (when, when))
-
-
-def settle(store: str, when: float) -> None:
-    """Give the store root, every directory and every file under it
-    ONE mtime, ``when``."""
-    for root, dirs, names in os.walk(store):
-        for name in names:
-            os.utime(os.path.join(root, name), (when, when))
-        for name in dirs:
-            os.utime(os.path.join(root, name), (when, when))
-    os.utime(store, (when, when))
 
 
 def read_bytes(run_dir: str, rel: str) -> bytes:

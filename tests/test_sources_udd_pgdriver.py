@@ -26,6 +26,7 @@ from gleam.core.sources.udd.pgdriver import (
     parse_dsn,
     run_readonly,
 )
+from tests._fakes import FakeClock as _SharedClock
 
 PATCH_TARGET = "gleam.core.sources.udd.pgdriver.pg8000"
 GETPASS_TARGET = "gleam.core.sources.udd.pgdriver.getpass"
@@ -44,14 +45,11 @@ STATEMENTS = [
 PARAMS = {"source": "ncdu", "release": "", "limit1": 21}
 
 
-class FakeClock:
+class FakeClock(_SharedClock):
     """Deterministic monotonic clock; tests advance it explicitly."""
 
-    def __init__(self, now: float = 1000.0):
-        self.now = now
-
-    def monotonic(self) -> float:
-        return self.now
+    def __init__(self, now: float = 1000.0) -> None:
+        super().__init__(start=now)
 
 
 def make_connection_cls(behavior: dict):
