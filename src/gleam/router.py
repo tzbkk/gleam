@@ -10,39 +10,33 @@ flags, and validates nothing). Wiring into ``python -m gleam``
 happens in ``gleam/__main__.py``.
 
 Route lookup resolves ``entry.main`` through the module object at
-dispatch time so tests can patch each entry's ``main`` cleanly.
+dispatch time so tests can patch each entry's ``main`` cleanly. The
+table holds import-path strings, not imported modules, so importing
+the router loads no entry (and no heavyweight core stack); ``dispatch``
+imports the target entry lazily via ``importlib``.
 """
 
 from __future__ import annotations
 
+import importlib
 import sys
 from typing import Sequence
 
-from gleam.entries import (
-    bts,
-    check,
-    investigate,
-    repology,
-    searxng,
-    serve,
-    udd,
-    version,
-)
-from gleam.entries import help as help_entry
+__all__ = ["ROUTE_MODULES", "dispatch"]
 
-__all__ = ["dispatch"]
-
-#: Subcommand -> entry module (canonical MODULES order).
-_ROUTES = {
-    "udd": udd,
-    "bts": bts,
-    "repology": repology,
-    "check": check,
-    "investigate": investigate,
-    "searxng": searxng,
-    "serve": serve,
-    "help": help_entry,
-    "version": version,
+#: Subcommand -> entry module import path (canonical MODULES order).
+#: Strings, not modules: importing the router imports no entry, and the
+#: same table is the single source the help entry resolves through.
+ROUTE_MODULES: dict[str, str] = {
+    "udd": "gleam.entries.udd",
+    "bts": "gleam.entries.bts",
+    "repology": "gleam.entries.repology",
+    "check": "gleam.entries.check",
+    "investigate": "gleam.entries.investigate",
+    "searxng": "gleam.entries.searxng",
+    "serve": "gleam.entries.serve",
+    "help": "gleam.entries.help",
+    "version": "gleam.entries.version",
 }
 
 
@@ -56,8 +50,8 @@ def dispatch(argv: Sequence[str] | None = None) -> int:
     """
     items = list(sys.argv[1:]) if argv is None else list(argv)
     if not items:
-        return help_entry.main([])
-    entry = _ROUTES.get(items[0])
-    if entry is None:
-        return help_entry.main([items[0]])
-    return entry.main(items[1:])
+        return importlib.import_module(ROUTE_MODULES["help"]).main([])
+    module_path = ROUTE_MODULES.get(items[0])
+    if module_path is None:
+        return importlib.import_module(ROUTE_MODULES["help"]).main([items[0]])
+    return importlib.import_module(module_path).main(items[1:])

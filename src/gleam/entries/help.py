@@ -43,25 +43,11 @@ from typing import Sequence
 
 from gleam.core.config import BoundConfig, bind
 from gleam.core.result import UsageError
+from gleam.router import ROUTE_MODULES
 
 __all__ = ["general_help", "main", "module_help", "parser"]
 
 _MODULE = "help"
-
-#: Import paths of the nine entry modules, keyed by target name
-#: (canonical order). Resolved lazily per delegation so that the
-#: overview path imports no heavyweight module stack.
-_ENTRY_MODULES = {
-    "udd": "gleam.entries.udd",
-    "bts": "gleam.entries.bts",
-    "repology": "gleam.entries.repology",
-    "check": "gleam.entries.check",
-    "investigate": "gleam.entries.investigate",
-    "searxng": "gleam.entries.searxng",
-    "serve": "gleam.entries.serve",
-    "help": "gleam.entries.help",
-    "version": "gleam.entries.version",
-}
 
 #: The one-page overview: every module with a one-line
 #: summary, plus the delegation form.
@@ -115,7 +101,7 @@ def module_help(target: str) -> str:
     module's own docstring, so each module stays the single owner of
     its flags, description, and examples.
     """
-    module = importlib.import_module(_ENTRY_MODULES[target])
+    module = importlib.import_module(ROUTE_MODULES[target])
     doc = module.__doc__ or ""
     return textwrap.dedent(doc).strip()
 

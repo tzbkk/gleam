@@ -25,7 +25,7 @@ from unittest.mock import patch
 from gleam.core.config import bind
 from gleam.entries import help as help_entry
 from gleam.entries import version as version_entry
-from gleam.router import dispatch
+from gleam.router import ROUTE_MODULES, dispatch
 from tests._helpers import capture_run as run_main
 
 MODULES = ("udd", "bts", "repology", "check", "investigate", "searxng",
@@ -273,6 +273,52 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(proc.stdout, "")
         self.assertEqual(proc.stderr, "")
+
+
+class RouterModuleTableTests(unittest.TestCase):
+    """The single source of truth for the subcommand table.
+
+    ``ROUTE_MODULES`` is a name -> import-path string map (no imported
+    modules), so it carries the canonical ``MODULES`` order and the
+    router imports no entry until ``dispatch`` runs. The help entry
+    resolves through the same table, so the two can never drift apart.
+    """
+
+    def test_route_modules_matches_canonical_order(self):
+        self.assertEqual(tuple(ROUTE_MODULES), MODULES)
+
+    def test_route_modules_maps_each_name_to_its_entry_module(self):
+        for name in MODULES:
+            with self.subTest(module=name):
+                self.assertEqual(ROUTE_MODULES[name],
+                                 f"gleam.entries.{name}")
+
+    def test_router_then_help_import_order_has_no_cycle(self):
+        proc = subprocess.run(
+            [sys.executable, "-c",
+             "import gleam.router; import gleam.entries.help"],
+            capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_help_then_router_import_order_has_no_cycle(self):
+        proc = subprocess.run(
+            [sys.executable, "-c",
+             "import gleam.entries.help; import gleam.router"],
+            capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_router_import_does_not_eagerly_load_heavy_entries(self):
+        probe = (
+            "import sys\n"
+            "import gleam.router\n"
+            "assert 'gleam.entries.investigate' not in sys.modules\n"
+            "assert 'gleam.entries.serve' not in sys.modules\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", probe],
+            capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, "")
 
 
 class ZeroStorageTests(unittest.TestCase):
