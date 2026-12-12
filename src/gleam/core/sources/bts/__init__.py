@@ -25,9 +25,10 @@ bypassed. Failures return failed results with stable machine codes and
 per-source ``attempts`` provenance; only usage mistakes raise
 ``UsageError``.
 
-Tests patch ``gleam.core.sources.bts.client._open_connection`` /
-``._public_address`` (module boundaries); no injection seams
-exist.
+Tests patch ``gleam.core.sources.bts.http.open_connection`` /
+``.public_address`` (module boundaries) or inject
+``open_connection_fn`` / ``public_address_fn`` into
+:class:`~gleam.core.sources.bts.http.BtsHttpTransport`.
 """
 
 from __future__ import annotations

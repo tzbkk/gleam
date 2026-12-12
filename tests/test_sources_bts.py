@@ -12,6 +12,7 @@ and the full auto fallback matrix ({SOAP outcome} x {robots verdict}
 
 import base64
 import hashlib
+import http.client
 import json
 import quopri
 import time
@@ -37,11 +38,18 @@ from gleam.core.sources.bts import (
 from gleam.core.sources.bts.client import redact_sensitive_headers
 from gleam.core.sources.bts.challenge import handle_challenge
 from gleam.core.sources.bts.errors import BtsError
+from gleam.core.sources.bts.http import (
+    BtsHttpTransport,
+    _cookie_token_safe,
+    cookie_token_safe,
+    redact_sensitive_headers as http_redact_sensitive_headers,
+)
 from gleam.core.sources.bts.messages import (
     parse_mbox_messages,
     parse_soap_bug_log,
 )
-from tests._fakes import FakeConnection, FakeResponse
+from gleam.core.transport import FetchError
+from tests._fakes import FakeClock, FakeConnection, FakeResponse
 
 
 def fast_policy(**overrides):
@@ -747,6 +755,328 @@ class HandleChallengeTest(unittest.TestCase):
             [("reserve", "challenge submission"), ("request", "POST")])
 
 
+# ---- offline: BtsHttpTransport (direct, injected deps, zero patch) ----
+
+class _RecordingConnection(FakeConnection):
+    def __init__(self, scheme, host, port, pinned_ip, timeout, route):
+        super().__init__(scheme, host, port, pinned_ip, timeout, route=route)
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+
+
+class BtsHttpTransportTest(unittest.TestCase):
+    """Direct unit tests for BtsHttpTransport (plan C3.4): injected
+    ``open_connection_fn`` / ``public_address_fn`` callables, zero
+    ``unittest.mock.patch``."""
+
+    def setUp(self):
+        FakeConnection.instances.clear()
+        self.addCleanup(FakeConnection.instances.clear)
+
+    def _make_transport(self, route=None, *, policy=None, clock=None,
+                        sleep=None, budget_check=None,
+                        public_address_fn=None):
+        dns_calls = []
+        conn_calls = []
+        conns = []
+
+        def default_dns(host):
+            dns_calls.append(host)
+            return "203.0.113.42"
+
+        def open_conn(scheme, host, port, pinned_ip, timeout):
+            conn_calls.append((scheme, host, port, pinned_ip, timeout))
+            conn = _RecordingConnection(
+                scheme, host, port, pinned_ip, timeout, route=route)
+            conns.append(conn)
+            return conn
+
+        kwargs = {
+            "open_connection_fn": open_conn,
+            "public_address_fn": (public_address_fn
+                                  if public_address_fn is not None
+                                  else default_dns),
+            "budget_check": budget_check,
+        }
+        if clock is not None:
+            kwargs["clock"] = clock
+        if sleep is not None:
+            kwargs["sleep"] = sleep
+        transport = BtsHttpTransport(policy or fast_policy(), **kwargs)
+        return transport, dns_calls, conn_calls, conns
+
+    def test_rejects_disallowed_host_and_unsafe_scheme_before_dns(self):
+        transport, dns_calls, conn_calls, _ = self._make_transport(
+            route=lambda host, path, headers: FakeResponse(200, {}, b"ok"))
+        with self.assertRaises(BtsError) as host_ctx:
+            transport.request("https://evil.example/cgi-bin/soap.cgi")
+        self.assertEqual(host_ctx.exception.kind, "unsafe-destination")
+        self.assertIn("allowlist", host_ctx.exception.message)
+        with self.assertRaises(BtsError) as scheme_ctx:
+            transport.request("ftp://bugs.debian.org/robots.txt")
+        self.assertEqual(scheme_ctx.exception.kind, "unsafe-destination")
+        self.assertEqual(dns_calls, [])
+        self.assertEqual(conn_calls, [])
+
+    def test_public_address_failure_maps_to_transport_error(self):
+        def reject_private(host):
+            raise FetchError("unsafe-host",
+                             f"{host} resolved to private IP 127.0.0.1")
+
+        transport, _, conn_calls, _ = self._make_transport(
+            route=lambda host, path, headers: FakeResponse(200, {}, b"ok"),
+            public_address_fn=reject_private)
+        with self.assertRaises(BtsError) as ctx:
+            transport.request(build_soap_url())
+        self.assertEqual(ctx.exception.kind, "transport-error")
+        self.assertIn("unsafe-host", ctx.exception.message)
+        self.assertIn("127.0.0.1", ctx.exception.message)
+        self.assertEqual(conn_calls, [])
+
+    def test_pinned_ip_connection_wire_format_and_close(self):
+        def route(host, path, headers):
+            return FakeResponse(
+                200, {"Content-Type": ["text/xml; charset=utf-8"]},
+                b"<ok/>")
+
+        transport, dns_calls, conn_calls, conns = self._make_transport(
+            route=route, policy=fast_policy(timeout_s=12.5))
+        url = build_soap_url() + "?check=1"
+        resp = transport.request(
+            url, method="POST", body=b"<env/>",
+            extra_headers={"SOAPAction": '"urn:Debbugs/SOAP#get_bug_log"'})
+        self.assertEqual(dns_calls, ["bugs.debian.org"])
+        self.assertEqual(
+            conn_calls,
+            [("https", "bugs.debian.org", 443, "203.0.113.42", 12.5)])
+        self.assertEqual(len(conns), 1)
+        self.assertTrue(conns[0].closed)
+        method, path, headers = conns[0].requests[0]
+        self.assertEqual(method, "POST")
+        self.assertEqual(path, "/cgi-bin/soap.cgi?check=1")
+        self.assertEqual(conns[0].request_bodies, [b"<env/>"])
+        self.assertEqual(headers["Content-Length"], "6")
+        self.assertEqual(headers["Connection"], "close")
+        self.assertEqual(headers["Accept"], "*/*")
+        self.assertEqual(headers["SOAPAction"],
+                         '"urn:Debbugs/SOAP#get_bug_log"')
+        self.assertEqual(resp["status"], 200)
+        self.assertEqual(resp["headers"],
+                         {"content-type": ["text/xml; charset=utf-8"]})
+        self.assertEqual(resp["body"], b"<ok/>")
+        self.assertFalse(resp["truncated"])
+        self.assertIsNone(resp["error"])
+
+    def test_set_cookie_jar_update_and_token_safety(self):
+        self.assertIs(_cookie_token_safe, cookie_token_safe)
+        self.assertTrue(cookie_token_safe("good_token-1.0"))
+        for bad in ("", "a\r\nb", "a;b", "a,b", "\x01", "\x7f"):
+            with self.subTest(token=bad):
+                self.assertFalse(cookie_token_safe(bad))
+
+        seen_cookies = []
+        responses = [
+            FakeResponse(200, {"Set-Cookie": [
+                "good=val1; Path=/; HttpOnly",
+                "bad_crlf=a\r\nb; Path=/",
+                "bad_comma=a,b",
+                "bad_empty=",
+                "noequals",
+            ]}, b"first"),
+            FakeResponse(200, {}, b"second"),
+        ]
+
+        def route(host, path, headers):
+            seen_cookies.append(headers.get("Cookie"))
+            return responses.pop(0)
+
+        transport, _, _, _ = self._make_transport(route=route)
+        transport.request(build_soap_url())
+        self.assertEqual(transport.cookies, {"good": "val1"})
+        transport.request(build_soap_url())
+        self.assertEqual(seen_cookies, [None, "good=val1"])
+
+    def test_request_budget_and_shared_budget_hook(self):
+        transport, _, _, _ = self._make_transport(
+            policy=fast_policy(max_requests=2))
+        transport.reserve("first")
+        transport.reserve("second")
+        self.assertEqual(transport.request_count, 2)
+        with self.assertRaises(BtsError) as ctx:
+            transport.reserve("third")
+        self.assertEqual(ctx.exception.kind, "budget-exhausted")
+        self.assertIn("2", ctx.exception.message)
+        self.assertIn("third", ctx.exception.message)
+        self.assertEqual(transport.request_count, 2)
+
+        def veto(what):
+            raise BtsError("budget-exhausted", f"shared cap before {what}")
+
+        shared, _, _, _ = self._make_transport(
+            policy=fast_policy(max_requests=5), budget_check=veto)
+        with self.assertRaises(BtsError) as shared_ctx:
+            shared.reserve("soap")
+        self.assertEqual(shared_ctx.exception.kind, "budget-exhausted")
+        self.assertIn("shared cap", shared_ctx.exception.message)
+        self.assertEqual(shared.request_count, 0)
+
+    def test_min_interval_throttling_with_fake_clock(self):
+        clock = FakeClock(100.0)
+        sleeps = []
+
+        def fake_sleep(delay):
+            sleeps.append(delay)
+            clock.advance(delay)
+
+        transport, _, _, _ = self._make_transport(
+            route=lambda host, path, headers: FakeResponse(200, {}, b"ok"),
+            policy=BtsPolicy(min_interval_s=2.0),
+            clock=clock, sleep=fake_sleep)
+        transport.request(build_soap_url())
+        self.assertEqual(sleeps, [])
+        clock.advance(0.5)
+        transport.request(build_soap_url())
+        self.assertEqual(sleeps, [1.5])
+        clock.advance(3.0)
+        transport.request(build_soap_url())
+        self.assertEqual(sleeps, [1.5])
+
+    def test_byte_cap_truncation_and_max_bytes_override(self):
+        payload = b"0123456789abcdefghij"
+        transport, _, _, _ = self._make_transport(
+            route=lambda host, path, headers: FakeResponse(200, {}, payload),
+            policy=fast_policy(max_bytes=12))
+        r1 = transport.request(build_soap_url())
+        self.assertEqual(r1["body"], b"0123456789ab")
+        self.assertTrue(r1["truncated"])
+        self.assertIsNone(r1["error"])
+        r2 = transport.request(build_soap_url(), max_bytes=5)
+        self.assertEqual(r2["body"], b"01234")
+        self.assertTrue(r2["truncated"])
+        self.assertIsNone(r2["error"])
+        r3 = transport.request(build_soap_url(), max_bytes=20)
+        self.assertEqual(r3["body"], payload)
+        self.assertFalse(r3["truncated"])
+        self.assertIsNone(r3["error"])
+
+    def test_transport_and_timeout_errors_and_body_deadline(self):
+        for exc, expected_kind in (
+            (TimeoutError("stalled"), "timeout"),
+            (OSError("reset by peer"), "transport-error"),
+            (http.client.HTTPException("bad status"), "transport-error"),
+            (ValueError("bad header"), "transport-error"),
+        ):
+            with self.subTest(exc=type(exc).__name__):
+                def failing_route(host, path, headers, err=exc):
+                    return FakeResponse(200, {}, b"part", exc=err)
+
+                transport, _, _, conns = self._make_transport(
+                    route=failing_route)
+                with self.assertRaises(BtsError) as ctx:
+                    transport.request(build_soap_url())
+                self.assertEqual(ctx.exception.kind, expected_kind)
+                self.assertTrue(conns[0].closed)
+
+        # timeout_s=0.0 expires the body-read deadline immediately without
+        # sleeping and returns an explicit partial-body timeout dict.
+        transport, _, _, conns = self._make_transport(
+            route=lambda host, path, headers: FakeResponse(200, {}, b"data"),
+            policy=fast_policy(timeout_s=0.0))
+        resp = transport.request(build_soap_url())
+        self.assertTrue(resp["truncated"])
+        self.assertEqual(
+            resp["error"],
+            {"kind": "timeout", "message": "body read deadline exceeded"})
+        self.assertTrue(conns[0].closed)
+
+    def test_robots_fetch_cache_allow_disallow_and_public_view(self):
+        robots_body = (
+            b"User-agent: *\n"
+            b"Disallow: /cgi-bin/bugreport.cgi\n")
+        transport, _, conn_calls, _ = self._make_transport(
+            route=lambda host, path, headers: FakeResponse(
+                200, {"content-type": ["text/plain"]}, robots_body))
+        self.assertIsNone(transport.robots_public())
+        fact1 = transport.robots()
+        fact2 = transport.robots()
+        self.assertIs(fact1, fact2)
+        self.assertEqual(fact1["mode"], "rules")
+        self.assertEqual(transport.request_count, 1)
+        self.assertEqual(len(conn_calls), 1)
+        self.assertFalse(transport.robots_allows(build_mbox_url(620025)))
+        self.assertTrue(
+            transport.robots_allows("https://bugs.debian.org/other"))
+        pub = transport.robots_public()
+        self.assertIsNotNone(pub)
+        self.assertNotIn("parser", pub)
+        self.assertEqual(pub["mode"], "rules")
+        self.assertEqual(pub["status"], 200)
+        self.assertEqual(pub["url"], DEFAULT_BTS_WEB_BASE + "/robots.txt")
+
+    def test_robots_absent_unknown_truncated_and_error_handling(self):
+        for status in (404, 410):
+            with self.subTest(absent_status=status):
+                transport, _, _, _ = self._make_transport(
+                    route=lambda h, p, hdr, st=status: FakeResponse(
+                        st, {}, b""))
+                fact = transport.robots()
+                self.assertEqual(fact["mode"], "absent")
+                self.assertTrue(
+                    transport.robots_allows(build_mbox_url(620025)))
+
+        t500, _, _, _ = self._make_transport(
+            route=lambda h, p, hdr: FakeResponse(500, {}, b""))
+        self.assertEqual(t500.robots()["mode"], "unknown")
+        self.assertIsNone(t500.robots_allows(build_mbox_url(620025)))
+
+        t_trunc, _, _, _ = self._make_transport(
+            route=lambda h, p, hdr: FakeResponse(
+                200, {"content-type": ["text/plain"]},
+                b"User-agent: *\nDisallow: /a\n" * 10),
+            policy=fast_policy(robots_max_bytes=32))
+        self.assertEqual(t_trunc.robots()["mode"], "unknown")
+        self.assertIn("truncated", t_trunc.robots()["detail"])
+        self.assertIsNone(t_trunc.robots_allows(build_mbox_url(620025)))
+
+        def failing_robots(h, p, hdr):
+            raise ConnectionResetError("reset")
+
+        t_err, _, _, _ = self._make_transport(route=failing_robots)
+        fact = t_err.robots()
+        self.assertEqual(fact["mode"], "unknown")
+        self.assertIsNone(fact["raw"])
+        self.assertIsNone(t_err.robots_allows(build_mbox_url(620025)))
+
+        t_budget, _, _, _ = self._make_transport(
+            route=lambda h, p, hdr: FakeResponse(404, {}, b""),
+            policy=fast_policy(max_requests=0))
+        with self.assertRaises(BtsError) as ctx:
+            t_budget.robots()
+        self.assertEqual(ctx.exception.kind, "budget-exhausted")
+        self.assertIsNone(t_budget.robots_fact)
+
+    def test_redact_sensitive_headers_all_keys_and_client_reexport(self):
+        raw = {
+            "Cookie": ["a=1"],
+            "Set-Cookie": ["session=SECRET; Path=/"],
+            "Set-Cookie2": ["x=y"],
+            "Authorization": ["Bearer tok"],
+            "Content-Type": ["text/xml"],
+        }
+        redacted = http_redact_sensitive_headers(raw)
+        self.assertEqual(redacted["Cookie"], ["<redacted:3 chars>"])
+        self.assertEqual(redacted["Set-Cookie"], ["<redacted:22 chars>"])
+        self.assertEqual(redacted["Set-Cookie2"], ["<redacted:3 chars>"])
+        self.assertEqual(redacted["Authorization"], ["<redacted:10 chars>"])
+        self.assertEqual(redacted["Content-Type"], ["text/xml"])
+        self.assertEqual(raw["Cookie"], ["a=1"])
+        self.assertIsNot(redacted["Content-Type"], raw["Content-Type"])
+        self.assertIs(redact_sensitive_headers,
+                      http_redact_sensitive_headers)
+
+
 # ---- fake connections: client behavior ----
 
 
@@ -756,9 +1086,9 @@ def patch_transport(testcase, route):
     testcase.addCleanup(setattr, FakeConnection, "route", None)
     testcase.addCleanup(FakeConnection.instances.clear)
     testcase.patches = [
-        mock.patch("gleam.core.sources.bts.client.public_address",
+        mock.patch("gleam.core.sources.bts.http.public_address",
                    lambda host: "203.0.113.9"),
-        mock.patch("gleam.core.sources.bts.client.open_connection",
+        mock.patch("gleam.core.sources.bts.http.open_connection",
                    lambda scheme, host, port, pinned_ip, timeout:
                    FakeConnection(scheme, host, port, pinned_ip, timeout)),
     ]

@@ -37,10 +37,12 @@ Frozen semantics:
   ``attempts`` provenance; nothing raises past ``fetch`` except
   ``UsageError``.
 
-No test-only injection seams exist: tests patch
-``open_connection`` / ``public_address`` at this module boundary
-(the connection primitives are the transport-internal seams prepared
-for this adapter).
+Low-level pinned-IP HTTP, cookie hygiene, rate budgeting, and
+robots.txt checks live in :mod:`gleam.core.sources.bts.http`
+(:class:`~gleam.core.sources.bts.http.BtsHttpTransport`). Tests either
+inject ``open_connection_fn`` / ``public_address_fn`` into
+``BtsHttpTransport`` or patch ``open_connection`` / ``public_address``
+on ``gleam.core.sources.bts.http``.
 """
 
 from __future__ import annotations
@@ -48,18 +50,13 @@ from __future__ import annotations
 import hashlib
 import http.client
 import re
-import socket
-import ssl
 import time
 import urllib.parse
-import urllib.robotparser
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
 from gleam.core.result import DiagnosticItem, UsageError
-from gleam.core.transport import (FetchError, open_connection, public_address,
-                                  validate_url)
 from gleam.core.verbose import QUIET, robots_line
 
 from .challenge import (
@@ -67,6 +64,7 @@ from .challenge import (
     handle_challenge,
 )
 from .errors import BtsError
+from .http import BtsHttpTransport, redact_sensitive_headers
 from .messages import (
     parse_mbox_messages,
     parse_soap_bug_log,
@@ -74,8 +72,8 @@ from .messages import (
 )
 from .policy import (
     AUTO_FALLBACK_ELIGIBLE,
-    BTS_ALLOWED_HOSTS,
     BTS_SOURCES,
+    BtsPolicy,
     DEFAULT_BTS_WEB_BASE,
     bug_page_url,
     build_mbox_url,
@@ -85,13 +83,10 @@ from .policy import (
     validate_bug_id,
 )
 
-__all__ = ["BtsClient", "BtsPolicy", "BtsResult"]
+__all__ = ["BtsClient", "BtsPolicy", "BtsResult", "redact_sensitive_headers"]
 
 #: Stable ``where`` marker for every diagnostic this adapter emits.
 WHERE = "gleam.core.sources.bts"
-
-#: Header names whose values are always redacted before persistence.
-_COOKIE_HEADERS = ("cookie", "set-cookie", "set-cookie2", "authorization")
 
 _NOT_FOUND_FAULT_RE = re.compile(r"no such|not exist|unknown bug|does not",
                                  re.I)
@@ -159,29 +154,6 @@ class BtsResult:
         }
 
 
-def redact_sensitive_headers(headers: dict) -> dict:
-    """Redact before persistence: cookie/authorization values never
-    enter any artifact."""
-
-    out = {}
-    for key, values in headers.items():
-        if key.lower() in _COOKIE_HEADERS:
-            out[key] = [f"<redacted:{len(v)} chars>" for v in values]
-        else:
-            out[key] = list(values)
-    return out
-
-
-def _cookie_token_safe(token: str) -> bool:
-    """Cookie names/values accept printable ASCII without ``;``/``,`
-    or control characters: a value carrying CRLF would make
-    http.client raise ValueError (misgraded as transport-error) -- an
-    unsafe cookie is dropped whole."""
-
-    return bool(token) and all(
-        0x20 <= ord(ch) <= 0x7E and ch not in ";," for ch in token)
-
-
 class BtsClient:
     """Bounded BTS client (BTS-specific trusted path; the shared
     transport Fetcher and its global policy are never touched).
@@ -197,202 +169,71 @@ class BtsClient:
     in instance memory only and never reach logs or artifacts.
     """
 
-    def __init__(self, policy: "BtsPolicy | None" = None,
+    def __init__(self, policy: BtsPolicy | None = None,
                  clock=time.monotonic, sleep=time.sleep,
                  budget_check=None,
                  verbose: Callable[[str], None] | None = None):
         self.policy = policy_dict(policy)
         self.base = DEFAULT_BTS_WEB_BASE  # fixed; never a parameter
-        self.request_count = 0
-        self._last_hit: float | None = None
-        self._clock = clock
-        self._sleep = sleep
-        self._budget_check = budget_check
-        self._cookies: dict[str, str] = {}
-        self.robots_fact: dict | None = None
+        self._http = BtsHttpTransport(
+            self.policy,
+            clock=clock,
+            sleep=sleep,
+            budget_check=budget_check,
+        )
         self.challenge_trace: list[dict] = []
         # Narration sink (``make_verbose`` callable or QUIET when
         # unset); process-stream only, never a Result payload.
         self._verbose = verbose or QUIET
 
-    # -- low-level request (pinned IP + bounded read) -------------------
+    @property
+    def request_count(self) -> int:
+        return self._http.request_count
+
+    @request_count.setter
+    def request_count(self, value: int) -> None:
+        self._http.request_count = value
+
+    @property
+    def robots_fact(self) -> dict | None:
+        return self._http.robots_fact
+
+    @robots_fact.setter
+    def robots_fact(self, value: dict | None) -> None:
+        self._http.robots_fact = value
+
+    @property
+    def _cookies(self) -> dict[str, str]:
+        return self._http.cookies
+
+    @_cookies.setter
+    def _cookies(self, value: dict[str, str]) -> None:
+        self._http.cookies = value
+
+    # -- low-level transport & robots forwarding ------------------------
 
     def _reserve(self, what: str) -> None:
-        if self._budget_check is not None:
-            self._budget_check(what)  # may raise BtsError budget-exhausted
-        cap = int(self.policy["max_requests"])
-        if self.request_count >= cap:
-            raise BtsError("budget-exhausted",
-                           f"request cap {cap} reached before {what}")
-        self.request_count += 1
-
-    def _throttle(self) -> None:
-        interval = float(self.policy["min_interval_s"])
-        if interval <= 0 or self._last_hit is None:
-            self._last_hit = self._clock()
-            return
-        wait = interval - (self._clock() - self._last_hit)
-        if wait > 0:
-            self._sleep(wait)
-        self._last_hit = self._clock()
+        self._http.reserve(what)
 
     def _request(self, url: str, *, method: str = "GET",
                  body: bytes | None = None,
                  extra_headers: dict | None = None,
                  max_bytes: int | None = None) -> dict:
-        try:
-            parsed = validate_url(url)
-        except FetchError as exc:
-            raise BtsError("unsafe-destination", exc.message) from exc
-        if (parsed.hostname or "").lower() not in BTS_ALLOWED_HOSTS:
-            raise BtsError("unsafe-destination",
-                           f"host {parsed.hostname!r} not in BTS allowlist")
-        host = parsed.hostname
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
-        try:
-            pinned_ip = public_address(host)
-        except FetchError as exc:
-            # DNS/address failures are transport failures (honest kind)
-            raise BtsError("transport-error",
-                           f"{exc.kind}: {exc.message}") from exc
-        path = parsed.path or "/"
-        if parsed.query:
-            path += "?" + parsed.query
-        self._throttle()
-        conn = open_connection(parsed.scheme, host, port, pinned_ip,
-                               float(self.policy["timeout_s"]))
-        headers = {
-            "User-Agent": self.policy["user_agent"],
-            "Accept": "*/*",
-            "Connection": "close",
-        }
-        if body is not None:
-            headers["Content-Length"] = str(len(body))
-        headers.update(extra_headers or {})
-        if self._cookies:
-            headers["Cookie"] = "; ".join(
-                f"{k}={v}" for k, v in self._cookies.items())
-        try:
-            conn.request(method, path, body=body, headers=headers)
-            response = conn.getresponse()
-            status = response.status
-            resp_headers: dict = {}
-            for key, value in response.getheaders():
-                resp_headers.setdefault(key.lower(), []).append(value)
-            for value in resp_headers.get("set-cookie", []):
-                parts = value.split(";", 1)
-                if "=" in parts[0]:
-                    name, _, val = parts[0].partition("=")
-                    name, val = name.strip(), val.strip()
-                    if _cookie_token_safe(name) and _cookie_token_safe(val):
-                        self._cookies[name] = val
-            deadline = time.monotonic() + float(self.policy["timeout_s"])
-            chunks, total, truncated = [], 0, False
-            cap = int(max_bytes or self.policy["max_bytes"])
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return {"status": status, "headers": resp_headers,
-                            "body": b"".join(chunks), "truncated": True,
-                            "error": {"kind": "timeout",
-                                      "message": "body read deadline "
-                                                 "exceeded"}}
-                if conn.sock is not None:
-                    conn.sock.settimeout(remaining)
-                chunk = response.read(8192)
-                if not chunk:
-                    break
-                if total + len(chunk) > cap:
-                    take = cap - total
-                    if take:
-                        chunks.append(chunk[:take])
-                    truncated = True
-                    break
-                chunks.append(chunk)
-                total += len(chunk)
-            return {"status": status, "headers": resp_headers,
-                    "body": b"".join(chunks), "truncated": truncated,
-                    "error": None}
-        except (socket.timeout, TimeoutError) as exc:
-            raise BtsError("timeout", f"{type(exc).__name__}: {exc}") from exc
-        except OSError as exc:
-            raise BtsError("transport-error",
-                           f"{type(exc).__name__}: {exc}") from exc
-        except (http.client.HTTPException, ssl.SSLError, ValueError) as exc:
-            raise BtsError("transport-error",
-                           f"{type(exc).__name__}: {exc}") from exc
-        finally:
-            try:
-                conn.close()
-            except Exception:
-                pass
-
-    # -- robots facts (fixed rules; no bypass switch) -------------------
+        return self._http.request(
+            url, method=method, body=body,
+            extra_headers=extra_headers, max_bytes=max_bytes)
 
     def robots(self) -> dict:
         """Fetch (and cache) the BTS robots.txt fact; failures are
         recorded as unknown, never extrapolated."""
 
-        if self.robots_fact is not None:
-            return self.robots_fact
-        self._reserve("robots.txt fetch")
-        url = self.base + "/robots.txt"
-        try:
-            resp = self._request(url, max_bytes=int(
-                self.policy["robots_max_bytes"]))
-        except BtsError as exc:
-            if exc.kind in ("transport-error", "timeout"):
-                self.robots_fact = {
-                    "url": url, "mode": "unknown",
-                    "detail": f"robots fetch failed ({exc.kind}); recorded, "
-                              f"no inference made", "raw": None}
-                return self.robots_fact
-            raise
-        status = resp["status"] or 0
-        fact = {"url": url, "status": status,
-                "raw": resp["body"].decode("utf-8", "replace")
-                if status == 200 else None}
-        if resp.get("error") is not None:
-            # a mid-body robots failure abstains (unknown)
-            fact.update(mode="unknown",
-                        detail=f"robots fetch error mid-body (status "
-                               f"{status}, {resp['error']['kind']}); "
-                               f"conservative abstain")
-        elif status in (404, 410):
-            fact.update(mode="absent", detail="robots absent")
-        elif status != 200:
-            fact.update(mode="unknown",
-                        detail=f"robots status {status}; recorded")
-        elif resp["truncated"]:
-            # a robots body truncated at robots_max_bytes may
-            # have lost trailing Disallow lines -- abstain as unknown,
-            # never read that as "allowed"
-            fact.update(mode="unknown",
-                        detail="robots body truncated at robots_max_bytes; "
-                               "rules may be incomplete; conservative "
-                               "abstain")
-        else:
-            parser = urllib.robotparser.RobotFileParser()
-            try:
-                parser.parse(fact["raw"].splitlines())
-                fact.update(mode="rules", parser=parser,
-                            detail="robots rules parsed")
-            except Exception as exc:
-                fact.update(mode="unknown",
-                            detail=f"robots parse error: {exc}")
-        self.robots_fact = fact
-        return fact
+        return self._http.robots()
 
     def _robots_allows(self, url: str) -> bool | None:
         """True = explicitly allowed, False = explicitly disallowed,
         None = unknown."""
 
-        fact = self.robots()
-        if fact["mode"] == "absent":
-            return True
-        if fact["mode"] != "rules":
-            return None
-        return fact["parser"].can_fetch("*", url)
+        return self._http.robots_allows(url)
 
     def _narrate_robots(self, url: str, allowed: bool | None) -> None:
         """One robots verdict line for the mbox gate through the shared
@@ -411,9 +252,7 @@ class BtsClient:
                                       self.robots_fact["detail"]))
 
     def _robots_public(self) -> dict | None:
-        if self.robots_fact is None:
-            return None
-        return {k: v for k, v in self.robots_fact.items() if k != "parser"}
+        return self._http.robots_public()
 
     # -- challenge handling ---------------------------------------------
 
