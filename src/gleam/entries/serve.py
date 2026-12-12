@@ -128,6 +128,16 @@ from gleam.core.result import (
 )
 from gleam.core.serve.duration import parse_duration
 from gleam.core.serve.http import make_panel_server
+from gleam.core.serve.proc import (
+    DEFAULT_PROC_ROOT,
+    PIDFILE,
+    discover_serve,
+    remove_pidfile,
+    running_line,
+    serve_processes,
+    stop_pid,
+    write_pidfile,
+)
 from gleam.core.serve.registry import load_tasks
 from gleam.core.serve.scheduler import (
     STOP_WAIT_S,
@@ -158,7 +168,7 @@ KIND_SERVE_STOPPED = "serve-stopped"
 #: The pid file inside the store root (S1): written right after the
 #: successful bind, removed at clean shutdown, self-cleaning when a
 #: --stop/--status discovery finds it stale.
-_PIDFILE = "gleam-sigma.pid"
+_PIDFILE = PIDFILE
 
 #: serve_forever poll cadence for the HTTP thread (fast shutdown).
 _POLL_INTERVAL_S = 0.05
@@ -169,14 +179,10 @@ _POLL_INTERVAL_S = 0.05
 _JOIN_HTTP_S = 5.0
 _JOIN_SCHEDULER_S = STOP_WAIT_S + 10.0
 
-#: Liveness poll cadence for the --stop wait (product code, not a
-#: test seam).
-_STOP_POLL_S = 0.1
-
 #: The process table root: discovery and --status enumeration read
 #: ``<root>/<pid>/cmdline`` and ``<root>/<pid>/stat``. Only Linux has
 #: one; tests point it at a fixture tree.
-_PROC = "/proc"
+_PROC = DEFAULT_PROC_ROOT
 
 #: Child statuses that mean the child was force-killed (timeout or
 #: shutdown interruption) — feeds the Result's child_forced_kill.
@@ -425,194 +431,31 @@ def _install_signal_handlers(
 # ---------------------------------------------------------------------------
 
 
-def _pidfile_path(store: str) -> str:
-    return os.path.join(store, _PIDFILE)
-
-
 def _write_pidfile(store: str) -> None:
-    with open(_pidfile_path(store), "w", encoding="utf-8",
-              newline="\n") as fh:
-        fh.write(f"{os.getpid()}\n")
+    write_pidfile(store)
 
 
 def _remove_pidfile(store: str) -> None:
-    try:
-        os.unlink(_pidfile_path(store))
-    except FileNotFoundError:
-        pass
-
-
-def _read_cmdline(pid: int, root: str | None = None) -> list[str]:
-    """/proc cmdline tokens of ``pid`` (empty for a zombie or a
-    vanished process)."""
-    root = _PROC if root is None else root
-    try:
-        with open(f"{root}/{pid}/cmdline", "rb") as fh:
-            raw = fh.read()
-    except OSError:
-        return []
-    return [part.decode("utf-8", errors="replace")
-            for part in raw.split(b"\0") if part]
-
-
-def _pid_exited(pid: int, root: str | None = None) -> bool:
-    """True when the pid is gone or a zombie (exited, unreaped)."""
-    root = _PROC if root is None else root
-    try:
-        with open(f"{root}/{pid}/stat", "r", encoding="utf-8",
-                  errors="replace") as fh:
-            stat = fh.read()
-    except OSError:
-        return True
-    # Field 3 (state) follows the parenthesized comm; a zombie
-    # reports "Z" and must count as exited for --stop's wait.
-    try:
-        return stat.rsplit(")", 1)[1].split()[0] == "Z"
-    except IndexError:
-        return True
-
-
-def _serve_marker_end(tokens: list[str]) -> int | None:
-    """Index just past the serve marker in a cmdline, else None.
-
-    Matches ``... -m gleam serve ...`` and the direct module forms
-    ``... -m gleam.entries.serve ...`` / a ``.../gleam/entries/serve.py``
-    script path — the spellings a serve process can really have."""
-    for i in range(len(tokens) - 2):
-        if tokens[i:i + 3] == ["-m", "gleam", "serve"]:
-            return i + 3
-    script_suffix = os.sep.join(("gleam", "entries", "serve.py"))
-    for i, token in enumerate(tokens):
-        if (token == "-m" and i + 1 < len(tokens)
-                and tokens[i + 1] == "gleam.entries.serve"):
-            return i + 2
-        if token.endswith(script_suffix):
-            return i + 1
-    return None
-
-
-def _parse_serve_flags(
-    tail: Sequence[str],
-) -> tuple[str, int, str | None]:
-    """``(bind, port, store)`` from the tokens after the serve marker.
-
-    ``store`` is None when the process carries no ``--store`` (it
-    then uses the relative default ``runs``, resolved by the caller
-    against the process's own working directory)."""
-    bind, port, store = "127.0.0.1", 8090, None
-    for i, token in enumerate(tail):
-        key: str | None = None
-        value: str | None = None
-        if token in ("--bind", "--port", "--store") and i + 1 < len(tail):
-            key, value = token[2:], tail[i + 1]
-        elif token.startswith("--bind="):
-            key, value = "bind", token[len("--bind="):]
-        elif token.startswith("--port="):
-            key, value = "port", token[len("--port="):]
-        elif token.startswith("--store="):
-            key, value = "store", token[len("--store="):]
-        if value is None:
-            continue
-        if key == "bind":
-            bind = value
-        elif key == "port":
-            try:
-                port = int(value)
-            except ValueError:
-                pass
-        elif key == "store":
-            store = value
-    return bind, port, store
-
-
-def _process_cwd(pid: int, root: str | None = None) -> str:
-    """The working directory a process was started in ("" if gone)."""
-    root = _PROC if root is None else root
-    try:
-        return os.readlink(f"{root}/{pid}/cwd")
-    except OSError:
-        return ""
+    remove_pidfile(store)
 
 
 def _serve_processes(
     root: str | None = None,
 ) -> list[tuple[int, str, int, str]]:
-    """Every serve process of this user, straight from the process table.
-
-    Returns ``(pid, bind, port, store)`` per live serve, sorted by pid.
-    The store is the ``--store`` the process was started with, resolved
-    against its own working directory (a serve started without
-    ``--store`` uses ``<cwd>/runs``). Other users' processes are not
-    reported: their panel is not ours to describe or stop."""
-    root = _PROC if root is None else root
-    try:
-        names = os.listdir(root)
-    except OSError:
-        return []
-    owner = os.getuid() if hasattr(os, "getuid") else None
-    me = os.getpid()
-    found: list[tuple[int, str, int, str]] = []
-    for name in names:
-        if not name.isdigit():
-            continue
-        pid = int(name)
-        if pid == me:
-            continue
-        if owner is not None:
-            try:
-                if os.stat(f"{root}/{name}").st_uid != owner:
-                    continue
-            except OSError:
-                continue
-        tokens = _read_cmdline(pid, root)
-        end = _serve_marker_end(tokens)
-        if not tokens or end is None or _pid_exited(pid, root):
-            continue
-        tail = tokens[end:]
-        if "--status" in tail or "--stop" in tail:
-            continue  # an action invocation, not a serve
-        bind, port, store = _parse_serve_flags(tail)
-        if store is None:
-            store = "runs"
-        if not os.path.isabs(store):
-            cwd = _process_cwd(pid, root)
-            store = os.path.join(cwd, store) if cwd else store
-        found.append((pid, bind, port, store))
-    return sorted(found)
+    """Every serve process of this user: thin wrapper over
+    :func:`gleam.core.serve.proc.serve_processes` (the body and its
+    docstring live there)."""
+    return serve_processes(_PROC if root is None else root)
 
 
-def _running_line(pid: int, bind: str, port: int, store: str) -> str:
-    return f"running pid {pid} on {bind}:{port} (store: {store})"
+_running_line = running_line
 
 
 def _discover(store: str) -> tuple[int | None, str, int]:
-    """Resolve the serve process recorded for ``store``.
-
-    Returns ``(pid, bind, port)`` for a live serve process (the
-    address parsed from its own cmdline), else ``(None, "", 0)``. A
-    missing file, garbage content, a dead/zombie pid, or a cmdline
-    that is not a serve process all mean "not running"; every stale
-    file is removed on discovery (self-cleaning)."""
-    path = _pidfile_path(store)
-    try:
-        with open(path, encoding="utf-8") as fh:
-            raw = fh.read()
-    except FileNotFoundError:
-        return None, "", 0
-    except OSError:
-        return None, "", 0
-    try:
-        pid = int(raw.strip())
-    except ValueError:
-        _remove_pidfile(store)  # garbage content is stale
-        return None, "", 0
-    tokens = _read_cmdline(pid)
-    end = _serve_marker_end(tokens)
-    if not tokens or _pid_exited(pid) or end is None:
-        _remove_pidfile(store)
-        return None, "", 0
-    bind, port, _store = _parse_serve_flags(tokens[end:])
-    return pid, bind, port
+    """Resolve the serve process recorded for ``store``: thin wrapper
+    over :func:`gleam.core.serve.proc.discover_serve` (the body and
+    its docstring live there)."""
+    return discover_serve(store, proc_root=_PROC)
 
 
 # ---------------------------------------------------------------------------
@@ -713,22 +556,21 @@ def _action_stop(config: BoundConfig,
 def _stop_pid(pid: int, verbose: Callable[[str], None]) -> int:
     """SIGTERM one serve pid and wait for its graceful exit: an exit
     within STOP_WAIT_S reports success; a survivor leaves the
-    escalation line on stderr and exits 1."""
-    verbose(f"SIGTERM -> pid {pid}")
-    try:
-        os.kill(pid, signal.SIGTERM)
-    except ProcessLookupError:
-        print(f"serve: stopped (pid {pid})")
-        return 0
-    deadline = time.monotonic() + STOP_WAIT_S
-    while time.monotonic() < deadline:
-        if _pid_exited(pid):
-            print(f"serve: stopped (pid {pid})")
-            return 0
-        time.sleep(_STOP_POLL_S)
-    print(f"still running (pid {pid}); escalate with kill",
-          file=sys.stderr)
-    return 1
+    escalation line on stderr and exits 1.
+
+    Thin wrapper over :func:`gleam.core.serve.proc.stop_pid` (which
+    returns its lines instead of printing). ``os.kill``,
+    ``time.monotonic`` and ``time.sleep`` are resolved at call time,
+    so tests patching ``gleam.entries.serve.os.kill`` keep
+    intercepting the signal."""
+    code, out_line, err_line = stop_pid(
+        pid, verbose, proc_root=_PROC, kill_fn=os.kill,
+        monotonic=time.monotonic, sleep=time.sleep)
+    if out_line:
+        print(out_line)
+    if err_line:
+        print(err_line, file=sys.stderr)
+    return code
 
 
 def _action_status(config: BoundConfig,
