@@ -89,7 +89,6 @@ from gleam.core.config import BoundConfig, bind
 from gleam.core.result import (
     Result,
     UsageError,
-    exit_code_for,
     finalize,
 )
 from gleam.core.sources.searxng.lifecycle import (
@@ -103,7 +102,8 @@ from gleam.core.sources.searxng.validate import (
     VERDICT_PASS,
     run_validate,
 )
-from gleam.core.verbose import dump_diagnostics, make_verbose
+from gleam.core.verbose import make_verbose
+from gleam.entries._cli import run_entry_main
 from gleam.entries._human import problem_lines, wrap
 
 __all__ = [
@@ -384,24 +384,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     Business results go through ``exit_code_for`` only. Usage/config
     errors print to stderr and return 2 WITHOUT emitting a Result.
     """
-    args = list(sys.argv[1:]) if argv is None else list(argv)
-    try:
-        result = run(argv=args)
-    except UsageError as exc:
-        print(str(exc), file=sys.stderr)
-        return exc.exit_code
-    # stderr dump before rendering, every status; the --json clause
-    # is belt-and-suspenders (run() already rejects both flags).
-    if "--verbose" in args and "--json" not in args:
-        dump_diagnostics(result, make_verbose("searxng", True))
-    # The Result shell carries no request flags; the boolean switch is
-    # set iff the exact token is in argv (an inline value would already
-    # have failed bind, and a value consumed by --env-file fails there).
-    if "--json" in args:
-        print(render_json(result))
-    else:
-        print(render_human(result))
-    return exit_code_for(result.status)
+    return run_entry_main(_MODULE, run, render_human, render_json, argv)
 
 
 if __name__ == "__main__":

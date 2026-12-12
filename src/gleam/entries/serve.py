@@ -124,7 +124,6 @@ from gleam.core.config import BoundConfig, bind
 from gleam.core.result import (
     Result,
     UsageError,
-    exit_code_for,
     finalize,
 )
 from gleam.core.serve.duration import parse_duration
@@ -137,7 +136,8 @@ from gleam.core.serve.scheduler import (
     sigkill_group,
 )
 from gleam.core.serve.state import load_state, reconcile_in_flight
-from gleam.core.verbose import dump_diagnostics, make_verbose
+from gleam.core.verbose import make_verbose
+from gleam.entries._cli import emit_result
 from gleam.entries._human import problem_lines
 
 __all__ = [
@@ -817,15 +817,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     except _BindFailure as exc:
         print(str(exc), file=sys.stderr)
         return 1
-    # stderr dump before rendering, every status; run() already
-    # rejects the --verbose + --json combination.
-    if "--verbose" in args and "--json" not in args:
-        dump_diagnostics(result, make_verbose(_MODULE, True))
-    if "--json" in args:
-        print(render_json(result))
-    else:
-        print(render_human(result))
-    return exit_code_for(result.status)
+    # Run-mode rendering and the exit mapping live in the shared shell.
+    return emit_result(_MODULE, result, args, render_human, render_json)
 
 
 if __name__ == "__main__":
