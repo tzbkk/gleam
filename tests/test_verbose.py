@@ -20,6 +20,7 @@ from unittest.mock import patch
 from gleam.core.config import bind
 from gleam.core.result import DiagnosticItem, Result
 from gleam.core.verbose import (
+    QUIET,
     _quiet,
     dump_diagnostics,
     format_count,
@@ -180,6 +181,21 @@ class MakeVerboseTests(unittest.TestCase):
         with redirect_stderr(err):
             verbose("exempt")
         self.assertRegex(err.getvalue(), LINE_SHAPE)
+
+
+class PublicQuietTests(unittest.TestCase):
+    """``QUIET`` is the public quiet sink: the same object as the
+    ``_quiet`` alias, what ``make_verbose(..., False)`` returns, and a
+    no-output callable."""
+
+    def test_quiet_is_the_private_alias(self):
+        self.assertIs(QUIET, _quiet)
+
+    def test_disabled_make_verbose_returns_quiet(self):
+        self.assertIs(make_verbose("x", False), QUIET)
+
+    def test_quiet_call_returns_none(self):
+        self.assertIsNone(QUIET("ignored"))
 
 
 class RobotsLineTests(unittest.TestCase):

@@ -45,7 +45,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from gleam.core.result import DiagnosticItem, UsageError
-from gleam.core.verbose import _quiet
+from gleam.core.verbose import QUIET
 
 from .catalog import (
     DATASETS,
@@ -341,9 +341,9 @@ class UddClient:
                 f"dsn must be a non-empty string, got {dsn!r}")
         self.dsn = dsn
         self.policy = policy if policy is not None else UddPolicy()
-        # Narration sink (``make_verbose`` callable or _quiet when
+        # Narration sink (``make_verbose`` callable or QUIET when
         # unset); process-stream only, never a Result payload.
-        self._verbose = verbose or _quiet
+        self._verbose = verbose or QUIET
 
     def query(self, datasets, source: str, release: str | None = None,
               limit: int | None = None) -> UddResult:

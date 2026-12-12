@@ -229,7 +229,7 @@ from gleam.core.transport import (
     outcome_for,
 )
 from gleam.core.verbose import (
-    _quiet,
+    QUIET,
     dump_diagnostics,
     format_count,
     format_kb,
@@ -696,7 +696,7 @@ class InvestigationContext:
         # Narration sink for every network-touching component this
         # context constructs; the [investigate …] prefix is owned HERE
         # (no client hardcodes a module label -- frozen contract).
-        self.verbose = verbose or _quiet
+        self.verbose = verbose or QUIET
         self.records: list[dict] = []
         self.evidence: dict[str, dict] = {}  # obs_id -> evidence entry
         # Follow-up ledger: GitHub repositories observed on the

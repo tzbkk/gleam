@@ -92,7 +92,7 @@ from dataclasses import dataclass, field
 from typing import Any, Final
 
 from gleam.core.result import DiagnosticItem, UsageError
-from gleam.core.verbose import _quiet
+from gleam.core.verbose import QUIET
 
 __all__ = [
     "CODE_BINDING_MISMATCH",
@@ -325,7 +325,7 @@ def _last_lines(text: str, count: int) -> list[str]:
 
 def _run(docker_path: str, args: tuple[str, ...],
          timeout_s: float,
-         verbose: Callable[[str], None] = _quiet) -> CmdResult | GuardFailure:
+         verbose: Callable[[str], None] = QUIET) -> CmdResult | GuardFailure:
     """The single child-process seam: flat argv, no shell, bounded
     timeout, captured output decoded UTF-8 with errors replaced.
     ``verbose`` narrates one ``$ docker ...`` intent line per call
@@ -397,7 +397,7 @@ def _daemon_failure(stderr: str) -> GuardFailure:
 
 
 def _daemon_ok(docker_path: str, policy: LifecyclePolicy,
-               verbose: Callable[[str], None] = _quiet
+               verbose: Callable[[str], None] = QUIET
                ) -> tuple[DaemonOk | None, GuardFailure | None]:
     res = _run(docker_path, ("info",), policy.probe_timeout_s, verbose)
     if isinstance(res, GuardFailure):
@@ -413,7 +413,7 @@ def probe_daemon(policy: LifecyclePolicy | None = None,
     """Guards 1+2: docker discovery and the classified daemon check.
     ``verbose`` (default quiet) narrates the docker calls."""
     policy = policy or LifecyclePolicy()
-    verbose = verbose or _quiet
+    verbose = verbose or QUIET
     docker, failure = _require_docker()
     if failure is not None:
         return failure
@@ -424,7 +424,7 @@ def probe_daemon(policy: LifecyclePolicy | None = None,
 
 
 def _markers(docker_path: str, ref: str, policy: LifecyclePolicy,
-             verbose: Callable[[str], None] = _quiet
+             verbose: Callable[[str], None] = QUIET
              ) -> tuple[ImageMarkers | None, GuardFailure | None]:
     """None markers (without failure) = ref not present locally."""
     res = _run(docker_path, ("image", "inspect", "--format",
@@ -439,7 +439,7 @@ def _markers(docker_path: str, ref: str, policy: LifecyclePolicy,
 
 def _ensure_image(docker_path: str, image: str, force_pull: bool,
                   policy: LifecyclePolicy,
-                  verbose: Callable[[str], None] = _quiet
+                  verbose: Callable[[str], None] = QUIET
                   ) -> tuple[ImageMarkers | None, GuardFailure | None]:
     """Guard 3+4: pull only when missing (or forced), then return the
     post-pull markers for identity verification."""
@@ -466,7 +466,7 @@ def _ensure_image(docker_path: str, image: str, force_pull: bool,
 
 
 def _container_exists(docker_path: str, name: str, policy: LifecyclePolicy,
-                      verbose: Callable[[str], None] = _quiet
+                      verbose: Callable[[str], None] = QUIET
                       ) -> tuple[bool | None, GuardFailure | None]:
     """Guard 5: the plan's ``docker ps -a --filter name=^/<name>$``
     existence probe; the anchored regex plus an exact-name line
@@ -483,7 +483,7 @@ def _container_exists(docker_path: str, name: str, policy: LifecyclePolicy,
 
 
 def _container_image(docker_path: str, name: str, policy: LifecyclePolicy,
-                     verbose: Callable[[str], None] = _quiet
+                     verbose: Callable[[str], None] = QUIET
                      ) -> tuple[str | None, GuardFailure | None]:
     res = _run(docker_path, ("container", "inspect", "-f", "{{.Image}}",
                              name), policy.probe_timeout_s, verbose)
@@ -495,7 +495,7 @@ def _container_image(docker_path: str, name: str, policy: LifecyclePolicy,
 
 
 def _container_status(docker_path: str, name: str, policy: LifecyclePolicy,
-                      verbose: Callable[[str], None] = _quiet
+                      verbose: Callable[[str], None] = QUIET
                       ) -> tuple[str | None, GuardFailure | None]:
     res = _run(docker_path, ("container", "inspect", "-f",
                              "{{.State.Status}}", name),
@@ -509,7 +509,7 @@ def _container_status(docker_path: str, name: str, policy: LifecyclePolicy,
 
 def _container_bindings(docker_path: str, name: str,
                         policy: LifecyclePolicy,
-                        verbose: Callable[[str], None] = _quiet
+                        verbose: Callable[[str], None] = QUIET
                         ) -> tuple[tuple[str, ...] | None,
                                    GuardFailure | None]:
     """Host bindings for the fixed container port as ``host:port``
@@ -546,7 +546,7 @@ def probe_container(name: str, policy: LifecyclePolicy | None = None,
     if not isinstance(name, str) or not name.strip():
         raise UsageError(f"name must be a non-empty string; got {name!r}")
     policy = policy or LifecyclePolicy()
-    verbose = verbose or _quiet
+    verbose = verbose or QUIET
     docker, failure = _require_docker()
     if failure is not None:
         return failure
@@ -646,7 +646,7 @@ def build_run_argv(docker_path: str, target: SearxngTarget,
 
 def _failure_log_excerpt(docker_path: str, name: str,
                          policy: LifecyclePolicy,
-                         verbose: Callable[[str], None] = _quiet) -> str:
+                         verbose: Callable[[str], None] = QUIET) -> str:
     """``docker logs --tail 20`` excerpt for a readiness refusal;
     best-effort like the script's ``|| true``."""
     res = _run(docker_path, ("logs", "--tail", str(LOG_TAIL_LINES), name),
@@ -657,7 +657,7 @@ def _failure_log_excerpt(docker_path: str, name: str,
 
 
 def _wait_ready(docker_path: str, name: str, policy: LifecyclePolicy,
-                verbose: Callable[[str], None] = _quiet
+                verbose: Callable[[str], None] = QUIET
                 ) -> GuardFailure | None:
     """Guard 9: the script's exact in-container healthz loop -- probe,
     then deadline check, then sleep; never a host-side HTTP client."""
@@ -687,7 +687,7 @@ def _wait_ready(docker_path: str, name: str, policy: LifecyclePolicy,
 
 
 def _image_digest(docker_path: str, image: str, policy: LifecyclePolicy,
-                  verbose: Callable[[str], None] = _quiet) -> str:
+                  verbose: Callable[[str], None] = QUIET) -> str:
     """The script's success-line digest: first RepoDigest, else the
     image Id, else the requested reference (all best-effort)."""
     for fmt in ("{{index .RepoDigests 0}}", "{{.Id}}"):
@@ -708,7 +708,7 @@ def bring_up(target: SearxngTarget, *, pull: bool = False,
     the first mutating docker call whenever any guard fails.
     ``verbose`` (default quiet) narrates the docker calls."""
     policy = policy or LifecyclePolicy()
-    verbose = verbose or _quiet
+    verbose = verbose or QUIET
     docker, failure = _require_docker()
     if failure is not None:
         return failure
@@ -804,7 +804,7 @@ def tear_down(name: str, policy: LifecyclePolicy | None = None,
     if not isinstance(name, str) or not name.strip():
         raise UsageError(f"name must be a non-empty string; got {name!r}")
     policy = policy or LifecyclePolicy()
-    verbose = verbose or _quiet
+    verbose = verbose or QUIET
     docker, failure = _require_docker()
     if failure is not None:
         return failure

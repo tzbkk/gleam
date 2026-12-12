@@ -45,7 +45,7 @@ from typing import assert_never
 
 from .safety import FetchError, _public_address, _validate_url, origin_key
 from ..user_agent import USER_AGENT
-from ..verbose import _quiet, robots_line
+from ..verbose import QUIET, robots_line
 
 REDIRECT_STATUSES = (301, 302, 303, 307, 308)
 
@@ -272,10 +272,10 @@ class Fetcher:
         self.exempt_hosts = frozenset(
             str(host).lower() for host in (exempt_hosts or ()))
         self.policy["robots_exempt"] = sorted(self.exempt_hosts)
-        # Narration sink (``make_verbose`` callable or _quiet when
+        # Narration sink (``make_verbose`` callable or QUIET when
         # unset); ``exempt_note`` is the label the exempt robots line
         # carries (repology passes its tool-intrinsic API-terms note)
-        self._verbose = verbose or _quiet
+        self._verbose = verbose or QUIET
         self._exempt_note = exempt_note
 
     def _reserve_request(self) -> None:

@@ -60,7 +60,7 @@ from typing import Any
 from gleam.core.result import DiagnosticItem, UsageError
 from gleam.core.transport.net import _open_connection
 from gleam.core.transport.safety import FetchError, _public_address, _validate_url
-from gleam.core.verbose import _quiet, robots_line
+from gleam.core.verbose import QUIET, robots_line
 
 from .challenge import (
     BTS_CHALLENGE_PATH,
@@ -214,9 +214,9 @@ class BtsClient:
         self._cookies: dict[str, str] = {}
         self.robots_fact: dict | None = None
         self.challenge_trace: list[dict] = []
-        # Narration sink (``make_verbose`` callable or _quiet when
+        # Narration sink (``make_verbose`` callable or QUIET when
         # unset); process-stream only, never a Result payload.
-        self._verbose = verbose or _quiet
+        self._verbose = verbose or QUIET
 
     # -- low-level request (pinned IP + bounded read) -------------------
 

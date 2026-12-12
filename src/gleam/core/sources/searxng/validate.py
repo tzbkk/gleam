@@ -38,7 +38,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from gleam.core.result import DiagnosticItem
-from gleam.core.verbose import _quiet, format_count
+from gleam.core.verbose import QUIET, format_count
 
 from .client import SearxngClient, SearxngResult
 from .lifecycle import (
@@ -125,7 +125,7 @@ class ValidationOutcome:
 
 
 def _healthz(base: str,
-             verbose: Callable[[str], None] = _quiet) -> tuple[bool, str, str]:
+             verbose: Callable[[str], None] = QUIET) -> tuple[bool, str, str]:
     """One bounded healthz GET on the configured base: stdlib
     urllib, fixed timeout, redirects never followed. Returns
     ``(healthy, url, detail)``; every transport failure is an honest
@@ -184,7 +184,7 @@ def run_validate(name: str, search_base: str,
     grade the verdict; every refusal short-circuits the rest.
     ``verbose`` (default quiet) narrates the compressed step outcomes
     (the module's own words, not the step-detail strings)."""
-    verbose = verbose or _quiet
+    verbose = verbose or QUIET
     steps: list[ValidationStep] = []
     daemon = probe_daemon(verbose=verbose)
     if isinstance(daemon, GuardFailure):

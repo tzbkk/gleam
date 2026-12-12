@@ -15,15 +15,29 @@ def _quiet(message: str) -> None:
     return None
 
 
+#: Public quiet sink; ``_quiet`` stays as the in-module alias.
+QUIET = _quiet
+
+__all__ = [
+    "QUIET",
+    "RobotsVerdict",
+    "dump_diagnostics",
+    "format_count",
+    "format_kb",
+    "make_verbose",
+    "robots_line",
+]
+
+
 def make_verbose(module: str, enabled: bool, stream=None):
     """Return a callable(str) writing ``[module HH:MM:SS] message``
-    lines; ``_quiet`` when disabled.
+    lines; ``QUIET`` when disabled.
 
     ``stream`` is resolved at call time (default ``sys.stderr``) so
     tests can redirect after construction.
     """
     if not enabled:
-        return _quiet
+        return QUIET
 
     def verbose(message: str) -> None:
         stamp = time.strftime("%H:%M:%S", time.gmtime())
