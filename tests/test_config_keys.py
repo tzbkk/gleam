@@ -2,15 +2,18 @@
 
 The closed ``GLEAM_*`` key table below is a verbatim transcription of
 the authoritative key list. The tests assert set equality in both
-directions: a missing key or an extra key both fail. The table holds
-62 keys in six groups: 6 shared + 8 udd policy + 10 bts policy +
-4 repology policy + 33 investigate + 1 check.
+directions: a missing key or an extra key both fail. The table is
+grouped (shared, udd policy, bts policy, repology policy, investigate,
+check); its shape is checked as structural invariants rather than a
+hardcoded size, so adding a declared key only requires adding it to
+exactly one group.
 
 Also pins the nine modules' CLI flag surfaces, the object reuse of
 udd query specs by investigate, the budget defaults and hard ranges,
 and the rule that action switches never gain env keys.
 """
 
+import re
 import tempfile
 import unittest
 from contextlib import chdir
@@ -19,6 +22,7 @@ from pathlib import Path
 from gleam.core.config import (
     ALL_ENV_KEYS,
     ENV_KEYS,
+    KeySpec,
     MODULES,
     MODULE_SPECS,
     ParamSpec,
@@ -29,6 +33,18 @@ from gleam.core.result import UsageError
 from gleam.entries.investigate import build_config
 
 # --- The closed key table, transcribed verbatim, grouped ---
+
+#: The kind vocabulary ``KeySpec.__post_init__`` accepts.
+VALID_KEY_KINDS = frozenset({
+    "str",
+    "int",
+    "float",
+    "url",
+    "choice",
+    "source_name",
+    "bug_id",
+    "bool",
+})
 
 SHARED_KEYS = frozenset({
     "GLEAM_UDD_DSN",
@@ -129,10 +145,31 @@ class ClosedKeyTableTest(unittest.TestCase):
         self.assertEqual(set(ENV_KEYS), CLOSED_KEY_TABLE)
         self.assertEqual(CLOSED_KEY_TABLE, set(ALL_ENV_KEYS))
 
-    def test_table_size_is_62(self):
-        # 6 shared + 8 udd + 10 bts + 4 repology + 33 investigate
-        # + 1 check = 62 total.
-        self.assertEqual(len(ENV_KEYS), 62)
+    def test_env_keys_structural_invariants(self):
+        # The table is declared, not counted: every key is a
+        # well-shaped GLEAM_* name, entries are real KeySpecs with a
+        # valid kind, the by-name mapping and the flat frozenset
+        # agree, and the groups sum to the table size.
+        for key, spec in ENV_KEYS.items():
+            self.assertIsNotNone(
+                re.fullmatch(r"GLEAM_[A-Z0-9_]+", key), key)
+            self.assertIsInstance(spec, KeySpec, key)
+            self.assertIn(spec.kind, VALID_KEY_KINDS, key)
+        self.assertEqual(frozenset(ENV_KEYS), ALL_ENV_KEYS)
+        groups = (SHARED_KEYS, UDD_POLICY_KEYS, BTS_POLICY_KEYS,
+                  INVESTIGATE_KEYS, CHECK_KEYS, REPOLOGY_POLICY_KEYS)
+        self.assertEqual(sum(len(group) for group in groups),
+                         len(ENV_KEYS))
+
+    def test_every_module_param_env_key_is_declared(self):
+        # Every env-backed param resolves against the closed table; a
+        # typo'd or undeclared key would otherwise surface only when
+        # the binder runs.
+        for module, params in MODULE_SPECS.items():
+            for param in params:
+                if param.env_key is not None:
+                    self.assertIn(param.env_key, ENV_KEYS,
+                                  (module, param.name))
 
     def test_groups_are_disjoint(self):
         groups = (SHARED_KEYS, UDD_POLICY_KEYS, BTS_POLICY_KEYS,
