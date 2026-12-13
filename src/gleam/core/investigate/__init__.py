@@ -1,6 +1,6 @@
 """investigate core domain: evidence-grounded report validation,
-conversation context capping, prompt/document builders, run ledgers, and
-tool runtime/implementations.
+conversation context capping, prompt/document builders, run ledgers,
+tool runtime/implementations, and the investigation loop.
 
 Public surface (consumed by the investigate entry and direct unit tests):
 - validation: ``ValidationContext``, ``Candidate``, ``CANDIDATE_KEYS``,
@@ -25,6 +25,10 @@ Public surface (consumed by the investigate entry and direct unit tests):
   ``tool_inspect_report_state``, ``tool_validate_report_draft``,
   ``tool_fetch_bug``, ``tool_fetch_udd``, ``tool_repology``,
   ``udd_effective_limit``, ``udd_candidate_urls``
+- loop: ``KIND_COMPLETED``, ``KIND_PARTIAL``, ``KIND_NO_FINAL_REPORT``,
+  ``KIND_INVALID_REPORT``, ``KIND_MODEL_ERROR``, ``KIND_STORAGE_ERROR``,
+  ``TERMINAL_TO_RESULT``, ``RoundState``, ``run_investigation_loop``,
+  ``execute_investigation``
 
 This package produces no terminal output and never imports from
 ``gleam.entries``.
@@ -41,6 +45,18 @@ from .ledger import (
     error_dict,
     last_response_body,
     source_document,
+)
+from .loop import (
+    KIND_COMPLETED,
+    KIND_INVALID_REPORT,
+    KIND_MODEL_ERROR,
+    KIND_NO_FINAL_REPORT,
+    KIND_PARTIAL,
+    KIND_STORAGE_ERROR,
+    TERMINAL_TO_RESULT,
+    RoundState,
+    execute_investigation,
+    run_investigation_loop,
 )
 from .prompts import (
     BTS_BODY_CAP_CEIL,
@@ -107,9 +123,16 @@ __all__ = [
     "CANDIDATE_KEYS",
     "DISMISSED_LINK_KEYS",
     "INVESTIGATE_SYSTEM_PROMPT",
+    "KIND_COMPLETED",
+    "KIND_INVALID_REPORT",
+    "KIND_MODEL_ERROR",
+    "KIND_NO_FINAL_REPORT",
+    "KIND_PARTIAL",
+    "KIND_STORAGE_ERROR",
     "REPOLOGY_POLICY_KEYS",
     "REPORT_KEYS",
     "SEARCH_ENGINE",
+    "TERMINAL_TO_RESULT",
     "TOOL_DISPATCH",
     "TOOL_POLICY_KEYS",
     "TRUNCATION_ENVELOPE_PREFIX",
@@ -121,6 +144,7 @@ __all__ = [
     "GithubCoverageLedger",
     "InvestigateConfig",
     "InvestigationContext",
+    "RoundState",
     "RuntimeDeps",
     "SharedRequestBudget",
     "ToolRuntime",
@@ -132,6 +156,7 @@ __all__ = [
     "collect_dismissals",
     "count_phrase",
     "error_dict",
+    "execute_investigation",
     "github_repo_of_url",
     "is_2xx",
     "is_github_site_path",
@@ -139,6 +164,7 @@ __all__ = [
     "norm_url",
     "quote_verbatim",
     "round_document",
+    "run_investigation_loop",
     "source_document",
     "tool_fetch_bug",
     "tool_fetch_udd",

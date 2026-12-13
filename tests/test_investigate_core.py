@@ -1,14 +1,15 @@
-"""Direct unit tests for gleam.core.investigate.{validate,prompts,ledger,tools*}.
+"""Direct unit tests for gleam.core.investigate.{validate,prompts,ledger,tools*,loop}.
 
 Exercises validate_report, collect_dismissals, cap_context,
 github_repo_of_url, and uncovered_github_repos directly against a
 minimal ValidationContext stub, the prompt constants, policy key
 tables, and round/attempt document builders of prompts.py, the pure
 document helpers plus SharedRequestBudget, GithubCoverageLedger,
-UddBudgetLedger, and EvidenceLedger of ledger.py, and ToolRuntime /
+UddBudgetLedger, and EvidenceLedger of ledger.py, ToolRuntime /
 TOOL_DISPATCH / RuntimeDeps / InvestigateConfig across tools_web.py and
-tools_sources.py -- all with zero dependency on gleam.entries.investigate
-and zero unittest.mock.patch calls.
+tools_sources.py, and RoundState / run_investigation_loop /
+execute_investigation in loop.py -- all with zero dependency on
+gleam.entries.investigate and zero unittest.mock.patch calls.
 """
 
 from __future__ import annotations
@@ -16,6 +17,8 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
+import tempfile
 import time
 import unittest
 from dataclasses import FrozenInstanceError, dataclass, field
@@ -26,10 +29,23 @@ from gleam.core.config import ENV_KEYS
 import gleam.core.investigate as inv_pkg
 from gleam.core.investigate import (
     ledger,
+    loop,
     prompts,
     tools,
     tools_sources,
     tools_web,
+)
+from gleam.core.investigate.loop import (
+    KIND_COMPLETED,
+    KIND_INVALID_REPORT,
+    KIND_MODEL_ERROR,
+    KIND_NO_FINAL_REPORT,
+    KIND_PARTIAL,
+    KIND_STORAGE_ERROR,
+    TERMINAL_TO_RESULT,
+    RoundState,
+    execute_investigation,
+    run_investigation_loop,
 )
 from gleam.core.investigate.ledger import (
     EvidenceLedger,
@@ -90,7 +106,7 @@ from gleam.core.investigate.validate import (
     uncovered_github_repos,
     validate_report,
 )
-from gleam.core.model import ModelClient
+from gleam.core.model import AssistantTurn, ChatResult, ModelClient, ToolCall
 from gleam.core.result import DiagnosticItem, UsageError
 from gleam.core.sources.bts import BtsClient, BtsPolicy
 from gleam.core.sources.bts.client import BtsResult
@@ -107,7 +123,7 @@ from gleam.core.sources.searxng import SearxngClient, SearxngPolicy
 from gleam.core.sources.searxng.client import SearxngResult
 from gleam.core.sources.udd import UddClient, UddPolicy
 from gleam.core.sources.udd.client import UddResult
-from gleam.core.storage import utc_now as core_utc_now
+from gleam.core.storage import RunStore, StorageError, utc_now as core_utc_now
 from gleam.core.transport import Fetcher, FetchOutcome, HopResult
 
 
@@ -879,6 +895,19 @@ class PackageReExportTests(unittest.TestCase):
         "udd_candidate_urls",
     )
 
+    PLANNED_LOOP_SYMBOLS = (
+        "KIND_COMPLETED",
+        "KIND_INVALID_REPORT",
+        "KIND_MODEL_ERROR",
+        "KIND_NO_FINAL_REPORT",
+        "KIND_PARTIAL",
+        "KIND_STORAGE_ERROR",
+        "TERMINAL_TO_RESULT",
+        "RoundState",
+        "run_investigation_loop",
+        "execute_investigation",
+    )
+
     def test_package_reexports_full_prompts_surface(self):
         for name in self.PLANNED_PROMPT_SYMBOLS:
             with self.subTest(symbol=name):
@@ -909,6 +938,14 @@ class PackageReExportTests(unittest.TestCase):
                 with self.subTest(module=mod.__name__, symbol=name):
                     self.assertIn(name, inv_pkg.__all__)
                     self.assertIs(getattr(inv_pkg, name), getattr(mod, name))
+
+    def test_package_reexports_full_loop_surface(self):
+        self.assertEqual(set(loop.__all__), set(self.PLANNED_LOOP_SYMBOLS))
+        for name in self.PLANNED_LOOP_SYMBOLS:
+            with self.subTest(symbol=name):
+                self.assertIn(name, loop.__all__)
+                self.assertIn(name, inv_pkg.__all__)
+                self.assertIs(getattr(inv_pkg, name), getattr(loop, name))
 
 
 class _MemoryStore:
@@ -2159,6 +2196,909 @@ class ToolRuntimeSourceToolsTests(unittest.TestCase):
 
         with self.assertRaises(RepologyError):
             ctx.execute("repology", {"action": "project", "slug": "wizznic"})
+
+
+class ToolRuntimeGapClosureTests(unittest.TestCase):
+    def test_g1_unknown_tool_raises_key_error_and_counts_call(self):
+        ctx = _make_runtime()
+        with self.assertRaises(KeyError):
+            ctx.execute("does_not_exist", {})
+        self.assertEqual(
+            ctx.tool_counts["does_not_exist"], {"calls": 1, "errors": 1}
+        )
+
+    def test_g2_tool_exception_increments_errors_and_propagates(self):
+        class _ExplodingFetcher(_ScriptedFetcher):
+            def fetch(self, url: str) -> FetchOutcome:
+                raise RuntimeError(f"boom for {url}")
+
+        ctx = _make_runtime(fetcher=_ExplodingFetcher())
+        with self.assertRaisesRegex(RuntimeError, "boom for"):
+            ctx.execute("fetch_url", {"url": "https://example.org/boom"})
+        self.assertEqual(
+            ctx.tool_counts["fetch_url"], {"calls": 1, "errors": 1}
+        )
+
+    def test_g3_lazy_fetcher_uses_deps_fetcher_cls_when_fetch_policy_given(
+        self,
+    ):
+        recorded: list[dict[str, Any]] = []
+        created: list[Any] = []
+        sink_lines: list[str] = []
+
+        class _RecordingFetcher:
+            def __init__(
+                self, *, policy: Any, exempt_hosts: Any, verbose: Any
+            ) -> None:
+                recorded.append(
+                    {
+                        "policy": policy,
+                        "exempt_hosts": exempt_hosts,
+                        "verbose": verbose,
+                    }
+                )
+                self.policy = policy
+                self.request_count = 0
+                self._robots_bodies: dict[str, bytes] = {}
+                created.append(self)
+
+        policy = {"max_bytes": 12345, "timeout_s": 7.0, "max_requests": 9}
+        exempt = frozenset({"docs.example"})
+        sink = sink_lines.append
+        ctx = ToolRuntime(
+            store=_MemoryStore(),
+            run_id="run-g3",
+            package="wizznic",
+            limits=_default_limits(),
+            display=_default_display(),
+            udd_dsn="postgresql://udd-mirror.debian.net/udd",
+            udd_policy=UddPolicy(),
+            udd_dataset_scope=(),
+            default_release=None,
+            udd_limit=None,
+            udd_max_calls=4,
+            udd_max_rows=100,
+            udd_enabled=True,
+            fetcher=None,
+            fetch_policy=policy,
+            request_cap=9,
+            search_enabled=False,
+            search_client=None,
+            github_base=None,
+            github_policy=GithubPolicy(),
+            bts_enabled=False,
+            bts_policy=BtsPolicy(),
+            repology_enabled=False,
+            repology_base=None,
+            repology_policy=RepologyPolicy(),
+            robots_exempt_hosts=exempt,
+            verbose=sink,
+            deps=RuntimeDeps(fetcher_cls=_RecordingFetcher),
+        )
+        self.assertEqual(len(recorded), 1)
+        self.assertEqual(recorded[0]["policy"], policy)
+        self.assertEqual(recorded[0]["exempt_hosts"], exempt)
+        self.assertIs(recorded[0]["verbose"], sink)
+        self.assertIs(ctx.fetcher, created[0])
+
+    def test_g4_get_search_client_caches_client_on_search_base_path(self):
+        constructed: list[Any] = []
+
+        class _CountingSearchClient:
+            def __init__(self, base: str, **kwargs: Any) -> None:
+                self.base = base
+                self.kwargs = kwargs
+                constructed.append(self)
+
+        ctx = _make_runtime(
+            search_client=None,
+            search_base="http://127.0.0.1:8888",
+            search_timeout=6.0,
+            deps=RuntimeDeps(search_client_cls=_CountingSearchClient),
+        )
+        first = ctx.get_search_client()
+        second = ctx.get_search_client()
+        self.assertEqual(len(constructed), 1)
+        self.assertIs(first, second)
+        self.assertIs(ctx.search_client, first)
+
+    def test_g5_fetch_udd_budget_error_short_circuits_before_client(self):
+        constructed = 0
+
+        class _ForbiddenUddClient:
+            def __init__(self, **kwargs: Any) -> None:
+                nonlocal constructed
+                constructed += 1
+                raise AssertionError(
+                    "UDD client must not be constructed when budget rejects"
+                )
+
+        ctx_calls = _make_runtime(
+            udd_max_calls=0,
+            udd_max_rows=100,
+            deps=RuntimeDeps(udd_client_cls=_ForbiddenUddClient),
+        )
+        res_calls = ctx_calls.execute(
+            "fetch_udd", {"action": "fetch", "datasets": ["sources"]}
+        )
+        self.assertEqual(res_calls["error"]["kind"], "budget-exhausted")
+        self.assertEqual(constructed, 0)
+
+        ctx_rows = _make_runtime(
+            udd_max_calls=4,
+            udd_max_rows=2,
+            udd_limit=5,
+            deps=RuntimeDeps(udd_client_cls=_ForbiddenUddClient),
+        )
+        res_rows = ctx_rows.execute(
+            "fetch_udd", {"action": "fetch", "datasets": ["sources"]}
+        )
+        self.assertEqual(res_rows["error"]["kind"], "budget-exhausted")
+        self.assertEqual(constructed, 0)
+
+    def test_g6_observation_observed_at_tracks_injected_utc_now_clock(self):
+        store = _MemoryStore()
+        html = b"<html><body><p>Upstream evidence body text.</p></body></html>"
+        fetcher = _ScriptedFetcher(
+            {
+                "https://example.org/one": FetchOutcome(
+                    ok=True,
+                    status=200,
+                    final_url="https://example.org/one",
+                    body=html,
+                    hops=[
+                        HopResult(
+                            url="https://example.org/one",
+                            status=200,
+                            headers={"content-type": ["text/html"]},
+                            body=html,
+                        )
+                    ],
+                ),
+                "https://example.org/two": FetchOutcome(
+                    ok=True,
+                    status=200,
+                    final_url="https://example.org/two",
+                    body=html,
+                    hops=[
+                        HopResult(
+                            url="https://example.org/two",
+                            status=200,
+                            headers={"content-type": ["text/html"]},
+                            body=html,
+                        )
+                    ],
+                ),
+            }
+        )
+        now = ["2030-01-01T00:00:01Z"]
+        ctx = _make_runtime(
+            store=store,
+            fetcher=fetcher,
+            deps=RuntimeDeps(utc_now=lambda: now[0]),
+        )
+        ctx.execute("fetch_url", {"url": "https://example.org/one"})
+        now[0] = "2030-01-01T00:00:09Z"
+        ctx.execute("fetch_url", {"url": "https://example.org/two"})
+        self.assertEqual(
+            [r["observed_at"] for r in ctx.records],
+            ["2030-01-01T00:00:01Z", "2030-01-01T00:00:09Z"],
+        )
+        self.assertEqual(
+            [o["observed_at"] for o in store.observations],
+            ["2030-01-01T00:00:01Z", "2030-01-01T00:00:09Z"],
+        )
+
+
+def _step_clock(start_sec: int = 0) -> Any:
+    tick = [start_sec]
+
+    def _now() -> str:
+        s = tick[0]
+        tick[0] += 1
+        h, rem = divmod(s, 3600)
+        m, sec = divmod(rem, 60)
+        return f"2026-06-01T{h:02d}:{m:02d}:{sec:02d}Z"
+
+    return _now
+
+
+def _tool_turn(
+    call_id: str, name: str, args: dict[str, Any]
+) -> ChatResult:
+    turn = AssistantTurn(
+        content="",
+        finish_reason="tool_calls",
+        tool_calls=(
+            ToolCall(id=call_id, name=name, arguments_raw=json.dumps(args)),
+        ),
+        safety_failure=False,
+    )
+    return ChatResult(
+        model="fake-model",
+        endpoint="http://127.0.0.1:8000/v1/chat/completions",
+        status=200,
+        body='{"ok":true}',
+        turn=turn,
+        error=None,
+        duration_s=0.01,
+    )
+
+
+def _prose_turn(text: str) -> ChatResult:
+    turn = AssistantTurn(
+        content=text,
+        finish_reason="stop",
+        tool_calls=(),
+        safety_failure=False,
+    )
+    return ChatResult(
+        model="fake-model",
+        endpoint="http://127.0.0.1:8000/v1/chat/completions",
+        status=200,
+        body='{"ok":true}',
+        turn=turn,
+        error=None,
+        duration_s=0.01,
+    )
+
+
+def _error_turn(kind: str = "timeout", message: str = "timed out") -> ChatResult:
+    return ChatResult(
+        model="fake-model",
+        endpoint="http://127.0.0.1:8000/v1/chat/completions",
+        status=None,
+        body="",
+        turn=None,
+        error={"kind": kind, "message": message},
+        duration_s=0.02,
+    )
+
+
+class _ScriptedModelClient:
+    def __init__(
+        self,
+        turns: list[Any],
+        *,
+        audit: Any = None,
+        model: str = "fake-model",
+        base: str = "http://127.0.0.1:8000/v1",
+    ) -> None:
+        self._turns = list(turns)
+        self.audit = audit
+        self.model = model
+        self.endpoint = f"{base.rstrip('/')}/chat/completions"
+        self.seen_messages: list[list[dict[str, Any]]] = []
+
+    def chat(self, messages: list[dict[str, Any]]) -> ChatResult:
+        snapshot = json.loads(json.dumps(messages))
+        self.seen_messages.append(snapshot)
+        step = self._turns.pop(0)
+        res: ChatResult = step(snapshot) if callable(step) else step
+        if self.audit is not None:
+            self.audit(
+                {
+                    "model": self.model,
+                    "endpoint": self.endpoint,
+                    "prompt_sha256": hashlib.sha256(
+                        json.dumps(snapshot, sort_keys=True).encode("utf-8")
+                    ).hexdigest(),
+                    "request": {"model": self.model, "messages": snapshot},
+                    "response_status": res.status,
+                    "response_body_raw": res.body,
+                    "error": res.error,
+                    "finish_reason": (
+                        res.turn.finish_reason
+                        if res.turn is not None
+                        else None
+                    ),
+                    "validation": "ok",
+                    "safety_failure": (
+                        res.turn.safety_failure
+                        if res.turn is not None
+                        else False
+                    ),
+                    "safety_error": (
+                        res.turn.safety_error
+                        if res.turn is not None
+                        else None
+                    ),
+                    "duration_s": res.duration_s,
+                    "reasoning_content_present": False,
+                }
+            )
+        return res
+
+
+class RoundStateTests(unittest.TestCase):
+    def test_build_document_none_when_empty_and_flush_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RunStore.create(tmp, "wizznic")
+            state = RoundState(round_no=1)
+            self.assertIsNone(state.build_document())
+            with self.assertRaises(ValueError):
+                state.flush(store)
+
+    def test_build_document_and_flush_write_once_to_run_store(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RunStore.create(tmp, "wizznic")
+            record = {
+                "finish_reason": "tool_calls",
+                "request": {"model": "m", "messages": []},
+                "response_status": 200,
+                "response_body_raw": "{}",
+                "error": None,
+                "validation": "ok",
+                "duration_s": 0.1,
+                "reasoning_content_present": False,
+                "prompt_sha256": "abc",
+                "model": "m",
+                "endpoint": "http://127.0.0.1:8000/v1/chat/completions",
+                "safety_failure": False,
+                "safety_error": None,
+            }
+            state = RoundState(
+                round_no=1,
+                records=[record],
+                tools_payload=[{"id": "c-1", "name": "fetch_url", "result": {}}],
+                attempts=[{"attempt": 1, "error": {"kind": "timeout"}}],
+                attempt=2,
+                requested_at="2026-06-01T00:00:02Z",
+                received_at="2026-06-01T00:00:03Z",
+            )
+            doc = state.build_document()
+            self.assertIsNotNone(doc)
+            self.assertEqual(
+                list(doc)[:5],
+                [
+                    "round",
+                    "kind",
+                    "requested_at",
+                    "received_at",
+                    "finish_reason",
+                ],
+            )
+            self.assertEqual(
+                doc,
+                round_document(
+                    round_no=1,
+                    record=record,
+                    tools_payload=state.tools_payload,
+                    requested_at="2026-06-01T00:00:02Z",
+                    received_at="2026-06-01T00:00:03Z",
+                    attempt=2,
+                    attempts=state.attempts,
+                    error=None,
+                ),
+            )
+            rel = state.flush(store)
+            self.assertEqual(rel, "rounds/0001.json")
+            with open(
+                os.path.join(tmp, store.run_id, rel), encoding="utf-8"
+            ) as fh:
+                on_disk = json.load(fh)
+            self.assertEqual(on_disk, doc)
+            with self.assertRaises(ValueError):
+                state.flush(store)
+
+
+def _default_truncation() -> dict[str, int]:
+    return {
+        "min_kept": 200,
+        "overhead_chars": 256,
+        "max_iterations": 12,
+    }
+
+
+def _page_fetcher(url: str, body: bytes) -> _ScriptedFetcher:
+    return _ScriptedFetcher(
+        {
+            url: FetchOutcome(
+                ok=True,
+                status=200,
+                final_url=url,
+                body=body,
+                hops=[
+                    HopResult(
+                        url=url,
+                        status=200,
+                        headers={"content-type": ["text/html"]},
+                        body=body,
+                    )
+                ],
+            )
+        }
+    )
+
+
+class InvestigationLoopCoreTests(unittest.TestCase):
+    def test_terminal_to_result_mapping(self):
+        self.assertEqual(
+            TERMINAL_TO_RESULT,
+            {
+                "completed": ("ok", KIND_COMPLETED),
+                "budget-exhausted": ("partial", KIND_PARTIAL),
+                "context-budget-exhausted": ("failed", KIND_MODEL_ERROR),
+                "no-final-report": ("failed", KIND_NO_FINAL_REPORT),
+                "invalid-report": ("failed", KIND_INVALID_REPORT),
+                "model-error": ("failed", KIND_MODEL_ERROR),
+            },
+        )
+        self.assertEqual(KIND_STORAGE_ERROR, "storage-error")
+
+    def test_loop_happy_path_writes_rounds_and_validates_report(self):
+        url = "https://example.org/wizznic"
+        html = (
+            b"<html><body><p>Wizznic upstream is actively maintained here."
+            b"</p></body></html>"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RunStore.create(tmp, "wizznic")
+            sleeps: list[float] = []
+            deps = RuntimeDeps(
+                utc_now=_step_clock(0),
+                sleep=sleeps.append,
+            )
+            ctx = _make_runtime(
+                store=store,
+                run_id=store.run_id,
+                fetcher=_page_fetcher(url, html),
+                deps=deps,
+            )
+            round_call: list[dict[str, Any]] = []
+
+            def _finish_turn(messages: list[dict[str, Any]]) -> ChatResult:
+                tool_msg = next(m for m in messages if m["role"] == "tool")
+                obs_id = json.loads(tool_msg["content"])["observation_id"]
+                return _tool_turn(
+                    "c-2",
+                    "finish_investigation",
+                    {
+                        "summary": "Upstream confirmed at example.org.",
+                        "candidates": [
+                            {
+                                "url": url,
+                                "why": "Homepage confirms active upstream.",
+                                "supporting_obs_ids": [obs_id],
+                                "quote": (
+                                    "Wizznic upstream is actively "
+                                    "maintained here."
+                                ),
+                            }
+                        ],
+                        "uncertainties": "None.",
+                    },
+                )
+
+            model = _ScriptedModelClient(
+                [
+                    _tool_turn("c-1", "fetch_url", {"url": url}),
+                    _finish_turn,
+                ],
+                audit=round_call.append,
+            )
+            outcome = run_investigation_loop(
+                ctx=ctx,
+                store=store,
+                model_client=model,
+                limits=_default_limits(max_rounds=4),
+                truncation=_default_truncation(),
+                round_call=round_call,
+                model_retries=0,
+                deps=deps,
+            )
+            self.assertEqual(outcome["status"], "completed")
+            self.assertEqual(outcome["final_report_validation"], "ok")
+            self.assertEqual(outcome["tool_call_count"], 1)
+            self.assertEqual(sleeps, [])
+            self.assertEqual(len(outcome["rounds"]), 2)
+            with open(
+                os.path.join(tmp, store.run_id, "rounds", "0001.json"),
+                encoding="utf-8",
+            ) as fh:
+                r1 = json.load(fh)
+            with open(
+                os.path.join(tmp, store.run_id, "rounds", "0002.json"),
+                encoding="utf-8",
+            ) as fh:
+                r2 = json.load(fh)
+            self.assertEqual(r1["requested_at"], "2026-06-01T00:00:00Z")
+            self.assertEqual(r1["received_at"], "2026-06-01T00:00:01Z")
+            self.assertEqual(
+                r1["tool_calls"][0]["started_at"], "2026-06-01T00:00:02Z"
+            )
+            self.assertEqual(r2["round"], 2)
+            self.assertEqual(
+                r2["tool_calls"][0]["result_kind"], "final-report-accepted"
+            )
+
+    def test_loop_terminal_modes_and_tool_call_budget(self):
+        url = "https://example.org/p"
+        html = b"<html><body><p>Simple page content here.</p></body></html>"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RunStore.create(tmp, "wizznic")
+            deps = RuntimeDeps(utc_now=_step_clock(), sleep=lambda _s: None)
+            ctx = _make_runtime(
+                store=store,
+                run_id=store.run_id,
+                fetcher=_page_fetcher(url, html),
+                deps=deps,
+            )
+            round_call: list[dict[str, Any]] = []
+            model = _ScriptedModelClient(
+                [_tool_turn("c-1", "fetch_url", {"url": url})],
+                audit=round_call.append,
+            )
+            max_rounds_out = run_investigation_loop(
+                ctx=ctx,
+                store=store,
+                model_client=model,
+                limits=_default_limits(max_rounds=1),
+                truncation=_default_truncation(),
+                round_call=round_call,
+                model_retries=0,
+                deps=deps,
+            )
+            self.assertEqual(max_rounds_out["status"], "budget-exhausted")
+            self.assertEqual(
+                TERMINAL_TO_RESULT[max_rounds_out["status"]],
+                ("partial", KIND_PARTIAL),
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RunStore.create(tmp, "wizznic")
+            deps = RuntimeDeps(utc_now=_step_clock(), sleep=lambda _s: None)
+            ctx = _make_runtime(
+                store=store,
+                run_id=store.run_id,
+                fetcher=_page_fetcher(url, html),
+                deps=deps,
+            )
+            round_call = []
+            model = _ScriptedModelClient(
+                [
+                    _tool_turn("c-1", "fetch_url", {"url": url}),
+                    _tool_turn("c-2", "fetch_url", {"url": url}),
+                    _tool_turn(
+                        "c-3",
+                        "finish_investigation",
+                        {
+                            "summary": "Done after tool cap.",
+                            "candidates": [],
+                            "uncertainties": "Cap reached.",
+                        },
+                    ),
+                ],
+                audit=round_call.append,
+            )
+            cap_out = run_investigation_loop(
+                ctx=ctx,
+                store=store,
+                model_client=model,
+                limits=_default_limits(max_rounds=4, max_tool_calls=1),
+                truncation=_default_truncation(),
+                round_call=round_call,
+                model_retries=0,
+                deps=deps,
+            )
+            self.assertEqual(cap_out["status"], "completed")
+            self.assertEqual(cap_out["tool_call_count"], 1)
+            self.assertEqual(
+                cap_out["rounds"][1]["tool_calls"][0]["error"]["kind"],
+                "budget-exhausted",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RunStore.create(tmp, "wizznic")
+            deps = RuntimeDeps(utc_now=_step_clock(), sleep=lambda _s: None)
+            ctx = _make_runtime(store=store, run_id=store.run_id, deps=deps)
+            round_call = []
+            model = _ScriptedModelClient(
+                [_prose_turn("Plain prose instead of finish tool.")],
+                audit=round_call.append,
+            )
+            prose_out = run_investigation_loop(
+                ctx=ctx,
+                store=store,
+                model_client=model,
+                limits=_default_limits(max_rounds=2),
+                truncation=_default_truncation(),
+                round_call=round_call,
+                model_retries=0,
+                deps=deps,
+            )
+            self.assertEqual(prose_out["status"], "no-final-report")
+            self.assertEqual(
+                prose_out["fallback_final_prose"],
+                "Plain prose instead of finish tool.",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RunStore.create(tmp, "wizznic")
+            deps = RuntimeDeps(utc_now=_step_clock(), sleep=lambda _s: None)
+            ctx = _make_runtime(store=store, run_id=store.run_id, deps=deps)
+            round_call = []
+            bad_finish = _tool_turn(
+                "c-bad",
+                "finish_investigation",
+                {"summary": "Broken", "candidates": "not-a-list"},
+            )
+            model = _ScriptedModelClient(
+                [bad_finish, bad_finish],
+                audit=round_call.append,
+            )
+            invalid_out = run_investigation_loop(
+                ctx=ctx,
+                store=store,
+                model_client=model,
+                limits=_default_limits(max_rounds=4, max_report_repairs=1),
+                truncation=_default_truncation(),
+                round_call=round_call,
+                model_retries=0,
+                deps=deps,
+            )
+            self.assertEqual(invalid_out["status"], "invalid-report")
+            self.assertIsInstance(invalid_out["final_report_validation"], list)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RunStore.create(tmp, "wizznic")
+            deps = RuntimeDeps(utc_now=_step_clock(), sleep=lambda _s: None)
+            ctx = _make_runtime(store=store, run_id=store.run_id, deps=deps)
+            round_call = []
+            model = _ScriptedModelClient([], audit=round_call.append)
+            ctx_out = run_investigation_loop(
+                ctx=ctx,
+                store=store,
+                model_client=model,
+                limits=_default_limits(max_rounds=2, max_context_chars=100),
+                truncation=_default_truncation(),
+                round_call=round_call,
+                model_retries=0,
+                deps=deps,
+            )
+            self.assertEqual(ctx_out["status"], "context-budget-exhausted")
+            self.assertEqual(model.seen_messages, [])
+
+    def test_loop_retry_backoff_uses_injected_sleep_and_fails_on_exhaustion(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RunStore.create(tmp, "wizznic")
+            sleeps: list[float] = []
+            deps = RuntimeDeps(utc_now=_step_clock(), sleep=sleeps.append)
+            ctx = _make_runtime(store=store, run_id=store.run_id, deps=deps)
+            round_call: list[dict[str, Any]] = []
+            model = _ScriptedModelClient(
+                [
+                    _error_turn("timeout"),
+                    _error_turn("http-error"),
+                    _error_turn("connection-error"),
+                    _tool_turn(
+                        "c-ok",
+                        "finish_investigation",
+                        {
+                            "summary": "Recovered on attempt 4.",
+                            "candidates": [],
+                            "uncertainties": "Transient errors.",
+                        },
+                    ),
+                ],
+                audit=round_call.append,
+            )
+            out = run_investigation_loop(
+                ctx=ctx,
+                store=store,
+                model_client=model,
+                limits=_default_limits(max_rounds=2),
+                truncation=_default_truncation(),
+                round_call=round_call,
+                model_retries=3,
+                deps=deps,
+            )
+            self.assertEqual(out["status"], "completed")
+            self.assertEqual(out["model_retries"], 3)
+            self.assertEqual(sleeps, [5, 10, 20])
+            with open(
+                os.path.join(tmp, store.run_id, "rounds", "0001.json"),
+                encoding="utf-8",
+            ) as fh:
+                doc = json.load(fh)
+            self.assertEqual(doc["attempt"], 4)
+            self.assertEqual(len(doc["attempts"]), 3)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RunStore.create(tmp, "wizznic")
+            sleeps = []
+            deps = RuntimeDeps(utc_now=_step_clock(), sleep=sleeps.append)
+            ctx = _make_runtime(store=store, run_id=store.run_id, deps=deps)
+            round_call = []
+            model = _ScriptedModelClient(
+                [_error_turn("timeout") for _ in range(6)],
+                audit=round_call.append,
+            )
+            out = run_investigation_loop(
+                ctx=ctx,
+                store=store,
+                model_client=model,
+                limits=_default_limits(max_rounds=2),
+                truncation=_default_truncation(),
+                round_call=round_call,
+                model_retries=5,
+                deps=deps,
+            )
+            self.assertEqual(out["status"], "model-error")
+            self.assertEqual(out["model_retries"], 5)
+            self.assertEqual(sleeps, [5, 10, 20, 40, 60])
+
+    def test_loop_context_overflow_halves_tool_result_before_next_round(self):
+        url = "https://example.org/huge"
+        html = (
+            b"<html><body><p>"
+            + (b"upstream release lineage details " * 400)
+            + b"</p></body></html>"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RunStore.create(tmp, "wizznic")
+            deps = RuntimeDeps(utc_now=_step_clock(), sleep=lambda _s: None)
+            ctx = _make_runtime(
+                store=store,
+                run_id=store.run_id,
+                fetcher=_page_fetcher(url, html),
+                limits=_default_limits(max_body_chars=20000),
+                deps=deps,
+            )
+            round_call: list[dict[str, Any]] = []
+            model = _ScriptedModelClient(
+                [
+                    _tool_turn("c-1", "fetch_url", {"url": url}),
+                    _tool_turn(
+                        "c-2",
+                        "finish_investigation",
+                        {
+                            "summary": "Finished after context halving.",
+                            "candidates": [],
+                            "uncertainties": "Body truncated in context.",
+                        },
+                    ),
+                ],
+                audit=round_call.append,
+            )
+            outcome = run_investigation_loop(
+                ctx=ctx,
+                store=store,
+                model_client=model,
+                limits=_default_limits(
+                    max_rounds=3, max_body_chars=20000, max_context_chars=12000
+                ),
+                truncation=_default_truncation(),
+                round_call=round_call,
+                model_retries=0,
+                deps=deps,
+            )
+            self.assertEqual(outcome["status"], "completed")
+            self.assertTrue(outcome["context_truncations"])
+            second_round_tool_msg = next(
+                m for m in model.seen_messages[1] if m["role"] == "tool"
+            )
+            envelope = json.loads(second_round_tool_msg["content"])
+            self.assertTrue(envelope["truncated"])
+            self.assertEqual(envelope["note"], TRUNCATION_MARKER)
+
+    def test_execute_investigation_direct_with_injected_deps_and_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_pkg = InvestigateConfig(
+                package=None,
+                store=tmp,
+                model="fake-model",
+                model_base="http://127.0.0.1:8000/v1",
+                no_search_web=True,
+                no_github=True,
+                no_repology=True,
+            )
+            with self.assertRaises(UsageError):
+                execute_investigation(missing_pkg)
+            self.assertEqual(os.listdir(tmp), [])
+
+            model_inits: list[dict[str, Any]] = []
+            fetcher_inits: list[dict[str, Any]] = []
+            sleeps: list[float] = []
+
+            def _make_model(**kwargs: Any) -> _ScriptedModelClient:
+                model_inits.append(kwargs)
+                return _ScriptedModelClient(
+                    [
+                        _error_turn("timeout"),
+                        _tool_turn(
+                            "c-finish",
+                            "finish_investigation",
+                            {
+                                "summary": "Direct core execution ok.",
+                                "candidates": [],
+                                "uncertainties": "None.",
+                            },
+                        ),
+                    ],
+                    audit=kwargs.get("audit"),
+                    model=kwargs["model"],
+                    base=kwargs["base"],
+                )
+
+            def _make_fetcher(**kwargs: Any) -> _ScriptedFetcher:
+                fetcher_inits.append(kwargs)
+                return _ScriptedFetcher(policy=kwargs["policy"])
+
+            deps = RuntimeDeps(
+                fetcher_cls=_make_fetcher,
+                model_client_cls=_make_model,
+                utc_now=_step_clock(),
+                sleep=sleeps.append,
+            )
+            cfg = InvestigateConfig(
+                package="wizznic",
+                store=tmp,
+                model="fake-model",
+                model_base="http://127.0.0.1:8000/v1",
+                model_retries=1,
+                no_search_web=True,
+                no_github=True,
+                no_repology=True,
+                origin="core-unit-test",
+            )
+            result = execute_investigation(cfg, deps=deps)
+            self.assertEqual(result.status, "ok")
+            self.assertEqual(result.kind, KIND_COMPLETED)
+            self.assertEqual(len(model_inits), 1)
+            self.assertEqual(len(fetcher_inits), 1)
+            self.assertEqual(sleeps, [5])
+            run_dir = os.path.join(tmp, result.data["run_id"])
+            with open(os.path.join(run_dir, "run.json"), encoding="utf-8") as fh:
+                summary = json.load(fh)
+            self.assertEqual(summary["status"], "completed")
+            self.assertEqual(summary["origin"], "core-unit-test")
+            self.assertEqual(summary["counts"]["model_retries"], 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            class _StorageFailFetcher(_ScriptedFetcher):
+                def fetch(self, url: str) -> FetchOutcome:
+                    raise StorageError("disk full in fake")
+
+            def _make_fail_model(**kwargs: Any) -> _ScriptedModelClient:
+                return _ScriptedModelClient(
+                    [
+                        _tool_turn(
+                            "c-1",
+                            "fetch_url",
+                            {"url": "https://example.org/fail"},
+                        )
+                    ],
+                    audit=kwargs.get("audit"),
+                    model=kwargs["model"],
+                    base=kwargs["base"],
+                )
+
+            deps_fail = RuntimeDeps(
+                fetcher_cls=lambda **kw: _StorageFailFetcher(policy=kw["policy"]),
+                model_client_cls=_make_fail_model,
+                utc_now=_step_clock(),
+                sleep=lambda _s: None,
+            )
+            cfg_fail = InvestigateConfig(
+                package="wizznic",
+                store=tmp,
+                model="fake-model",
+                model_base="http://127.0.0.1:8000/v1",
+                no_search_web=True,
+                no_github=True,
+                no_repology=True,
+            )
+            err_result = execute_investigation(cfg_fail, deps=deps_fail)
+            self.assertEqual(err_result.status, "storage-error")
+            self.assertEqual(err_result.kind, KIND_STORAGE_ERROR)
+            run_dir = os.path.join(tmp, err_result.data["run_id"])
+            self.assertTrue(
+                os.path.isfile(os.path.join(run_dir, "rounds", "0001.json"))
+            )
 
 
 if __name__ == "__main__":
