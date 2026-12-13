@@ -1,12 +1,14 @@
-"""Direct unit tests for gleam.core.investigate.{validate,prompts,ledger}.
+"""Direct unit tests for gleam.core.investigate.{validate,prompts,ledger,tools*}.
 
 Exercises validate_report, collect_dismissals, cap_context,
 github_repo_of_url, and uncovered_github_repos directly against a
 minimal ValidationContext stub, the prompt constants, policy key
-tables, and round/attempt document builders of prompts.py, and the pure
+tables, and round/attempt document builders of prompts.py, the pure
 document helpers plus SharedRequestBudget, GithubCoverageLedger,
-UddBudgetLedger, and EvidenceLedger of ledger.py -- all with zero
-dependency on gleam.entries.investigate.
+UddBudgetLedger, and EvidenceLedger of ledger.py, and ToolRuntime /
+TOOL_DISPATCH / RuntimeDeps / InvestigateConfig across tools_web.py and
+tools_sources.py -- all with zero dependency on gleam.entries.investigate
+and zero unittest.mock.patch calls.
 """
 
 from __future__ import annotations
@@ -14,13 +16,21 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import time
 import unittest
-from dataclasses import dataclass, field
+from dataclasses import FrozenInstanceError, dataclass, field
+from types import SimpleNamespace
 from typing import Any
 
 from gleam.core.config import ENV_KEYS
 import gleam.core.investigate as inv_pkg
-from gleam.core.investigate import ledger, prompts
+from gleam.core.investigate import (
+    ledger,
+    prompts,
+    tools,
+    tools_sources,
+    tools_web,
+)
 from gleam.core.investigate.ledger import (
     EvidenceLedger,
     GithubCoverageLedger,
@@ -47,6 +57,28 @@ from gleam.core.investigate.prompts import (
     round_document,
     user_task,
 )
+from gleam.core.investigate.tools import (
+    TOOL_DISPATCH,
+    InvestigateConfig,
+    InvestigationContext,
+    RuntimeDeps,
+    ToolRuntime,
+)
+from gleam.core.investigate.tools_sources import (
+    tool_fetch_bug,
+    tool_fetch_udd,
+    tool_repology,
+    udd_candidate_urls,
+    udd_effective_limit,
+)
+from gleam.core.investigate.tools_web import (
+    tool_fetch_url,
+    tool_github,
+    tool_inspect_report_state,
+    tool_read_evidence,
+    tool_search_web,
+    tool_validate_report_draft,
+)
 from gleam.core.investigate.validate import (
     TRUNCATION_ENVELOPE_PREFIX,
     TRUNCATION_MARKER,
@@ -58,8 +90,25 @@ from gleam.core.investigate.validate import (
     uncovered_github_repos,
     validate_report,
 )
-from gleam.core.result import DiagnosticItem
-from gleam.core.transport import FetchOutcome, HopResult
+from gleam.core.model import ModelClient
+from gleam.core.result import DiagnosticItem, UsageError
+from gleam.core.sources.bts import BtsClient, BtsPolicy
+from gleam.core.sources.bts.client import BtsResult
+from gleam.core.sources.bts.errors import BtsError
+from gleam.core.sources.github import GithubClient, GithubPolicy
+from gleam.core.sources.github.client import GithubResult
+from gleam.core.sources.repology import (
+    RepologyClient,
+    RepologyError,
+    RepologyPolicy,
+    RepologyResult,
+)
+from gleam.core.sources.searxng import SearxngClient, SearxngPolicy
+from gleam.core.sources.searxng.client import SearxngResult
+from gleam.core.sources.udd import UddClient, UddPolicy
+from gleam.core.sources.udd.client import UddResult
+from gleam.core.storage import utc_now as core_utc_now
+from gleam.core.transport import Fetcher, FetchOutcome, HopResult
 
 
 @dataclass
@@ -805,6 +854,31 @@ class PackageReExportTests(unittest.TestCase):
         "EvidenceLedger",
     )
 
+    PLANNED_TOOLS_SYMBOLS = (
+        "InvestigateConfig",
+        "RuntimeDeps",
+        "TOOL_DISPATCH",
+        "ToolRuntime",
+        "InvestigationContext",
+    )
+
+    PLANNED_TOOLS_WEB_SYMBOLS = (
+        "tool_fetch_url",
+        "tool_search_web",
+        "tool_github",
+        "tool_read_evidence",
+        "tool_inspect_report_state",
+        "tool_validate_report_draft",
+    )
+
+    PLANNED_TOOLS_SOURCES_SYMBOLS = (
+        "tool_fetch_bug",
+        "tool_fetch_udd",
+        "tool_repology",
+        "udd_effective_limit",
+        "udd_candidate_urls",
+    )
+
     def test_package_reexports_full_prompts_surface(self):
         for name in self.PLANNED_PROMPT_SYMBOLS:
             with self.subTest(symbol=name):
@@ -822,6 +896,19 @@ class PackageReExportTests(unittest.TestCase):
                 self.assertIn(name, inv_pkg.__all__)
                 self.assertIs(getattr(inv_pkg, name),
                               getattr(ledger, name))
+
+    def test_package_reexports_full_tools_surface(self):
+        surfaces = (
+            (tools, self.PLANNED_TOOLS_SYMBOLS),
+            (tools_web, self.PLANNED_TOOLS_WEB_SYMBOLS),
+            (tools_sources, self.PLANNED_TOOLS_SOURCES_SYMBOLS),
+        )
+        for mod, expected in surfaces:
+            self.assertEqual(set(mod.__all__), set(expected))
+            for name in expected:
+                with self.subTest(module=mod.__name__, symbol=name):
+                    self.assertIn(name, inv_pkg.__all__)
+                    self.assertIs(getattr(inv_pkg, name), getattr(mod, name))
 
 
 class _MemoryStore:
@@ -1342,6 +1429,736 @@ class EvidenceLedgerTests(unittest.TestCase):
             rec["robots"]["content_sha256"],
             hashlib.sha256(second_body).hexdigest(),
         )
+
+
+def _default_limits(**overrides: Any) -> dict[str, Any]:
+    base = {
+        "max_rounds": 8,
+        "max_tool_calls": 16,
+        "max_body_chars": 4000,
+        "max_links": 50,
+        "max_context_chars": 320000,
+        "max_report_repairs": 2,
+    }
+    base.update(overrides)
+    return base
+
+
+def _default_display(**overrides: Any) -> dict[str, Any]:
+    base = {
+        "mailto_max": 5,
+        "copyright_max": 5,
+        "footer_max": 5,
+        "max_url_chars": 2048,
+        "max_search_query_chars": 400,
+        "min_quote_chars": 8,
+        "field_char_cap": 200,
+        "report_cell_max_chars": 2000,
+        "report_max_errors": 20,
+    }
+    base.update(overrides)
+    return base
+
+
+class _ScriptedFetcher:
+    def __init__(
+        self,
+        outcomes: dict[str, FetchOutcome] | None = None,
+        *,
+        policy: dict[str, Any] | None = None,
+    ) -> None:
+        self.outcomes = dict(outcomes or {})
+        self.policy = dict(
+            policy
+            or {
+                "max_bytes": 65536,
+                "timeout_s": 10.0,
+                "max_redirects": 3,
+                "min_interval_s": 1.0,
+            }
+        )
+        self.request_count = 0
+        self._robots_bodies: dict[str, bytes] = {}
+        self.seen_urls: list[str] = []
+
+    def fetch(self, url: str) -> FetchOutcome:
+        self.seen_urls.append(url)
+        self.request_count += 1
+        return self.outcomes[url]
+
+
+def _make_runtime(
+    *,
+    store: _MemoryStore | None = None,
+    fetcher: Any = None,
+    deps: RuntimeDeps | None = None,
+    **overrides: Any,
+) -> ToolRuntime:
+    kwargs: dict[str, Any] = {
+        "store": store if store is not None else _MemoryStore(),
+        "run_id": "run-core-1",
+        "package": "wizznic",
+        "limits": _default_limits(),
+        "display": _default_display(),
+        "udd_dsn": "postgresql://udd-mirror.debian.net/udd",
+        "udd_policy": UddPolicy(),
+        "udd_dataset_scope": (),
+        "default_release": "sid",
+        "udd_limit": None,
+        "udd_max_calls": 4,
+        "udd_max_rows": 100,
+        "udd_enabled": True,
+        "fetcher": fetcher if fetcher is not None else _ScriptedFetcher(),
+        "request_cap": 10,
+        "search_enabled": True,
+        "search_client": None,
+        "search_base": "http://127.0.0.1:8888",
+        "search_timeout": 10.0,
+        "search_policy": SearxngPolicy(),
+        "github_base": "https://api.github.com",
+        "github_policy": GithubPolicy(),
+        "bts_enabled": True,
+        "bts_policy": BtsPolicy(),
+        "repology_enabled": True,
+        "repology_base": "https://repology.org",
+        "repology_policy": RepologyPolicy(),
+        "robots_exempt_hosts": frozenset({"exempt.example"}),
+        "deps": deps,
+    }
+    kwargs.update(overrides)
+    return ToolRuntime(**kwargs)
+
+
+class InvestigateConfigAndRuntimeDepsTests(unittest.TestCase):
+    def test_runtime_deps_defaults_and_immutability(self):
+        deps = RuntimeDeps()
+        self.assertIs(deps.fetcher_cls, Fetcher)
+        self.assertIs(deps.model_client_cls, ModelClient)
+        self.assertIs(deps.search_client_cls, SearxngClient)
+        self.assertIs(deps.github_client_cls, GithubClient)
+        self.assertIs(deps.bts_client_cls, BtsClient)
+        self.assertIs(deps.udd_client_cls, UddClient)
+        self.assertIs(deps.repology_client_cls, RepologyClient)
+        self.assertIs(deps.utc_now, core_utc_now)
+        self.assertIs(deps.sleep, time.sleep)
+        with self.assertRaises(FrozenInstanceError):
+            setattr(deps, "sleep", lambda _s: None)
+
+    def test_investigate_config_immutability_and_from_bound(self):
+        bound = SimpleNamespace(
+            package="wizznic",
+            store="runs",
+            model="local-llm",
+            model_base="http://127.0.0.1:8000/v1",
+            model_api_key="tok",
+            model_proxy=None,
+            model_max_tokens=4096,
+            model_timeout=90.0,
+            model_retries=1,
+            temperature=0.2,
+            model_response_max_bytes=262144,
+            search_base="http://127.0.0.1:8888",
+            search_timeout=5.0,
+            github_api_base="https://api.github.com",
+            repology_base="https://repology.org",
+            dsn="postgresql://udd-mirror.debian.net/udd",
+            datasets=["sources", "bugs"],
+            release="sid",
+            limit=10,
+            timeout=30.0,
+            max_rounds=12,
+            max_tool_calls=20,
+            max_http_requests=25,
+            max_body_chars=16000,
+            max_links=60,
+            max_context_chars=128000,
+            max_report_repairs=3,
+            udd_max_calls=4,
+            udd_max_rows=100,
+            fetch_max_bytes=131072,
+            fetch_timeout=12.0,
+            fetch_max_redirects=2,
+            fetch_min_interval=0.5,
+            robots_exempt_hosts={"example.org"},
+            no_search_web=False,
+            no_github=True,
+            no_bts=False,
+            no_udd=False,
+            no_repology=True,
+            origin="ci/test",
+            verbose=True,
+            env_file=".env.custom",
+        )
+        cfg = InvestigateConfig.from_bound(bound)
+        self.assertEqual(cfg.package, "wizznic")
+        self.assertEqual(cfg.datasets, ("sources", "bugs"))
+        self.assertEqual(cfg.robots_exempt_hosts, frozenset({"example.org"}))
+        self.assertTrue(cfg.no_github)
+        self.assertTrue(cfg.no_repology)
+        self.assertEqual(cfg.origin, "ci/test")
+        self.assertEqual(cfg.env_file, ".env.custom")
+        with self.assertRaises(FrozenInstanceError):
+            setattr(cfg, "package", "other")
+
+    def test_tool_dispatch_matches_exact_tool_surface(self):
+        self.assertEqual(
+            TOOL_DISPATCH,
+            {
+                "fetch_url": tool_fetch_url,
+                "search_web": tool_search_web,
+                "github": tool_github,
+                "fetch_bug": tool_fetch_bug,
+                "fetch_udd": tool_fetch_udd,
+                "repology": tool_repology,
+                "read_evidence": tool_read_evidence,
+                "inspect_report_state": tool_inspect_report_state,
+                "validate_report_draft": tool_validate_report_draft,
+            },
+        )
+        self.assertTrue(issubclass(InvestigationContext, ToolRuntime))
+
+
+class ToolRuntimeWebToolsTests(unittest.TestCase):
+    def test_fetch_url_2xx_discovers_links_404_errors_without_discovery(self):
+        ok_html = (
+            b"<html><body><p>Upstream continues at the active fork.</p>"
+            b'<a href="https://github.com/ActiveOrg/wizznic">fork</a>'
+            b"</body></html>"
+        )
+        err_html = (
+            b"<html><body><p>Missing page</p>"
+            b'<a href="https://github.com/NavOnly/noise">nav</a>'
+            b"</body></html>"
+        )
+        fetcher = _ScriptedFetcher(
+            {
+                "https://example.org/home": FetchOutcome(
+                    ok=True,
+                    status=200,
+                    final_url="https://example.org/home",
+                    body=ok_html,
+                    hops=[
+                        HopResult(
+                            url="https://example.org/home",
+                            status=200,
+                            headers={"content-type": ["text/html"]},
+                            body=ok_html,
+                        )
+                    ],
+                ),
+                "https://example.org/missing": FetchOutcome(
+                    ok=True,
+                    status=404,
+                    final_url="https://example.org/missing",
+                    body=err_html,
+                    hops=[
+                        HopResult(
+                            url="https://example.org/missing",
+                            status=404,
+                            headers={"content-type": ["text/html"]},
+                            body=err_html,
+                        )
+                    ],
+                ),
+            }
+        )
+        ctx = _make_runtime(
+            fetcher=fetcher,
+            deps=RuntimeDeps(utc_now=lambda: "2026-05-01T00:00:00Z"),
+        )
+        bad = ctx.execute("fetch_url", {"url": "   "})
+        self.assertEqual(bad["error"]["kind"], "argument-invalid")
+
+        ok_payload = ctx.execute("fetch_url", {"url": "https://example.org/home"})
+        self.assertNotIn("error", ok_payload)
+        self.assertEqual(ok_payload["status"], 200)
+        self.assertEqual(
+            ctx.discovered_github_repos,
+            {"activeorg/wizznic": "github.com/ActiveOrg/wizznic"},
+        )
+
+        err_payload = ctx.execute(
+            "fetch_url", {"url": "https://example.org/missing"}
+        )
+        self.assertEqual(err_payload["error"]["kind"], "http-404")
+        self.assertIn("note", err_payload)
+        self.assertNotIn("navonly/noise", ctx.discovered_github_repos)
+        self.assertEqual(
+            ctx.tool_counts["fetch_url"], {"calls": 3, "errors": 2}
+        )
+
+    def test_search_web_uses_runtime_deps_clock_and_client_constructor(self):
+        created: list[dict[str, Any]] = []
+
+        class _FakeSearchClient:
+            def __init__(self, base: str, **kwargs: Any) -> None:
+                self.base = base
+                created.append({"base": base, **kwargs})
+
+            def search(self, query: str) -> SearxngResult:
+                return SearxngResult(
+                    status="ok",
+                    query=query,
+                    final_url=f"{self.base}/search?q={query}",
+                    http_status=200,
+                    results=[
+                        {
+                            "url": "https://github.com/NewOrg/wizznic-ng",
+                            "title": "wizznic-ng",
+                            "snippet": "Active continuation of wizznic.",
+                        }
+                    ],
+                    raw_body=b'{"results":[]}',
+                    rendered_text="wizznic-ng Active continuation of wizznic.",
+                )
+
+        ctx = _make_runtime(
+            deps=RuntimeDeps(
+                search_client_cls=_FakeSearchClient,
+                utc_now=lambda: "2026-05-02T12:00:00Z",
+            )
+        )
+        payload = ctx.execute("search_web", {"query": "wizznic fork"})
+        self.assertNotIn("error", payload)
+        self.assertEqual(payload["engine"], SEARCH_ENGINE)
+        self.assertEqual(payload["retrieved_at"], "2026-05-02T12:00:00Z")
+        self.assertEqual(payload["result_count"], 1)
+        self.assertEqual(len(created), 1)
+        self.assertEqual(created[0]["base"], "http://127.0.0.1:8888")
+        self.assertEqual(ctx.total_requests(), 1)
+        self.assertEqual(
+            ctx.discovered_github_repos,
+            {"neworg/wizznic-ng": "github.com/NewOrg/wizznic-ng"},
+        )
+
+        disabled = _make_runtime(search_enabled=False)
+        self.assertEqual(
+            disabled.execute("search_web", {"query": "wizznic"})["error"][
+                "kind"
+            ],
+            "capability-disabled",
+        )
+        unavailable = _make_runtime(search_client=None, search_base=None)
+        self.assertEqual(
+            unavailable.execute("search_web", {"query": "wizznic"})["error"][
+                "kind"
+            ],
+            "capability-unavailable",
+        )
+
+    def test_github_absorbs_budget_covers_repo_and_maps_usage_error(self):
+        seen_init: list[dict[str, Any]] = []
+        sink_lines: list[str] = []
+        sink = sink_lines.append
+
+        class _FakeGithubClient:
+            def __init__(self, **kwargs: Any) -> None:
+                seen_init.append(kwargs)
+                self.request_count = 2
+
+            def query(
+                self, action: Any, owner: Any, repo: Any, **kwargs: Any
+            ) -> GithubResult:
+                if action == "bad":
+                    raise UsageError("unknown github action")
+                return GithubResult(
+                    status="ok",
+                    action=action,
+                    owner=owner,
+                    repo=repo,
+                    page=kwargs.get("page"),
+                    per_page=kwargs.get("per_page"),
+                    api_url=f"https://api.github.com/repos/{owner}/{repo}",
+                    final_url=f"https://api.github.com/repos/{owner}/{repo}",
+                    http_status=200,
+                    view={"full_name": f"{owner}/{repo}", "archived": False},
+                    evidence_urls=[f"https://github.com/{owner}/{repo}"],
+                    body=b'{"full_name":"NewOrg/wizznic-ng"}',
+                    fetched_at="2026-05-03T00:00:00Z",
+                )
+
+        ctx = _make_runtime(
+            request_cap=5,
+            verbose=sink,
+            deps=RuntimeDeps(github_client_cls=_FakeGithubClient),
+        )
+        payload = ctx.execute(
+            "github",
+            {"action": "repo", "owner": "NewOrg", "repo": "wizznic-ng"},
+        )
+        self.assertNotIn("error", payload)
+        self.assertEqual(payload["status"], 200)
+        self.assertEqual(ctx.covered_github_repos, {"neworg/wizznic-ng"})
+        self.assertEqual(ctx.total_requests(), 2)
+        self.assertEqual(seen_init[0]["fetch_policy"]["max_requests"], 5)
+        self.assertIs(seen_init[0]["verbose"], sink)
+
+        bad = ctx.execute(
+            "github",
+            {"action": "bad", "owner": "NewOrg", "repo": "wizznic-ng"},
+        )
+        self.assertEqual(bad["error"]["kind"], "argument-invalid")
+        self.assertEqual(ctx.total_requests(), 4)
+
+    def test_read_evidence_inspect_state_and_validate_report_draft(self):
+        long_text = (
+            "A" * 20
+            + "Upstream project moved to the maintained fork."
+            + "B" * 20
+        )
+        body = f"<html><body><p>{long_text}</p></body></html>".encode("utf-8")
+        fetcher = _ScriptedFetcher(
+            {
+                "https://example.org/p": FetchOutcome(
+                    ok=True,
+                    status=200,
+                    final_url="https://example.org/p",
+                    body=body,
+                    hops=[
+                        HopResult(
+                            url="https://example.org/p",
+                            status=200,
+                            headers={"content-type": ["text/html"]},
+                            body=body,
+                        )
+                    ],
+                )
+            }
+        )
+        ctx = _make_runtime(
+            fetcher=fetcher,
+            limits=_default_limits(max_body_chars=25),
+        )
+        fetched = ctx.execute("fetch_url", {"url": "https://example.org/p"})
+        obs_id = fetched["observation_id"]
+        ctx.discover_github_repo("https://github.com/Org/Uncovered")
+
+        state = ctx.execute("inspect_report_state", {})
+        self.assertEqual(
+            state["uncovered_repositories"], ["github.com/Org/Uncovered"]
+        )
+
+        draft = {
+            "summary": "Maintained fork confirmed.",
+            "candidates": [
+                {
+                    "url": "https://example.org/p",
+                    "why": "Homepage explicitly points to fork.",
+                    "supporting_obs_ids": [obs_id],
+                    "quote": "Upstream project moved to the maintained fork.",
+                }
+            ],
+            "dismissed_links": [
+                {
+                    "url": "https://github.com/Org/Uncovered",
+                    "reason": "Unrelated mirror link.",
+                }
+            ],
+            "uncertainties": "None.",
+        }
+        before_read = ctx.execute("validate_report_draft", {"draft": draft})
+        self.assertFalse(before_read["accepted"])
+
+        page = ctx.execute(
+            "read_evidence", {"observation_id": obs_id, "offset": 18}
+        )
+        self.assertIn(
+            "Upstream project moved to the maintained fork.",
+            page["body_text"],
+        )
+        after_read = ctx.execute("validate_report_draft", {"draft": draft})
+        self.assertTrue(after_read["accepted"])
+        self.assertEqual(after_read["problems"], [])
+
+        self.assertEqual(
+            ctx.execute(
+                "read_evidence", {"observation_id": "obs-missing"}
+            )["error"]["kind"],
+            "unknown-observation",
+        )
+        self.assertEqual(
+            ctx.execute(
+                "read_evidence", {"observation_id": obs_id, "offset": -1}
+            )["error"]["kind"],
+            "argument-invalid",
+        )
+        self.assertEqual(
+            ctx.execute("validate_report_draft", {"draft": "bad"})["accepted"],
+            False,
+        )
+        self.assertEqual(
+            ctx.tool_line(2, "validate_report_draft", {}, after_read),
+            "round 2: validate_report_draft -> accepted",
+        )
+
+
+class ToolRuntimeSourceToolsTests(unittest.TestCase):
+    def test_udd_effective_limit_and_candidate_urls(self):
+        policy = UddPolicy(max_rows_per_dataset=25)
+        self.assertEqual(udd_effective_limit(None, policy), 25)
+        self.assertEqual(udd_effective_limit(7, policy), 7)
+
+        res = UddResult(
+            status="ok",
+            source="wizznic",
+            release=None,
+            datasets=("sources", "upstream", "vcswatch", "upstream_metadata", "urls"),
+            rows=[
+                {
+                    "homepage": "https://example.org/home",
+                    "vcs_url": "git://ignored.example/repo.git",
+                    "vcs_browser": "https://github.com/Org/Repo",
+                },
+                {"upstream_url": "https://github.com/Org/Repo"},
+                {
+                    "url": "https://salsa.debian.org/pkg/wizznic",
+                    "browser": "https://salsa.debian.org/pkg/wizznic/-/tree/main",
+                },
+                {"key": "Homepage", "value": "https://meta.example/home"},
+                {"key": "Bug-Database", "value": "https://ignored.example/bugs"},
+                {"url": "https://duck-ignored.example/check"},
+            ],
+            provenance=[
+                "udd:sources#row=1",
+                "udd:upstream#row=1",
+                "udd:vcswatch#row=1",
+                "udd:upstream_metadata#row=1",
+                "udd:upstream_metadata#row=2",
+                "udd:urls#row=1",
+            ],
+        )
+        self.assertEqual(
+            udd_candidate_urls(res),
+            [
+                "https://example.org/home",
+                "https://github.com/Org/Repo",
+                "https://salsa.debian.org/pkg/wizznic",
+                "https://salsa.debian.org/pkg/wizznic/-/tree/main",
+                "https://meta.example/home",
+            ],
+        )
+
+    def test_fetch_bug_lazy_client_shared_budget_and_artifact(self):
+        store = _MemoryStore()
+        constructed = 0
+
+        class _FakeBtsClient:
+            def __init__(self, *, policy: Any, budget_check: Any, verbose: Any):
+                nonlocal constructed
+                constructed += 1
+                self.policy = policy
+                self.budget_check = budget_check
+                self.verbose = verbose
+                self.request_count = 0
+
+            def fetch(self, bug_id: int, *, source: str = "auto") -> BtsResult:
+                self.budget_check("soap")
+                self.request_count += 1
+                if bug_id == 999999:
+                    return BtsResult(
+                        status="failed",
+                        bug_id=bug_id,
+                        source=source,
+                        errors=[
+                            DiagnosticItem(
+                                code="bts-transport",
+                                message="timeout",
+                                where="bts",
+                            )
+                        ],
+                    )
+                return BtsResult(
+                    status="ok",
+                    bug_id=bug_id,
+                    source="soap",
+                    messages=[
+                        {
+                            "msg_num": 1,
+                            "body_text": "See https://example.org/upstream",
+                            "urls": ["https://example.org/upstream"],
+                        }
+                    ],
+                    message_count=1,
+                    url=f"https://bugs.debian.org/cgi-bin/bugreport.cgi?bug={bug_id}",
+                    bug_page_url=f"https://bugs.debian.org/{bug_id}",
+                    http_status=200,
+                    fetched_at="2026-05-04T00:00:00Z",
+                    body_bytes=b"<soap>bug</soap>",
+                )
+
+        ctx = _make_runtime(
+            store=store,
+            request_cap=2,
+            deps=RuntimeDeps(bts_client_cls=_FakeBtsClient),
+        )
+        self.assertEqual(constructed, 0)
+
+        bad_source = ctx.execute(
+            "fetch_bug", {"bug_id": 1000000, "source": "bogus"}
+        )
+        self.assertEqual(bad_source["error"]["kind"], "argument-invalid")
+        self.assertEqual(constructed, 0)
+
+        ok_payload = ctx.execute("fetch_bug", {"bug_id": 1000000})
+        self.assertEqual(constructed, 1)
+        self.assertNotIn("error", ok_payload)
+        self.assertEqual(ok_payload["messages_count"], 1)
+        self.assertTrue(ok_payload["raw_ref"].startswith("fetch_bug/"))
+        self.assertEqual(ctx.total_requests(), 1)
+
+        fail_payload = ctx.execute("fetch_bug", {"bug_id": 999999})
+        self.assertEqual(fail_payload["error"]["kind"], "bts-transport")
+        self.assertEqual(len(store.observations), 1)
+        self.assertEqual(ctx.total_requests(), 2)
+
+        with self.assertRaises(BtsError):
+            ctx.execute("fetch_bug", {"bug_id": 1000001})
+
+    def test_fetch_udd_list_zero_db_and_fetch_externalizes_and_cites(self):
+        store = _MemoryStore()
+        created: list[dict[str, Any]] = []
+
+        class _FakeUddClient:
+            def __init__(self, *, dsn: str, policy: Any, verbose: Any) -> None:
+                created.append({"dsn": dsn, "policy": policy, "verbose": verbose})
+
+            def query(
+                self,
+                datasets: list[str],
+                *,
+                source: str,
+                release: str | None,
+                limit: int,
+            ) -> UddResult:
+                return UddResult(
+                    status="ok",
+                    source=source,
+                    release=release,
+                    datasets=tuple(datasets),
+                    rows=[
+                        {
+                            "source": source,
+                            "version": "1.0-1",
+                            "release": release or "sid",
+                            "homepage": "https://example.org/wizznic",
+                            "vcs_type": "Git",
+                            "vcs_url": "https://github.com/Org/wizznic.git",
+                            "vcs_browser": "https://github.com/Org/wizznic",
+                            "maintainer": "QA <qa@debian.org>",
+                        }
+                    ],
+                    provenance=["udd:sources#row=1"],
+                    row_count=1,
+                    dataset_info={
+                        "sources": {
+                            "row_count": 1,
+                            "limit": limit,
+                            "more_available": False,
+                            "hidden_row_count": 0,
+                        }
+                    },
+                    fetched_at="2026-05-05T00:00:00Z",
+                    dsn_display="postgresql://udd-mirror.debian.net/udd",
+                )
+
+        ctx = _make_runtime(
+            store=store,
+            udd_dataset_scope=("sources",),
+            udd_limit=5,
+            deps=RuntimeDeps(udd_client_cls=_FakeUddClient),
+        )
+        listed = ctx.execute("fetch_udd", {"action": "list"})
+        self.assertEqual(listed["action"], "list")
+        self.assertTrue(listed["catalog"])
+        self.assertEqual(created, [])
+
+        out_of_scope = ctx.execute(
+            "fetch_udd", {"action": "fetch", "datasets": ["bugs"]}
+        )
+        self.assertEqual(out_of_scope["error"]["kind"], "argument-out-of-scope")
+        self.assertEqual(created, [])
+
+        fetched = ctx.execute(
+            "fetch_udd",
+            {"action": "fetch", "datasets": ["sources"], "release": "trixie"},
+        )
+        self.assertEqual(len(created), 1)
+        self.assertNotIn("error", fetched)
+        self.assertIn("call_override_note", fetched)
+        self.assertEqual(ctx.udd_calls, 1)
+        self.assertEqual(ctx.udd_rows_used, 1)
+        self.assertIn("udd:sources#row=1", ctx.fact_citations)
+        self.assertEqual(len(store.source_docs), 1)
+        self.assertEqual(store.source_docs[0][0], "fetch_udd")
+
+    def test_repology_lazy_client_budget_and_result_summaries(self):
+        store = _MemoryStore()
+        seen_init: list[dict[str, Any]] = []
+
+        class _FakeRepologyClient:
+            def __init__(self, **kwargs: Any) -> None:
+                seen_init.append(kwargs)
+                self.budget_check = kwargs["budget_check"]
+                self.fetcher_policy = {"max_bytes": 65536}
+
+            def query(
+                self, action: str, *, query: Any = None, slug: Any = None
+            ) -> RepologyResult:
+                self.budget_check(action)
+                if action == "project":
+                    return RepologyResult(
+                        status="ok",
+                        action="project",
+                        slug=slug,
+                        api_url=f"https://repology.org/api/v1/project/{slug}",
+                        http_status=200,
+                        digest={
+                            "total_entries": 2,
+                            "versions": [{"version": "2.0"}],
+                        },
+                        body=b"[]",
+                        fetched_at="2026-05-06T00:00:00Z",
+                    )
+                return RepologyResult(
+                    status="ok",
+                    action="search",
+                    query=query,
+                    api_url=f"https://repology.org/api/v1/projects/?search={query}",
+                    http_status=200,
+                    digest={"projects": [{"slug": "wizznic"}], "more": 0},
+                    body=b"{}",
+                    fetched_at="2026-05-06T00:00:01Z",
+                )
+
+        ctx = _make_runtime(
+            store=store,
+            request_cap=2,
+            deps=RuntimeDeps(repology_client_cls=_FakeRepologyClient),
+        )
+        proj = ctx.execute("repology", {"action": "project", "slug": "wizznic"})
+        self.assertNotIn("error", proj)
+        self.assertEqual(proj["status"], 200)
+        self.assertEqual(
+            seen_init[0]["operator_exempt_hosts"],
+            frozenset({"exempt.example"}),
+        )
+        self.assertEqual(
+            store.source_docs[0][1]["extra"]["result_summary"],
+            {"entries": 2, "versions": ["2.0"]},
+        )
+
+        search = ctx.execute(
+            "repology", {"action": "search", "query": "wizznic"}
+        )
+        self.assertNotIn("error", search)
+        self.assertEqual(
+            store.source_docs[1][1]["extra"]["result_summary"],
+            {"slugs": ["wizznic"], "more": 0},
+        )
+        self.assertEqual(ctx.total_requests(), 2)
+
+        with self.assertRaises(RepologyError):
+            ctx.execute("repology", {"action": "project", "slug": "wizznic"})
 
 
 if __name__ == "__main__":

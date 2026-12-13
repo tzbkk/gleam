@@ -1,5 +1,6 @@
 """investigate core domain: evidence-grounded report validation,
-conversation context capping, prompt/document builders, and run ledgers.
+conversation context capping, prompt/document builders, run ledgers, and
+tool runtime/implementations.
 
 Public surface (consumed by the investigate entry and direct unit tests):
 - validation: ``ValidationContext``, ``Candidate``, ``CANDIDATE_KEYS``,
@@ -18,9 +19,15 @@ Public surface (consumed by the investigate entry and direct unit tests):
 - ledger: ``error_dict``, ``last_response_body``, ``body_fields``,
   ``source_document``, ``SharedRequestBudget``,
   ``GithubCoverageLedger``, ``UddBudgetLedger``, ``EvidenceLedger``
+- tools: ``InvestigateConfig``, ``RuntimeDeps``, ``TOOL_DISPATCH``,
+  ``ToolRuntime``, ``InvestigationContext``, ``tool_fetch_url``,
+  ``tool_search_web``, ``tool_github``, ``tool_read_evidence``,
+  ``tool_inspect_report_state``, ``tool_validate_report_draft``,
+  ``tool_fetch_bug``, ``tool_fetch_udd``, ``tool_repology``,
+  ``udd_effective_limit``, ``udd_candidate_urls``
 
-This package performs no I/O, produces no terminal output, and never
-imports from ``gleam.entries``.
+This package produces no terminal output and never imports from
+``gleam.entries``.
 """
 
 from __future__ import annotations
@@ -50,6 +57,28 @@ from .prompts import (
     count_phrase,
     round_document,
     user_task,
+)
+from .tools import (
+    TOOL_DISPATCH,
+    InvestigateConfig,
+    InvestigationContext,
+    RuntimeDeps,
+    ToolRuntime,
+)
+from .tools_sources import (
+    tool_fetch_bug,
+    tool_fetch_udd,
+    tool_repology,
+    udd_candidate_urls,
+    udd_effective_limit,
+)
+from .tools_web import (
+    tool_fetch_url,
+    tool_github,
+    tool_inspect_report_state,
+    tool_read_evidence,
+    tool_search_web,
+    tool_validate_report_draft,
 )
 from .validate import (
     CANDIDATE_KEYS,
@@ -81,6 +110,7 @@ __all__ = [
     "REPOLOGY_POLICY_KEYS",
     "REPORT_KEYS",
     "SEARCH_ENGINE",
+    "TOOL_DISPATCH",
     "TOOL_POLICY_KEYS",
     "TRUNCATION_ENVELOPE_PREFIX",
     "TRUNCATION_MARKER",
@@ -89,7 +119,11 @@ __all__ = [
     "Candidate",
     "EvidenceLedger",
     "GithubCoverageLedger",
+    "InvestigateConfig",
+    "InvestigationContext",
+    "RuntimeDeps",
     "SharedRequestBudget",
+    "ToolRuntime",
     "UddBudgetLedger",
     "ValidationContext",
     "attempt_document",
@@ -106,6 +140,17 @@ __all__ = [
     "quote_verbatim",
     "round_document",
     "source_document",
+    "tool_fetch_bug",
+    "tool_fetch_udd",
+    "tool_fetch_url",
+    "tool_github",
+    "tool_inspect_report_state",
+    "tool_read_evidence",
+    "tool_repology",
+    "tool_search_web",
+    "tool_validate_report_draft",
+    "udd_candidate_urls",
+    "udd_effective_limit",
     "uncovered_github_repos",
     "user_task",
     "validate_report",
