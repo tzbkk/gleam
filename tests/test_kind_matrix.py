@@ -111,7 +111,7 @@ from gleam.entries.version import main as version_main, version_string
 from tests.test_entry_bts import fake_bts_result
 from tests.test_entry_check import run_dir as make_check_run_dir
 from tests.test_entry_check import write_run_json
-from tests.test_entry_investigate import (
+from tests._investigate_helpers import (
     ScriptedModel,
     finish_from_messages,
     forged_finish_turn,

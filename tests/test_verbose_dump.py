@@ -33,7 +33,7 @@ from gleam.entries import repology as repology_entry
 from gleam.entries import searxng as searxng_entry
 from gleam.entries import udd as udd_entry
 from tests.test_entry_check import RUN_A, complete_run
-from tests.test_entry_investigate import (
+from tests._investigate_helpers import (
     ScriptedModel,
     finish_citing_udd,
     make_udd_result,

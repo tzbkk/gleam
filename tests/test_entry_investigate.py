@@ -24,220 +24,50 @@ import unittest
 from contextlib import chdir, contextmanager, redirect_stderr, redirect_stdout
 from unittest.mock import call, patch
 
-from gleam.core.model import (
-    AssistantTurn,
-    ChatResult,
-    ToolCall,
-    parse_assistant,
-)
 from gleam.core.result import DiagnosticItem, UsageError, exit_code_for
 from gleam.core.sources.bts import BtsPolicy, BtsResult
-from gleam.core.sources.github import GithubPolicy, GithubResult
+from gleam.core.sources.github import GithubPolicy
 from gleam.core.sources.repology import RepologyPolicy
-from gleam.core.sources.searxng import SearxngResult
 from gleam.core.sources.udd import UddPolicy, UddResult
 from gleam.core.storage import LAYOUT_DIRS, SOURCE_DIRS, RunStore
 from gleam.core.transport import FetchOutcome, HopResult
 from gleam.core.transport.extract import render_markdown_text
 from gleam.entries import check as check_entry
 from gleam.entries import investigate as inv
-
-
-# ---------------------------------------------------------------------------
-# Scripted model double (ScriptedModel client contract)
-# ---------------------------------------------------------------------------
-
-class ScriptedModel:
-    """Pops one scripted ChatResult per chat() call.
-
-    A script entry may be a callable ``messages -> ChatResult`` for
-    turns that must cite evidence discovered earlier in the same run
-    (observation ids are content hashes and cannot be predicted).
-    Honors the client contract: the constructor-captured ``audit``
-    callback fires once per chat() with the full request record
-    (messages AND tools), so the entry's rounds/NNNN.json round
-    document merge is exercised even with the client doubled.
-    """
-
-    def __init__(self, turns):
-        self.turns = list(turns)
-        self.seen_messages = []
-        self.audit = None
-
-    def chat(self, messages, tools=None):
-        self.seen_messages.append(json.loads(json.dumps(list(messages))))
-        step = self.turns.pop(0)
-        if callable(step):
-            step = step(messages)
-        if self.audit is not None:
-            turn = step.turn
-            self.audit({
-                "model": "q",
-                "endpoint": "http://127.0.0.1:1/chat/completions",
-                "request": {"model": "q", "temperature": 0.0,
-                            "max_tokens": 8192,
-                            "messages": json.loads(json.dumps(
-                                list(messages))),
-                            "tools": tools if tools is not None else []},
-                "prompt_sha256": "0" * 64,
-                "response_status": step.status,
-                "response_body_raw": step.body,
-                "error": step.error,
-                "validation": "error" if step.error else "ok",
-                "duration_s": 0.0,
-                "finish_reason": (turn.finish_reason
-                                  if turn is not None else None),
-                "reasoning_content_present": False,
-                "safety_failure": bool(turn is not None
-                                       and turn.safety_failure),
-                "safety_error": (turn.safety_error
-                                 if turn is not None
-                                 and turn.safety_failure else None),
-            })
-        return step
-
-
-def _chat_result(turn, *, status=200, error=None):
-    return ChatResult(model="q",
-                      endpoint="http://127.0.0.1:1/chat/completions",
-                      status=status, body="{}", turn=turn, error=error,
-                      duration_s=0.0)
-
-
-def tool_call_turn(call_id, name, args):
-    call = ToolCall(id=call_id, name=name,
-                    arguments_raw=json.dumps(args))
-    turn = AssistantTurn(content=None, finish_reason="tool_calls",
-                         tool_calls=(call,), safety_failure=False)
-    return _chat_result(turn)
-
-
-def safety_turn(message, finish_reason=None):
-    return _chat_result(parse_assistant(message, finish_reason))
-
-
-def prose_result(text):
-    turn = AssistantTurn(content=text, finish_reason="stop",
-                         tool_calls=(), safety_failure=False)
-    return _chat_result(turn)
-
-
-def transport_error_result(kind="connection-error"):
-    return ChatResult(model="q",
-                      endpoint="http://127.0.0.1:1/chat/completions",
-                      status=None, body="", turn=None,
-                      error={"kind": kind,
-                             "message": "endpoint unreachable in test"},
-                      duration_s=0.0)
-
-
-def http_error_result(status=503):
-    return ChatResult(model="q",
-                      endpoint="http://127.0.0.1:1/chat/completions",
-                      status=status, body="", turn=None,
-                      error={"kind": "http-error",
-                             "message": f"status {status}",
-                             "http_status": status},
-                      duration_s=0.0)
-
-
-QUOTE_FROM_UDD_PAYLOAD = "udd-mirror-readonly-rows"
-
-
-def finish_from_messages(call_id="c-finish"):
-    """Build a VALID finish turn citing the udd evidence already in the
-    conversation (observation id + homepage URL + a quote that is a
-    substring of the tool payload actually exposed to the model)."""
-
-    def build(messages):
-        obs_id = None
-        url = None
-        for message in reversed(messages):
-            if message.get("role") != "tool":
-                continue
-            payload = json.loads(message["content"])
-            obs_id = payload.get("observation_id")
-            if obs_id:
-                match = re.search(r"https://[a-zA-Z0-9./_-]+",
-                                  message["content"])
-                if match:
-                    url = match.group(0)
-                break
-        if not obs_id or not url:
-            raise AssertionError("no citable udd evidence in messages")
-        report = {
-            "summary": "upstream presence found",
-            "candidates": [{
-                "url": url,
-                "why": "homepage in the UDD sources row",
-                "supporting_obs_ids": [obs_id],
-                "quote": QUOTE_FROM_UDD_PAYLOAD,
-                "uncertainty": "low",
-            }],
-            "uncertainties": "none for the test",
-            "fact_evidence": ["udd:sources#row=1"],
-        }
-        return tool_call_turn(call_id, "finish_investigation", report)
-
-    return build
-
-
-def forged_finish_turn(call_id):
-    report = {
-        "summary": "forged report",
-        "candidates": [{
-            "url": "https://memory-only.example/forged",
-            "why": "from model memory",
-            "supporting_obs_ids": ["does-not-exist"],
-            "quote": "THIS QUOTE NEVER APPEARED IN ANY TOOL RESULT",
-        }],
-        "uncertainties": "none",
-    }
-    return tool_call_turn(call_id, "finish_investigation", report)
-
-
-# ---------------------------------------------------------------------------
-# Adapter doubles
-# ---------------------------------------------------------------------------
-
-def make_udd_result(homepage="https://wizznic.example/upstream"):
-    return UddResult(
-        status="ok", source="wizznic", release=None,
-        datasets=("sources",),
-        rows=[{"source": "wizznic", "version": "1.1",
-               "homepage": homepage}],
-        provenance=["udd:sources#row=1"], row_count=1,
-        dataset_info={"sources": {"row_count": 1, "limit": 20,
-                                  "more_available": False,
-                                  "hidden_row_count": 0}},
-        dsn_display="postgresql://udd-mirror.debian.net/udd",
-        fetched_at="2026-01-01T00:00:00Z",
-    )
-
-
-class FakeFetcher:
-    """Deterministic fetcher double (no network, fixed outcome)."""
-
-    def __init__(self, body: bytes, url="http://example.org/x",
-                 content_type="text/plain", status=200):
-        self.policy = {"max_bytes": 262144, "timeout_s": 15.0,
-                       "max_redirects": 3, "max_requests": 12,
-                       "min_interval_s": 1.0, "user_agent": "test"}
-        self.request_count = 0
-        self._robots_bodies = {}
-        self._url = url
-        self._body = body
-        self._content_type = content_type
-        self._status = status
-
-    def fetch(self, url, headers=None):
-        self.request_count += 1
-        hop = HopResult(url=self._url, status=self._status,
-                        headers={"content-type": [self._content_type]},
-                        body=self._body)
-        return FetchOutcome(ok=True, status=self._status, final_url=self._url,
-                            redirect_chain=[], body=self._body,
-                            hops=[hop])
+from tests._investigate_helpers import (
+    BTS_BUG_PAGE,
+    BTS_SIX_SOURCE_BODY,
+    ROBOTS_BODY_ALLOW,
+    SIX_SOURCE_SEARCH,
+    FakeFetcher,
+    FakeGithubClient,
+    FakeSearchClient,
+    RobotsBodyFetcher,
+    ScriptedModel,
+    assert_no_rows_key as _assert_no_rows_key,
+    chat_result as _chat_result,
+    completed_script,
+    finish_citing_udd,
+    finish_from_messages,
+    forged_finish_turn,
+    gate_ctx,
+    github_ok_result,
+    http_error_result,
+    make_bts_ok_result,
+    make_udd_result,
+    model_patch,
+    only_run_dir,
+    prose_result,
+    read_run_json,
+    repology_transport_patch,
+    report_citing_search,
+    run_kwargs,
+    safety_turn,
+    search_result_with_github,
+    tool_call_turn,
+    transport_error_result,
+    udd_patch,
+)
 
 
 class MultiPageFetcher(FakeFetcher):
@@ -253,50 +83,6 @@ class MultiPageFetcher(FakeFetcher):
         return super().fetch(url, headers)
 
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-def run_kwargs(store):
-    return {"package": "wizznic", "store": store,
-            "model_base": "http://127.0.0.1:1", "model": "q"}
-
-
-def udd_patch():
-    return patch("gleam.entries.investigate.UddClient")
-
-
-def model_patch(script):
-    def factory(*args, **kwargs):
-        script.audit = kwargs.get("audit")
-        return script
-    return patch("gleam.entries.investigate.ModelClient",
-                 side_effect=factory)
-
-
-@contextmanager
-def completed_script(udd_result=None):
-    """QA scenario 1 wiring: fetch_udd turn + dynamic valid finish."""
-    with udd_patch() as udd_cls:
-        udd_cls.return_value.query.return_value = (
-            udd_result or make_udd_result())
-        script = ScriptedModel([
-            lambda messages: (_assert_not_called_yet(udd_cls),
-                              tool_call_turn(
-                                  "c-1", "fetch_udd",
-                                  {"action": "fetch",
-                                   "datasets": ["sources"]}))[1],
-            finish_from_messages(),
-        ])
-        with model_patch(script):
-            yield script, udd_cls
-
-
-def _assert_not_called_yet(udd_cls):
-    if udd_cls.call_count != 0:
-        raise AssertionError("UDD client constructed before first turn")
-
-
 def tree_snapshot(root):
     """Path -> (size, sha256) snapshot of a directory tree."""
     snapshot = {}
@@ -310,18 +96,6 @@ def tree_snapshot(root):
             snapshot[rel] = (len(data),
                              hashlib.sha256(data).hexdigest())
     return snapshot
-
-
-def only_run_dir(store):
-    entries = sorted(e for e in os.listdir(store)
-                     if os.path.isdir(os.path.join(store, e)))
-    assert len(entries) == 1, entries
-    return os.path.join(store, entries[0])
-
-
-def read_run_json(run_dir):
-    with open(os.path.join(run_dir, "run.json"), encoding="utf-8") as fh:
-        return json.load(fh)
 
 
 def read_round_doc(run_dir, number):
@@ -1030,35 +804,7 @@ class RobotsAbstainFetcher:
                    "message": "robots disallow"})
 
 
-ROBOTS_BODY_ALLOW = b"User-agent: *\nAllow: /\n"
 ROBOTS_BODY_DISALLOW = b"User-agent: *\nDisallow: /\n"
-
-
-class RobotsBodyFetcher:
-    """Fetch double whose origin HAS a parsed robots body stored in
-    ``_robots_bodies`` exactly like net.py stores it, with the
-    decision dict riding ``robots`` like the real Fetcher produces."""
-
-    def __init__(self):
-        self.policy = {"max_bytes": 262144, "timeout_s": 15.0,
-                       "max_redirects": 3, "max_requests": 12,
-                       "min_interval_s": 1.0, "user_agent": "test"}
-        self.request_count = 0
-        self._robots_bodies = {"http://example.org:80": ROBOTS_BODY_ALLOW}
-
-    def _decision(self):
-        return {"result": "allowed", "detail": "robots rules parsed",
-                "url": "http://example.org:80/robots.txt",
-                "cached": False, "path": "/"}
-
-    def fetch(self, url, headers=None):
-        self.request_count += 1
-        hop = HopResult(url=url, status=200,
-                        headers={"content-type": ["text/plain"]},
-                        body=b"page body")
-        return FetchOutcome(ok=True, status=200, final_url=url,
-                            robots=self._decision(), body=b"page body",
-                            hops=[hop])
 
 
 class ChangingRobotsFetcher(RobotsBodyFetcher):
@@ -1463,19 +1209,6 @@ def _first_obs_id(messages):
     raise AssertionError("no observation id in messages")
 
 
-def _assert_no_rows_key(node, path="record"):
-    """Guard: the observation record must not carry rows anywhere."""
-    if isinstance(node, dict):
-        for key, value in node.items():
-            if key == "rows":
-                raise AssertionError(
-                    f"unexpected 'rows' key at {path}.{key}")
-            _assert_no_rows_key(value, f"{path}.{key}")
-    elif isinstance(node, list):
-        for index, item in enumerate(node):
-            _assert_no_rows_key(item, f"{path}[{index}]")
-
-
 class UddRowsExternalization(unittest.TestCase):
     """Rows live in fetch_udd/<sha>.json documents; the
     observation links the document and summarizes counts only."""
@@ -1643,43 +1376,11 @@ class BugFetchSingleArtifactTests(unittest.TestCase):
     observation's own normalized envelope; the payload's raw_ref
     points at it."""
 
-    BUG_PAGE = "https://bugs.debian.org/1000000"
+    BUG_PAGE = BTS_BUG_PAGE
 
     @staticmethod
     def _ok_result(body: bytes) -> BtsResult:
-        return BtsResult(
-            status="ok", bug_id=1000000, source="soap",
-            messages=[{
-                "index": 0, "msg_num": 1, "message_id": None,
-                "date": "Mon, 1 Jan 2026 00:00:00 UTC",
-                "date_iso": "2026-01-01T00:00:00Z",
-                "from": "reporter@example.org",
-                "subject": "crash on amd64",
-                "subject_decoded": "crash on amd64",
-                "body_text": "crash on amd64\nsee "
-                             "https://example.org/trace",
-                "body_chars": 37, "body_truncated": False,
-                "html_only": False, "charsets": ["us-ascii"],
-                "attachments": [], "parse_defects": [],
-                "urls": ["https://example.org/trace"],
-                "source_url": BugFetchSingleArtifactTests.BUG_PAGE,
-                "raw": {"offset": 0, "bytes": len(body),
-                        "sha256": hashlib.sha256(body).hexdigest(),
-                        "boundary": "soap-header-body"},
-                "provenance_note": "parsed from preserved bytes",
-            }],
-            message_count=1,
-            provenance=[BugFetchSingleArtifactTests.BUG_PAGE],
-            source_selection={"requested": "auto", "chosen": "soap"},
-            attempts=[{"source": "soap", "outcome": "ok"}],
-            url=BugFetchSingleArtifactTests.BUG_PAGE,
-            bug_page_url=BugFetchSingleArtifactTests.BUG_PAGE,
-            http_status=200,
-            fetched_at="2026-01-01T00:00:00Z",
-            content_bytes=len(body),
-            content_sha256=hashlib.sha256(body).hexdigest(),
-            body_bytes=body,
-        )
+        return make_bts_ok_result(body)
 
     @staticmethod
     def _failed_result() -> BtsResult:
@@ -1895,81 +1596,6 @@ class InvestigateEntryShell(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 
-def search_result_with_github(*urls):
-    return SearxngResult(
-        status="ok", query="ncdu fork",
-        final_url="http://127.0.0.1:8888/search?q=ncdu+fork",
-        http_status=200,
-        results=[{"title": "Fork of ncdu", "url": url,
-                  "snippet": "Fork of ncdu with extras", "engines": ["bing"]}
-                 for url in urls],
-        raw_body=b"{}", rendered_text="rendered")
-
-
-class FakeSearchClient:
-    def __init__(self, result):
-        self.base = "http://127.0.0.1:8888"
-        self._result = result
-
-    def search(self, query):
-        return self._result
-
-
-class FakeGithubClient:
-    def __init__(self, result):
-        self.request_count = 1
-        self._result = result
-
-    def query(self, action, owner, repo, page=None, per_page=None):
-        return self._result
-
-
-def github_ok_result(view=None, evidence_urls=None):
-    return GithubResult(
-        status="ok", action="repo", owner="BratishkaErik", repo="ncdu",
-        api_url="https://api.github.com/repos/BratishkaErik/ncdu",
-        final_url="https://api.github.com/repos/BratishkaErik/ncdu",
-        http_status=200,
-        view=view or {"full_name": "BratishkaErik/ncdu",
-                      "html_url": "https://github.com/BratishkaErik/ncdu"},
-        evidence_urls=evidence_urls
-        or ["https://github.com/BratishkaErik/ncdu"],
-        fetched_at="2026-01-01T00:00:00Z")
-
-
-@contextmanager
-def gate_ctx(search_client=None, fetcher=None):
-    """One real InvestigationContext on a temp store (no model, no
-    network): the coverage ledger is exercised through the real tool
-    methods with source-adapter doubles."""
-
-    with tempfile.TemporaryDirectory() as store:
-        run_store = RunStore.create(store, "wizznic")
-        yield inv.InvestigationContext(
-            store=run_store, run_id=run_store.run_id, package="wizznic",
-            limits={"max_rounds": 4, "max_tool_calls": 8,
-                    "max_body_chars": 40000, "max_links": 120,
-                    "max_context_chars": 320000,
-                    "max_report_repairs": 2},
-            display={"mailto_max": 5, "copyright_max": 5, "footer_max": 5,
-                     "max_url_chars": 2048,
-                     "max_search_query_chars": 400, "min_quote_chars": 8,
-                     "field_char_cap": 200, "report_cell_max_chars": 2000,
-                     "report_max_errors": 20},
-            udd_dsn="postgresql://udd-mirror.debian.net/udd",
-            udd_policy=UddPolicy(),
-            udd_dataset_scope=(), default_release=None, udd_limit=None,
-            udd_max_calls=2, udd_max_rows=50, udd_enabled=True,
-            fetcher=fetcher or FakeFetcher(b"page body"),
-            request_cap=10, search_enabled=True,
-            search_client=search_client, github_base="https://api.github.com",
-            github_policy=GithubPolicy(), bts_enabled=False,
-            bts_policy=BtsPolicy(),
-            repology_enabled=False, repology_base=None,
-            repology_policy=RepologyPolicy(),
-            robots_exempt_hosts=frozenset())
-
-
 @contextmanager
 def repology_ctx(request_cap=10, operator_exempt=frozenset(),
                  main_fetcher=None):
@@ -2004,20 +1630,6 @@ def repology_ctx(request_cap=10, operator_exempt=frozenset(),
             repology_policy=RepologyPolicy(
                 max_requests=6, min_interval_s=0.0, timeout_s=1.0),
             robots_exempt_hosts=frozenset(operator_exempt))
-
-
-def report_citing_search(payload, url="https://github.com/BratishkaErik/ncdu",
-                         quote=None):
-    return {
-        "summary": "upstream presence found",
-        "candidates": [{
-            "url": url,
-            "why": "repository seen in search results",
-            "supporting_obs_ids": [payload["observation_id"]],
-            "quote": quote or url,
-        }],
-        "uncertainties": "none for the test",
-    }
 
 
 class GithubRepoUrlParser(unittest.TestCase):
@@ -2877,39 +2489,6 @@ class UncoveredRepoGateRepairLoop(unittest.TestCase):
 # The repology managed tool
 # ---------------------------------------------------------------------------
 
-REPOLOGY_PROJECT_BODY = json.dumps([
-    {"repo": "aur", "version": "1.21", "status": "newest",
-     "visiblename": "ncdu"}]).encode("utf-8")
-REPOLOGY_SEARCH_BODY = json.dumps({
-    "ncdu": [{"repo": "aur", "version": "1.21", "status": "newest",
-              "visiblename": "ncdu"}]}).encode("utf-8")
-
-
-def repology_transport_patch():
-    """Transport-boundary double: the REAL RepologyClient runs against
-    per-URL FetchOutcomes shaped exactly like the exempt-path results
-    the real Fetcher produces (robots: exempt), hermetic, no network."""
-
-    def fake_fetch(url, headers=None):
-        body = (REPOLOGY_SEARCH_BODY if "/projects/" in url
-                else REPOLOGY_PROJECT_BODY)
-        return FetchOutcome(
-            ok=True, status=200, body=body, final_url=url,
-            robots={"result": "exempt", "exempt": True,
-                    "detail": "host is operator-exempt from robots.txt "
-                              "(robots-exempt.txt); robots "
-                              "pre-fetch skipped", "url": None,
-                    "cached": False},
-            hops=[HopResult(url=url, status=200, headers={})])
-    return patch("gleam.core.sources.repology.transport",
-                 **{"Fetcher.return_value.fetch.side_effect": fake_fetch,
-                    "Fetcher.return_value.policy": {
-                        "max_bytes": 262144, "timeout_s": 1.0,
-                        "max_requests": 6, "min_interval_s": 0.0,
-                        "robots_exempt": ["repology.org"],
-                        "user_agent": "test"},
-                    "Fetcher.return_value.request_count": 0})
-
 
 class RepologyToolTests(unittest.TestCase):
     def test_disabled_tool_reports_capability_disabled(self):
@@ -3070,57 +2649,12 @@ class RepologyToolTests(unittest.TestCase):
 # acceptance scenarios.
 # ---------------------------------------------------------------------------
 
-#: A search result whose URLs are NOT GitHub repositories: the
-#: uncovered-repository gate stays out of this run's way (the github
-#: call below still covers the repo it queries).
-SIX_SOURCE_SEARCH = SearxngResult(
-    status="ok", query="wizznic upstream",
-    final_url="http://127.0.0.1:8888/search?q=wizznic+upstream",
-    http_status=200,
-    results=[{"title": "Wizznic upstream home",
-              "url": "https://wizznic.example/upstream",
-              "snippet": "upstream project home", "engines": ["bing"]}],
-    raw_body=b'{"results": []}', rendered_text="rendered")
-
-BTS_SIX_SOURCE_BODY = (b"<?xml version='1.0'?><soap:Envelope>bug 1000000 "
-                       b"discussion</soap:Envelope>")
-
 SOURCE_DOC_NAME = re.compile(r"^[0-9a-f]{64}\.json$")
 
 #: The tool names the six-source script dispatches (the approved
 #: surface: ``github``/``fetch_bug``).
 SIX_SOURCE_TOOL_NAMES = {"fetch_url", "search_web", "github", "fetch_bug",
                          "fetch_udd", "repology", "finish_investigation"}
-
-
-def finish_citing_udd(call_id="s-fin"):
-    """Build a VALID finish turn citing the UDD evidence of this run
-    (the golden accepted-report pattern: observation id + homepage URL
-    from the sources row + a quote substring of the exposed payload)."""
-
-    def build(messages):
-        for message in reversed(messages):
-            if message.get("role") != "tool":
-                continue
-            payload = json.loads(message["content"])
-            if payload.get("source_kind") != "udd-mirror-readonly-rows":
-                continue
-            report = {
-                "summary": "upstream presence found",
-                "candidates": [{
-                    "url": "https://wizznic.example/upstream",
-                    "why": "homepage in the UDD sources row",
-                    "supporting_obs_ids": [payload["observation_id"]],
-                    "quote": QUOTE_FROM_UDD_PAYLOAD,
-                    "uncertainty": "low",
-                }],
-                "uncertainties": "none for the test",
-                "fact_evidence": ["udd:sources#row=1"],
-            }
-            return tool_call_turn(call_id, "finish_investigation", report)
-        raise AssertionError("no udd tool result in messages")
-
-    return build
 
 
 def six_source_script():
@@ -3161,7 +2695,7 @@ def six_source_run(script):
             repology_transport_patch(), \
             model_patch(script):
         bts_cls.return_value.fetch.return_value = \
-            BugFetchSingleArtifactTests._ok_result(BTS_SIX_SOURCE_BODY)
+            make_bts_ok_result(BTS_SIX_SOURCE_BODY)
         bts_cls.return_value.request_count = 1
         udd_cls.return_value.query.return_value = make_udd_result()
         yield
@@ -3288,7 +2822,7 @@ class StoreLayoutEndToEnd(unittest.TestCase):
                     "search_web",
                 "https://api.github.com/repos/BratishkaErik/ncdu":
                     "github",
-                BugFetchSingleArtifactTests.BUG_PAGE: "fetch_bug",
+                BTS_BUG_PAGE: "fetch_bug",
                 "postgresql://udd-mirror.debian.net/udd": "fetch_udd",
                 "https://repology.org/api/v1/project/ncdu": "repology",
             }
@@ -3355,7 +2889,7 @@ class StoreLayoutEndToEnd(unittest.TestCase):
             # the observation's source_document.path
             self.assertEqual(
                 [path for path in files if path.startswith("fetch_bug/")],
-                [records[BugFetchSingleArtifactTests.BUG_PAGE]
+                [records[BTS_BUG_PAGE]
                  ["source_document"]["path"]])
             with open(os.path.join(rounds_dir, "0004.json"),
                       encoding="utf-8") as fh:
@@ -3363,7 +2897,7 @@ class StoreLayoutEndToEnd(unittest.TestCase):
             self.assertEqual(bts_call["name"], "fetch_bug")
             self.assertEqual(
                 bts_call["result"]["raw_ref"],
-                records[BugFetchSingleArtifactTests.BUG_PAGE]
+                records[BTS_BUG_PAGE]
                 ["source_document"]["path"])
 
             # (9) no stray residue anywhere in the tree
@@ -3594,6 +3128,26 @@ class StoreLayoutEndToEnd(unittest.TestCase):
             self.assertEqual(report["data"]["run_count"], 1)
             self.assertEqual(report["data"]["runs"][0]["status"],
                              "no-final-report")
+
+
+class EntryRuntimeDepsForwarderTests(unittest.TestCase):
+    def test_utc_now_forwarder_resolves_at_call_time(self):
+        deps = inv._entry_runtime_deps()
+        with patch("gleam.entries.investigate.utc_now",
+                   return_value="2099-01-02T03:04:05Z"):
+            self.assertEqual(deps.utc_now(), "2099-01-02T03:04:05Z")
+
+    def test_sleep_forwarder_resolves_at_call_time(self):
+        deps = inv._entry_runtime_deps()
+        with patch("time.sleep") as mock_sleep:
+            deps.sleep(3)
+        mock_sleep.assert_called_once_with(3)
+
+    def test_udd_client_cls_forwarder_resolves_at_call_time(self):
+        deps = inv._entry_runtime_deps()
+        with patch("gleam.entries.investigate.UddClient") as mock_udd:
+            deps.udd_client_cls(dsn="d")
+        mock_udd.assert_called_once_with(dsn="d")
 
 
 if __name__ == "__main__":

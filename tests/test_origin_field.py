@@ -13,7 +13,7 @@ import tempfile
 import unittest
 
 from gleam.entries import investigate as inv
-from tests.test_entry_investigate import (
+from tests._investigate_helpers import (
     completed_script,
     only_run_dir,
     read_run_json,

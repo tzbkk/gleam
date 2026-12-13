@@ -71,15 +71,13 @@ import unittest
 from contextlib import chdir, redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
+from gleam.core.model import AssistantTurn, ChatResult, ToolCall
 from gleam.core.result import UsageError, exit_code_for
 from gleam.core.transport.outcomes import ABSTAIN_KINDS, OUTCOMES
 from gleam.entries import check as check_entry
 from gleam.entries import investigate as inv
 from gleam.entries import udd as udd_entry
-from tests.test_entry_investigate import (
-    AssistantTurn,
-    ChatResult,
-    ToolCall,
+from tests._investigate_helpers import (
     completed_script,
     model_patch,
     only_run_dir,
@@ -377,7 +375,7 @@ class DriverFaults(unittest.TestCase):
         with the observation graded ``TRANSPORT_ERROR``: the loop
         continues and the run still closes with a structured Result."""
 
-        from tests.test_entry_investigate import ScriptedModel
+        from tests._investigate_helpers import ScriptedModel
         for label, code, module in DRIVER_FAULT_CASES:
             with self.subTest(label):
                 with tempfile.TemporaryDirectory() as store:
@@ -437,7 +435,7 @@ class TransportFaults(unittest.TestCase):
         structured Result."""
 
         with tempfile.TemporaryDirectory() as store:
-            from tests.test_entry_investigate import ScriptedModel
+            from tests._investigate_helpers import ScriptedModel
             script = ScriptedModel([
                 tool_call_turn("c-1", "fetch_url",
                                {"url": "http://93.184.216.34/x"}),
@@ -479,7 +477,7 @@ class IllegalUrlFaults(unittest.TestCase):
 
         self.assertIn("unsafe-destination", ABSTAIN_KINDS)
         with tempfile.TemporaryDirectory() as store:
-            from tests.test_entry_investigate import ScriptedModel
+            from tests._investigate_helpers import ScriptedModel
             calls = [(f"c-{i + 1}", "fetch_url", {"url": url})
                      for i, (_label, url) in enumerate(ILLEGAL_URLS)]
             script = ScriptedModel([

@@ -22,10 +22,10 @@ from tests._fakes import (
     age as _age_at,
     make_run,
     make_running_dir as _make_running_dir,
-    read_run_json,
     settle as _settle_at,
     write_json,
 )
+from tests._investigate_helpers import read_run_json
 
 #: Two run-id shape writers (stamp-package-uuid).
 UUID_A = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"

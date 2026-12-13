@@ -26,8 +26,7 @@ from gleam.core.storage import RunStore
 from gleam.core.transport import FetchOutcome, HopResult
 from gleam.core.verbose import format_count, make_verbose
 from gleam.entries import investigate as inv
-import tests.test_entry_investigate as inv_fixtures
-from tests.test_entry_investigate import (
+from tests._investigate_helpers import (
     BTS_SIX_SOURCE_BODY,
     SIX_SOURCE_SEARCH,
     FakeFetcher,
@@ -37,6 +36,7 @@ from tests.test_entry_investigate import (
     ScriptedModel,
     finish_citing_udd,
     github_ok_result,
+    make_bts_ok_result,
     make_udd_result,
     model_patch,
     only_run_dir,
@@ -166,8 +166,7 @@ class InvestigateVerboseSmokeTests(VerbosePinnedClock):
                     repology_transport_patch(), \
                     model_patch(script):
                 bts_cls.return_value.fetch.return_value = \
-                    inv_fixtures.BugFetchSingleArtifactTests._ok_result(
-                        BTS_SIX_SOURCE_BODY)
+                    make_bts_ok_result(BTS_SIX_SOURCE_BODY)
                 bts_cls.return_value.request_count = 1
                 udd_cls.return_value.query.return_value = \
                     make_udd_result()

@@ -15,10 +15,10 @@ from tests._fakes import (
     age,
     make_run,
     make_running_dir,
-    read_run_json,
     settle,
     write_json,
 )
+from tests._investigate_helpers import read_run_json
 
 
 class FakeClockTest(unittest.TestCase):

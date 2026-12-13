@@ -12,7 +12,7 @@ module needs:
   ``time`` stand-in).
 - the store fixtures in the ``tests/test_serve_http.py`` /
   ``tests/test_serve_live.py`` shape: ``write_json``, ``make_run``,
-  ``make_running_dir``, ``age``, ``settle``, ``read_run_json``.
+  ``make_running_dir``, ``age``, ``settle``.
 
 Migrated modules import from here and keep their own module-level
 re-exports (some with a thin binding of a module-specific default) so
@@ -254,15 +254,3 @@ def settle(store: str, when: float) -> None:
         for name in dirs:
             os.utime(os.path.join(root, name), (when, when))
     os.utime(store, (when, when))
-
-
-def read_run_json(run_dir: str) -> dict | None:
-    """The document http.py hands to ``run_view``: run.json, or None
-    while it has not landed (or is unreadable)."""
-    try:
-        with open(os.path.join(run_dir, "run.json"),
-                  encoding="utf-8") as fh:
-            doc = json.load(fh)
-    except (OSError, ValueError):
-        return None
-    return doc if isinstance(doc, dict) else None
