@@ -4,7 +4,7 @@ smoke + §7.9 tool-client narration guard).
 Zero network: the model is the ScriptedModel double (extended to also
 keep every audit record it emitted, so round-trip expectations derive
 from the same records the narration reads), source adapters are the
-test_entry_investigate doubles, and the §7.9 github test drives the
+test_investigate_* doubles, and the §7.9 github test drives the
 REAL GithubClient over the test_verbose_fetcher transport stubs.
 """
 

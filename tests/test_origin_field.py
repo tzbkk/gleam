@@ -3,7 +3,8 @@
 ``--origin TEXT`` (no env key, no default) is recorded verbatim as the
 top-level ``origin`` key of run.json; when the flag is absent the key
 is entirely absent. Driven through the same zero-network ScriptedModel
-fixtures as test_entry_investigate (completed path, real tmp store so
+fixtures as the ``tests/test_investigate_loop.py`` completed-path tests
+(completed path, real tmp store so
 the managed RunStore close-out is exercised for real).
 """
 

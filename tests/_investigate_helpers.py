@@ -3,11 +3,11 @@
 
 The leading underscore keeps ``unittest discover`` from importing this
 module as a test file. Everything here is offline test plumbing shared
-across ``tests/test_entry_investigate.py`` (and its upcoming split
-modules), the cross-entry suites (``test_faults``, ``test_golden``,
-``test_kind_matrix``, ``test_origin_field``, ``test_verbose_dump``,
-``test_verbose_investigate``), and the store-level ``read_run_json``
-callers. Zero ``unittest.TestCase`` classes live here.
+across the ``tests/test_investigate_*.py`` split modules, the cross-entry
+suites (``test_faults``, ``test_golden``, ``test_kind_matrix``,
+``test_origin_field``, ``test_verbose_dump``, ``test_verbose_investigate``),
+and the store-level ``read_run_json`` callers. Zero ``unittest.TestCase``
+classes live here.
 """
 
 from __future__ import annotations
