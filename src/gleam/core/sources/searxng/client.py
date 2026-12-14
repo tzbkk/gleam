@@ -18,7 +18,7 @@ Honest grading (README data semantics: failure = unknown, never
 - 403 (JSON format not enabled) / 429 (rate limited) / captcha /
   malformed JSON each carry their own stable failure grade;
 - the raw search JSON is retained on the typed result (``raw_body``)
-  for observation archival by the managed entry, never inside
+  for observation archival by the investigate tools, never inside
   ``to_data()``;
 - snippets are third-party search summaries, weaker than fetched page
   content -- that provenance note rides in the result metadata and

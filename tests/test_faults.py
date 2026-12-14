@@ -50,9 +50,10 @@ Exit mapping is pinned against ``gleam.core.result.exit_code_for``:
 ok -> 0; partial/failed/storage-error -> 1; usage/config
 errors -> UsageError path, exit 2, no Result.
 
-Zero network: the model client is doubled via the investigate-entry
-fixtures (imported wholesale), the real fetch/model transport failures are
-injected at the documented module seams, and the database driver is a
+Zero network: the model client is doubled via the shared investigate
+fixtures (``tests/_investigate_helpers.py``, imported wholesale), the
+real fetch/model transport failures are injected at the documented
+module seams, and the database driver is a
 module double (a broken attribute chain, or a ``Connection``
 constructor that raises before any network is touched).
 """

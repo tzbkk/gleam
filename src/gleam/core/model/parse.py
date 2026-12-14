@@ -1,7 +1,7 @@
 """Assistant-turn parsing and tool-call rejection helpers.
 
-Split of responsibilities (the multi-round loop itself lives in the
-investigate entry, not here):
+Split of responsibilities (the multi-round loop itself lives in
+``gleam.core.investigate.loop``, not here):
 
 - :func:`parse_assistant` validates one assistant message (plus its
   ``finish_reason``) and returns an :class:`AssistantTurn`. Structural

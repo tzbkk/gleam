@@ -1,7 +1,7 @@
 """L3 storage domain: append-only run directories and run classification.
 
-Public surface (consumed by the investigate entry for managed writes and
-by the check entry for read-only scanning):
+Public surface (consumed by ``gleam.core.investigate`` for managed writes
+and by the check entry for read-only scanning):
 
 - :class:`RunStore` / :meth:`RunStore.create` — exclusive creation of
   ``<store>/<UTC stamp>-<package>-<uuid4>/`` (flattened layout, no

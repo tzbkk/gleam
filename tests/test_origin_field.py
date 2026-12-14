@@ -4,8 +4,8 @@
 top-level ``origin`` key of run.json; when the flag is absent the key
 is entirely absent. Driven through the same zero-network ScriptedModel
 fixtures as the ``tests/test_investigate_loop.py`` completed-path tests
-(completed path, real tmp store so
-the managed RunStore close-out is exercised for real).
+(real tmp store so the managed RunStore close-out is exercised for
+real).
 """
 
 from __future__ import annotations

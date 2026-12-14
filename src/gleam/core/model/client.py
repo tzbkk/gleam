@@ -10,9 +10,10 @@ through the public-web SSRF checks.
 Every turn's full request payload (messages AND tools array), response
 status/body, errors and safety outcomes are handed to the ``audit``
 callback as one structured record. Writing that record to disk is the
-entry's job (through the storage domain); this module never touches files
-or the process environment. Assistant replay (``AssistantTurn.replay``)
-carries content + tool_calls only — ``reasoning_content`` is never sent
+investigate loop's job (``gleam.core.investigate.loop``, through the
+storage domain); this module never touches files or the process
+environment. Assistant replay (``AssistantTurn.replay``) carries
+content + tool_calls only — ``reasoning_content`` is never sent
 back.
 """
 
@@ -67,7 +68,7 @@ def _split_base(base_url: str) -> tuple[str, str, int]:
 
 def validate_base(base_url: str) -> str:
     """Pre-check a model base; returns an error message or ``''`` (for
-    entry-side checks before any run dir)."""
+    the investigate loop's start-up check before any run dir)."""
 
     try:
         _split_base(base_url)

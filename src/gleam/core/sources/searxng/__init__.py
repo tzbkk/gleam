@@ -26,7 +26,7 @@ Contract summary:
   ``http-5xx`` / ``http-error`` / ``malformed-json``) -- failures are
   never read as "no results";
 - the raw search JSON is retained on the result (``raw_body``) for
-  observation archival by the managed entry; snippets carry the
+  observation archival by the investigate tools; snippets carry the
   third-party-summary provenance note in ``note`` and in the rendered
   text.
 

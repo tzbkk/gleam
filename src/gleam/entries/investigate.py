@@ -126,12 +126,14 @@ Examples:
       --model my-model --model-base http://127.0.0.1:8000/v1 --json
 """
 
-# Dev notes: this module owns the investigation ORCHESTRATION only;
-# every network/tool/storage capability lives in the core domains.
-# Loop contract: one model turn per round with the frozen tool set
-# offered every round, tool results fed back by tool_call_id and
-# executed strictly serially, and a per-turn safety gate (a malformed
-# or truncated assistant turn executes zero tools and feeds the safety
+# Dev notes: the investigation ORCHESTRATION (the multi-round loop) lives
+# in gleam/core/investigate/loop.py; every network/tool/storage
+# capability lives in the core domains. This entry only binds config and
+# runtime deps and renders. Loop contract (enforced by the loop, not
+# here): one model turn per round with the frozen tool set offered
+# every round, tool results fed back by tool_call_id and executed
+# strictly serially, and a per-turn safety gate (a malformed or
+# truncated assistant turn executes zero tools and feeds the safety
 # error back). Zero prefetch: no UDD client is constructed before the
 # first fetch_udd call; package/release/limit/dsn/timeout are fixed for
 # the whole run and the model only selects dataset names. Anti-forgery
@@ -285,8 +287,10 @@ def parser(
     The flag surface is declarative (``MODULE_SPECS["investigate"]``,
     including the inherited udd query fields); budget hard ranges
     are enforced by the binder before any run directory
-    exists. Required-ness of the model configuration stays with
-    :func:`run` (an entry concern).
+    exists. Required-ness of the model configuration is enforced by
+    the investigate loop (``execute_investigation`` in
+    ``gleam.core.investigate.loop``, reached through :func:`run`), not
+    by the binder or this entry.
     """
     config = bind(_MODULE, argv=argv, env_file=env_file, **overrides)
     # The operator exemption file is read exactly once, here at

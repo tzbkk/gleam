@@ -82,7 +82,7 @@ SOURCE_DIRS = ("fetch_url", "search_web", "github", "fetch_bug",
                "fetch_udd", "repology", "robots")
 
 #: The ONE label -> source-directory table.
-#: Internal evidence labels of the investigate entry map to the
+#: Internal evidence labels of the investigate tools map to the
 #: per-source directory their documents belong in; ``robots`` is not a
 #: tool label (robots bodies are flushed from the fetcher), so it has
 #: no row here.
@@ -123,7 +123,8 @@ class StorageError(Exception):
     Raised when the run directory cannot be created (nothing is left
     behind under the store) or when a write fails after creation (the
     half-written directory is preserved with a best-effort ``run.json``
-    close-out). Entry modules translate this exception into
+    close-out). The investigate loop's storage-failure handler
+    (``gleam.core.investigate.loop``) translates this exception into
     ``status=storage-error`` results.
     """
 
@@ -432,8 +433,10 @@ class RunStore:
         """Best-effort write of the staged round (pre-close hook).
 
         Called from :meth:`_storage_failure` before the storage-error
-        close-out and from the entry's failure handler before its own
-        close-out attempt. Never raises: a no-op when nothing is
+        close-out and from the investigate loop's storage-failure
+        handler (``execute_investigation`` in
+        ``gleam.core.investigate.loop``) before its own close-out
+        attempt. Never raises: a no-op when nothing is
         staged or the round is already written (write-once respected,
         so a re-flush can never crash the failure path), and best
         effort by design -- if the ``rounds/`` write itself fails, the
@@ -469,7 +472,8 @@ class RunStore:
 
         The summary carries ``run_id``, ``package``, ``started_at``,
         ``finished_at``, ``status``, ``observation_ids``, plus any extra
-        ``fields`` (the investigate entry owns the full field set). If
+        ``fields`` (the investigate loop, ``execute_investigation`` in
+        ``gleam.core.investigate.loop``, owns the full field set). If
         the write fails, the directory is kept, one minimal
         ``storage-error`` close-out is attempted, and the failure always
         propagates as :class:`StorageError`.

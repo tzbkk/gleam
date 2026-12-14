@@ -68,7 +68,8 @@ Examples:
 # (usage/config errors exit 2 with no Result; every other status via the
 # unified mapper, so both integrity findings land on exit 1). No
 # anti-forgery re-validation here; that boundary stays with the
-# investigate entry. Structure shared by every entry module: parser /
+# investigate core (gleam.core.investigate.validate, enforced by its
+# loop). Structure shared by every entry module: parser /
 # run / render_human / render_json / main.
 
 from __future__ import annotations

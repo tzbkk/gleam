@@ -111,8 +111,8 @@ class GithubResult:
     extracted from ``html_url``/``homepage`` fields (hosting-account
     records, weaker than fetched page content). ``next_page`` is
     Link-derived metadata for the next explicit call. ``body`` keeps
-    the raw response bytes for observation archival by the managed
-    entry -- ``to_data()`` never emits raw shapes.
+    the raw response bytes for observation archival by the investigate
+    tools -- ``to_data()`` never emits raw shapes.
     """
 
     status: str
