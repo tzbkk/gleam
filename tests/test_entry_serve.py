@@ -89,10 +89,6 @@ BOOT_DEADLINE_S = 10.0
 CYCLE_DEADLINE_S = 30.0
 EXIT_DEADLINE_S = 15.0
 
-#: --stop/--status discovery reads the Linux /proc/<pid> files, so
-#: only Linux can find a live serve (elsewhere: "not running").
-HAS_PROC = os.path.isdir("/proc/self")
-
 RUNNING_LINE = re.compile(
     r"^running pid \d+ on 127\.0\.0\.1:\d+ \(store: .+\)$")
 
@@ -938,9 +934,6 @@ class RunModeUnitTests(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 
-@unittest.skipIf(
-    os.name == "nt",
-    "POSIX only: cross-process SIGINT delivery to the serve child")
 class ServeSigintE2E(ServeProcTestCase):
     def test_sigint_runs_a_check_child_then_stops_cleanly(self):
         store = make_store()
@@ -985,9 +978,6 @@ class ServeSigintE2E(ServeProcTestCase):
 # ---------------------------------------------------------------------------
 
 
-@unittest.skipUnless(
-    HAS_PROC,
-    "Linux only: --stop finds the serve through /proc/<pid>/cmdline")
 class ServeStopActionE2E(ServeProcTestCase):
     def test_stop_action_stops_the_live_serve_gracefully(self):
         store = make_store()
@@ -1015,9 +1005,6 @@ class ServeStopActionE2E(ServeProcTestCase):
 # ---------------------------------------------------------------------------
 
 
-@unittest.skipUnless(
-    HAS_PROC,
-    "Linux only: --status finds the serve through /proc/<pid>/cmdline")
 class StatusRunningE2E(ServeProcTestCase):
     def test_status_running_line_and_stop_round_trip(self):
         store = make_store()

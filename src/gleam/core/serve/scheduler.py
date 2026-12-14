@@ -86,9 +86,8 @@ _POLL_S = 0.2
 
 _NOT_OK = frozenset({"timeout", "interrupted", "crashed"})
 
-#: ``signal.SIGKILL`` is POSIX-only; Windows terminates at once.
 SIGTERM = signal.SIGTERM
-SIGKILL = getattr(signal, "SIGKILL", signal.SIGTERM)
+SIGKILL = signal.SIGKILL
 
 _Runner = Callable[..., subprocess.CompletedProcess]
 _KillGroup = Callable[[int], None]
@@ -119,19 +118,11 @@ class ChildInterrupted(Exception):
 
 
 def _signal_group(pgid: int, sig: int) -> None:
-    """Signal a child's process group. Windows has no process groups
-    (``os.killpg``), so it terminates the child alone; a gone PID is
-    ``ProcessLookupError`` on POSIX and an ``OSError`` there."""
+    """Signal a child's process group; an already-gone group is fine."""
     try:
-        if hasattr(os, "killpg"):
-            os.killpg(pgid, sig)
-        else:
-            os.kill(pgid, sig)
+        os.killpg(pgid, sig)
     except ProcessLookupError:
         pass
-    except OSError:
-        if os.name != "nt":
-            raise
 
 
 def sigkill_group(pgid: int) -> None:
@@ -172,7 +163,7 @@ def run_child(argv: Sequence[str], *, timeout: float,
 def _terminate_group(proc: subprocess.Popen,
                      kill_group: _KillGroup) -> tuple[str, str]:
     """SIGTERM the child's group, wait the grace period, then SIGKILL
-    it; Windows has no groups, so it terminates the child at once."""
+    it."""
     _signal_group(proc.pid, SIGTERM)
     try:
         return proc.communicate(timeout=KILL_GRACE_S)
