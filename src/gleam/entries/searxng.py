@@ -178,8 +178,7 @@ def _execute(config: BoundConfig) -> Result:
 def _settings_mount_source() -> str:
     """The package-data settings.yml as a host path for the read-only
     docker mount, resolved at runtime through ``importlib.resources``
-    so it works from a wheel and an editable tree alike (Windows
-    paths stay intact; the docker CLI interprets them)."""
+    so it works from a wheel and an editable tree alike."""
     return str(importlib.resources.files("gleam") / "data"
                / "searxng-settings.yml")
 

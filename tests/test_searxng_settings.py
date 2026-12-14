@@ -2,8 +2,8 @@
 
 Covers the ``gleam/data/searxng-settings.yml`` package-data contract:
 the resource resolves through ``importlib.resources`` from the
-installed package (Windows-path-safe), and it is the loopback settings
-file -- the JSON API enabled and the limiter off.
+installed package, and it is the loopback settings file -- the JSON
+API enabled and the limiter off.
 """
 
 import importlib.resources
