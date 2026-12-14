@@ -1,4 +1,4 @@
-"""Cross-platform byte determinism for stdout/stderr (IS-3).
+"""Byte determinism for stdout/stderr (IS-3).
 
 Covers the ``gleam.__main__`` startup reconfigure contract (UTF-8,
 LF-only, guarded for streams without ``reconfigure``) and the
