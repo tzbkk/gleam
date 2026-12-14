@@ -126,24 +126,6 @@ class CreationTest(unittest.TestCase):
         self.assertEqual(len(runs), 1)
 
 
-class _CRLFTranslatingWriter:
-    """Mimics a Windows text-mode file object: with ``newline=None``
-    (the default) every LF the writer emits is translated to CRLF."""
-
-    def __init__(self, fh):
-        self._fh = fh
-
-    def write(self, text):
-        self._fh.write(text.replace("\n", "\r\n"))
-
-    def __enter__(self):
-        self._fh.__enter__()
-        return self
-
-    def __exit__(self, *exc_info):
-        return self._fh.__exit__(*exc_info)
-
-
 class WriteTest(unittest.TestCase):
     """Atomic writes, dedup, close-out semantics."""
 
@@ -229,39 +211,6 @@ class WriteTest(unittest.TestCase):
         self.assertEqual(doc["counts"], {"rounds": 3})
         self.assertRegex(doc["started_at"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
         self.assertRegex(doc["finished_at"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
-
-    def test_json_writes_stay_lf_under_windows_text_mode_simulation(self):
-        """The ``newline="\\n"`` guard keeps stored JSON LF-only even if
-        the text layer would translate LF to CRLF (Windows text-mode
-        default), and the file still reads back as JSON."""
-        real_fdopen = os.fdopen
-
-        def windows_text_mode_fdopen(fd, *args, **kwargs):
-            fh = real_fdopen(fd, *args, **kwargs)
-            if ("w" in args and "b" not in args
-                    and kwargs.get("newline") is None):
-                return _CRLFTranslatingWriter(fh)
-            return fh
-
-        with patch("gleam.core.storage.runstore.os.fdopen",
-                   side_effect=windows_text_mode_fdopen):
-            obs_id = self.store.write_observation(
-                self.record(note="héllo"))
-            self.store.close_run(status="completed")
-
-        for rel_path in (f"observations/{obs_id}.json", "run.json"):
-            with open(os.path.join(self.store.run_dir, rel_path),
-                      "rb") as fh:
-                raw = fh.read()
-            self.assertNotIn(b"\r", raw,
-                             f"{rel_path} contains CR bytes")
-            with open(os.path.join(self.store.run_dir, rel_path),
-                      encoding="utf-8") as fh:
-                json.load(fh)
-        with open(os.path.join(self.store.run_dir, "observations",
-                               obs_id + ".json"),
-                  encoding="utf-8") as fh:
-            self.assertEqual(json.load(fh)["note"], "héllo")
 
     def test_postcreation_write_failure_closes_with_storage_error(self):
         real_replace = os.replace

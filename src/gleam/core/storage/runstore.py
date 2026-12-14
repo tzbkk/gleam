@@ -182,9 +182,8 @@ def _write_json_atomic(path: str, payload: Any) -> None:
     tmp_fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path),
                                    prefix=".tmp-json-")
     try:
-        # newline="\n": text mode must never translate LF to the
-        # platform line ending (Windows text mode defaults to CRLF
-        # translation); JSON files stay byte-identical on every OS.
+        # newline="\n": pins the file to LF whatever the host's
+        # text-mode default; stored JSON is byte-identical everywhere.
         with os.fdopen(tmp_fd, "w", encoding="utf-8",
                        newline="\n") as fh:
             # allow_nan=False: NaN/Inf are rejected instead of writing
