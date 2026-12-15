@@ -30,6 +30,7 @@ Invariants:
 from __future__ import annotations
 
 import base64
+import codecs
 import re
 import sys
 import urllib.parse
@@ -94,13 +95,146 @@ def _charset_from_content_type(content_type: str | None) -> str | None:
     return match.group(1).strip("\"'") if match else None
 
 
+_BOM_CODECS = (
+    # 4-byte UTF-32 marks are tested before the 2-byte UTF-16 ones:
+    # FF FE 00 00 starts with the UTF-16LE BOM but is UTF-32.
+    (codecs.BOM_UTF8, "utf-8-sig"),
+    (codecs.BOM_UTF32_LE, "utf-32"),
+    (codecs.BOM_UTF32_BE, "utf-32"),
+    (codecs.BOM_UTF16_LE, "utf-16"),
+    (codecs.BOM_UTF16_BE, "utf-16"),
+)
+_META_TAG_RE = re.compile(r"<meta\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>", re.I)
+_ATTR_RE = re.compile(
+    r"([\w-]+)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'>]+))", re.I)
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
+_UNCLOSED_COMMENT_RE = re.compile(r"<!--.*", re.S)
+# text/html, application/xhtml+xml, image/svg+xml, text/xml, application/xml,
+# application/rss+xml ...: the only content types that may carry an
+# in-document encoding declaration.
+_MARKUP_CONTENT_TYPE_RE = re.compile(r"html|xml", re.I)
+
+
+def _codec_label(label: str | None) -> str | None:
+    """Declared charset label -> Python codec name, with the WHATWG
+    remappings (utf-16be/utf-16le mean utf-8 -- a BOM-less utf-16 stream
+    cannot be trusted -- and x-user-defined means windows-1252); None
+    when the label is empty, names no codec, or names a bytes-to-bytes
+    transform rather than a text encoding (base64, hex, ...), which
+    ``bytes.decode`` would refuse anyway."""
+    if not label:
+        return None
+    name = label.strip().strip("\"'")
+    if not name:
+        return None
+    lowered = name.lower()
+    if lowered in ("utf-16be", "utf-16le"):
+        return "utf-8"
+    if lowered == "x-user-defined":
+        return "windows-1252"
+    try:
+        "".encode(name)
+    except LookupError:
+        return None
+    return codecs.lookup(name).name
+
+
+def _attr_value(tag: str, name: str) -> str | None:
+    """First attribute ``name`` in the tag source; either quote style or
+    an unquoted value (case folding is the caller's job)."""
+    for match in _ATTR_RE.finditer(tag):
+        if match.group(1).lower() == name:
+            for value in match.group(2), match.group(3), match.group(4):
+                if value is not None:
+                    return value
+    return None
+
+
+def _in_document_charset(head: str) -> str | None:
+    """Encoding declared inside the comment-stripped, latin-1-decoded
+    head: an XML declaration encoding when the document starts with
+    ``<?xml`` (optional leading whitespace; WHATWG "get an XML encoding"
+    runs before the prescan), then each suitable ``<meta>`` tag in
+    order -- one carrying a ``charset`` attribute, or the
+    ``http-equiv=content-type`` pragma together with a
+    ``content=...; charset=...`` attribute (the pragma is required).
+    The first candidate whose label maps to a known codec wins."""
+    stripped = head.lstrip()
+    if stripped[:5].lower() == "<?xml":
+        end = stripped.find("?>")
+        if end != -1:
+            codec = _codec_label(_attr_value(stripped[:end], "encoding"))
+            if codec:
+                return codec
+    for match in _META_TAG_RE.finditer(head):
+        tag = match.group(0)
+        label = _attr_value(tag, "charset")
+        if label is None:
+            pragma = _attr_value(tag, "http-equiv")
+            content = _attr_value(tag, "content")
+            if (pragma is not None and content is not None
+                    and pragma.strip().lower() == "content-type"):
+                label = _charset_from_content_type(content)
+        codec = _codec_label(label)
+        if codec:
+            return codec
+    return None
+
+
+def _resolve_charset(body: bytes, content_type: str | None) -> str | None:
+    """Codec name to decode a fetched HTML/XML body with, in the WHATWG
+    encoding-sniffing order; None when nothing declares an encoding, so
+    callers keep their UTF-8 + "replace" fallback.
+
+    Precedence:
+    1. A leading BOM beats everything, including the HTTP header
+       (utf-8-sig strips U+FEFF; utf-16/utf-32 select the codec). The
+       4-byte UTF-32 BOMs are checked before the 2-byte UTF-16 ones.
+    2. The HTTP Content-Type charset, but only if codecs.lookup()
+       accepts the label.
+    3. An in-document declaration, for HTML/XML content types only
+       (JSON is always UTF-8 and plain text has no in-band declaration,
+       so markup-looking text inside such a body never triggers the
+       scan), scanned over ONLY the first 1024 bytes, decoded as
+       latin-1 so ASCII matching is byte-safe: HTML comments are
+       skipped first (a commented-out meta never counts), then the XML
+       declaration (the document must start with ``<?xml``) and the
+       first suitable ``<meta>`` tag -- see ``_in_document_charset``.
+       Declared utf-16be/utf-16le mean utf-8 and x-user-defined means
+       windows-1252 (spec rules); labels the codec table rejects are
+       skipped for the next candidate.
+    """
+    for bom, codec in _BOM_CODECS:
+        if body.startswith(bom):
+            return codec
+    header = _codec_label(_charset_from_content_type(content_type))
+    if header:
+        return header
+    content_kind = content_type or ""
+    if content_kind and not _MARKUP_CONTENT_TYPE_RE.search(content_kind):
+        return None
+    head = _UNCLOSED_COMMENT_RE.sub(
+        "", _HTML_COMMENT_RE.sub("", body[:1024].decode("latin-1")))
+    return _in_document_charset(head)
+
+
+def _bom_decode(raw: bytes) -> str:
+    """Decode a readme payload honoring a leading BOM: utf-8-sig strips
+    U+FEFF, utf-16/utf-32 select their codec; without a BOM, utf-8 with
+    "replace" as before."""
+    for bom, codec in _BOM_CODECS:
+        if raw.startswith(bom):
+            return raw.decode(codec, "replace")
+    return raw.decode("utf-8", "replace")
+
+
 def extract_page(body: bytes, content_type: str | None, base_url: str):
     """Return (body_text, links, kind). HTML -> HTMLParser; JSON/plain
     text -> content as-is."""
 
     if body is None:
         return "", [], "empty"
-    charset = _charset_from_content_type(content_type)
+    charset = _resolve_charset(body, content_type)
     try:
         text = body.decode(charset or "utf-8", "replace")
     except LookupError:
@@ -347,7 +481,7 @@ def _extract_rich(body: bytes, content_type: str | None,
               "copyright_lines": [], "footer_lines": [], "notes": []}
     if body is None:
         return result
-    charset = _charset_from_content_type(content_type)
+    charset = _resolve_charset(body, content_type)
     try:
         text = body.decode(charset or "utf-8", "replace")
     except LookupError:
@@ -438,8 +572,8 @@ def render_markdown_text(markdown: str) -> str:
 
 
 def decode_readme(payload: dict, cap: int) -> tuple[str, str]:
-    """GitHub readme: decode per encoding (base64) or as-is; returns
-    (text, mode)."""
+    """GitHub readme: decode per encoding (base64, honoring a leading
+    BOM) or as-is; returns (text, mode)."""
 
     encoding = payload.get("encoding")
     raw = payload.get("content")
@@ -447,11 +581,11 @@ def decode_readme(payload: dict, cap: int) -> tuple[str, str]:
         return "", "missing-content"
     if encoding == "base64":
         try:
-            text = base64.b64decode(raw, validate=False).decode(
-                "utf-8", "replace")
+            payload_bytes = base64.b64decode(raw, validate=False)
         except Exception as exc:
             return (f"[readme base64 decode failed: {type(exc).__name__}]",
                     "decode-failed")
+        text = _bom_decode(payload_bytes)
         mode = "decoded-from-base64"
     else:
         text = raw
