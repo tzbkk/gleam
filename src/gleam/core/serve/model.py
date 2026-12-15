@@ -140,9 +140,18 @@ def render_argv(
     step_index: int,
     item: Any = None,
 ) -> list[str]:
-    """The child argv for one step: injected flags, then its parameters."""
+    """The child argv for one step: injected flags, then its parameters.
+
+    ``check`` and ``investigate`` children get ``--store`` injected,
+    except that a ``check`` step whose params set ``run`` does not: the
+    child then validates that run directory alone (an explicit
+    ``--store`` together with ``--run`` is a usage error in check).
+    """
+
     argv = [sys.executable, "-m", "gleam", step.module, "--json"]
-    if step.module in ("check", "investigate"):
+    if step.module == "investigate" or (
+        step.module == "check" and "run" not in step.params
+    ):
         argv += ["--store", store]
     if step.module == "investigate":
         origin = f"serve/{task}/{step_index}"

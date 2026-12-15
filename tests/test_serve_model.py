@@ -296,11 +296,12 @@ class RenderArgvTest(unittest.TestCase):
         self.assertEqual(
             render(step("check", {}), {}),
             PREFIX + ["check", "--json", "--store", "runs"])
+        # a check step with its own run directory gets no --store: the
+        # child validates that run alone and refuses --store + --run
         self.assertEqual(
             render(step("check", {"run": "runs/r1"}), {"run": "runs/r1"},
                    item="ignored"),
-            PREFIX + ["check", "--json", "--store", "runs",
-                      "--run", "runs/r1"])
+            PREFIX + ["check", "--json", "--run", "runs/r1"])
 
     def test_udd_step_gets_neither_store_nor_origin(self):
         params = {"source": "wizznic", "datasets": ["sources"], "limit": 20}
