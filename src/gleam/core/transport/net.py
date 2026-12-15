@@ -545,4 +545,5 @@ class Fetcher:
             return FetchOutcome(
                 ok=False, status=(hops[-1].status if hops else None),
                 final_url=current, redirect_chain=chain, hops=hops,
+                robots=last_robots,
                 error={"kind": exc.kind, "message": exc.message})

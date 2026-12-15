@@ -447,6 +447,7 @@ class RichExtraction:
     extractor: str | None = None
     metadata: dict = field(default_factory=dict)
     anchors: list = field(default_factory=list)
+    anchors_total: int = 0
     mailtos: list = field(default_factory=list)
     copyright_lines: list = field(default_factory=list)
     footer_lines: list = field(default_factory=list)
@@ -472,12 +473,14 @@ def _extract_rich(body: bytes, content_type: str | None,
     """Body/links/provenance extraction for fetch results.
 
     Returned fields: text, links, kind, extractor, metadata, anchors,
-    mailtos, copyright_lines, footer_lines, notes. JSON/plain text pass
-    through untouched; HTML goes trafilatura -> stdlib fallback.
+    anchors_total, mailtos, copyright_lines, footer_lines, notes.
+    JSON/plain text pass through untouched; HTML goes
+    trafilatura -> stdlib fallback.
     """
 
     result = {"text": "", "links": [], "kind": "empty", "extractor": None,
-              "metadata": {}, "anchors": [], "mailtos": [],
+              "metadata": {}, "anchors": [], "anchors_total": 0,
+              "mailtos": [],
               "copyright_lines": [], "footer_lines": [], "notes": []}
     if body is None:
         return result
@@ -502,6 +505,7 @@ def _extract_rich(body: bytes, content_type: str | None,
         parser.close()
     except Exception:
         result["notes"].append("provenance pre-parse failed (partial)")
+    result["anchors_total"] = len(parser.anchors)
     anchors = [
         {"text": anchor["text"],
          "url": _absolute_anchor_url(anchor.get("href"), base_url)}

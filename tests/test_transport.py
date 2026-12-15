@@ -425,6 +425,25 @@ class RedirectTest(unittest.TestCase):
         self.assertFalse(out.ok)
         self.assertEqual(out.error["kind"], "redirect-cap")
 
+    def test_hop_failure_mid_chain_keeps_the_robots_verdict(self):
+        # first hop succeeds past robots, the redirect target times out:
+        # the failed chain must still carry the already-decided robots
+        # fact, exactly like the robots-refusal returns do
+        route_map = {
+            "/robots.txt": FakeResponse(404),
+            "/start": FakeResponse(301, headers={"Location": "/next"}),
+            "/next": TimeoutError("redirect target timed out"),
+        }
+        patch_env(self, {"site.example": PUBLIC_IP},
+                  lambda host, path: route_map[path])
+        out = make_fetcher().fetch("https://site.example/start")
+        self.assertFalse(out.ok)
+        self.assertEqual(out.error["kind"], "timeout")
+        self.assertIsNotNone(out.robots)
+        self.assertEqual(out.robots["result"], "allowed")
+        self.assertEqual(out.robots["url"],
+                         "https://site.example:443/robots.txt")
+
     def test_same_host_path_change_rechecked_against_robots(self):
         route_map = {
             "/robots.txt": FakeResponse(
@@ -650,6 +669,23 @@ class ProvenanceCaptureTest(unittest.TestCase):
             b"<a href='https://abs.example/x'>a</a></body></html>",
             "text/html")
         self.assertEqual(rich.links, ["https://abs.example/x"])
+
+    def test_anchor_cap_disclosed_through_anchors_total(self):
+        # 70 anchors: the provenance list stays capped at 60 while
+        # anchors_total carries the uncapped count (links stay uncapped)
+        hrefs = "".join(
+            f"<a href='https://e.example/{i}'>l{i}</a>"
+            for i in range(70)).encode()
+        body = b"<html><body><p>t</p>" + hrefs + b"</body></html>"
+        rich = extract_text(body, "text/html", "https://a.example/")
+        self.assertEqual(rich.anchors_total, 70)
+        self.assertEqual(len(rich.anchors), extract_mod.PROVENANCE_CAP)
+        self.assertEqual(len(rich.links), 70)
+        small = extract_text(
+            b"<html><body><a href='https://e.example/1'>one</a>"
+            b"</body></html>", "text/html", "https://a.example/")
+        self.assertEqual(small.anchors_total, 1)
+        self.assertEqual(extract_text(b"", None).anchors_total, 0)
 
 
 class ExtractorLabelingTest(unittest.TestCase):
