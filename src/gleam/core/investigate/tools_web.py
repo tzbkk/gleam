@@ -170,8 +170,11 @@ def tool_fetch_url(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
         ok=result.ok,
         links=full_links,
         full_text=full_text,
-        exposed_text=payload.get("body_text", ""),
+        exposed_text=json.dumps(payload, ensure_ascii=False),
     )
+    body_text = payload.get("body_text")
+    if isinstance(body_text, str) and body_text:
+        ctx.expose_segment(obs_id, body_text)
     return payload
 
 
@@ -501,8 +504,7 @@ def tool_read_evidence(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
         if links_offset + len(links) < len(entry["links"])
         else None
     )
-    ctx.expose_segment(obs_id, body_text)
-    return {
+    payload = {
         "observation_id": obs_id,
         "evidence_kind": entry.get("kind", "page-fetch"),
         "requested_url": entry["requested_url"],
@@ -524,3 +526,6 @@ def tool_read_evidence(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
         "next_links_offset": next_links_offset,
         "record": ctx.record_for(obs_id),
     }
+    ctx.expose_segment(obs_id, json.dumps(payload, ensure_ascii=False))
+    ctx.expose_segment(obs_id, body_text)
+    return payload
