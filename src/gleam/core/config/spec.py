@@ -19,7 +19,7 @@ layers; this module expresses only the first two.
 
 The investigate group lists the investigation policy keys
 (``GLEAM_INVESTIGATE_STORE`` .. ``GLEAM_MIN_QUOTE_CHARS``), so the
-closed table holds 6 + 8 + 11 + 4 + 33 + 1 = 63 keys. Where hard ranges
+closed table holds 6 + 8 + 11 + 4 + 30 + 1 = 60 keys. Where hard ranges
 are frozen (budgets, ``per_page``, model token/timeout caps) they are
 transcribed exactly; where only a default is frozen, the range is the
 minimal safe bound (positive/non-negative) and is documented per key.
@@ -251,7 +251,6 @@ _KEY_TABLE: tuple[KeySpec, ...] = (
             maximum=2.0, maps="investigate.temperature"),
     KeySpec("GLEAM_MODEL_RESPONSE_MAX_BYTES", "int", default=1024 * 1024,
             minimum=1, maps="investigate.model_response_max_bytes"),
-    KeySpec("GLEAM_MODEL_PROXY", "url", maps="investigate.model_proxy"),
     KeySpec("GLEAM_MAX_ROUNDS", "int", default=48, minimum=1, maximum=64,
             maps="investigate.max_rounds"),
     KeySpec("GLEAM_MAX_TOOL_CALLS", "int", default=48, minimum=1, maximum=512,
@@ -283,12 +282,8 @@ _KEY_TABLE: tuple[KeySpec, ...] = (
             maps="github tool policy: readme text cap"),
     KeySpec("GLEAM_GITHUB_PER_PAGE", "int", default=10, minimum=1, maximum=100,
             maps="github tool policy: per_page (hard bound 1..100)"),
-    KeySpec("GLEAM_REPORT_CELL_MAX_CHARS", "int", default=160, minimum=1,
-            maps="report policy: table cell cap"),
     KeySpec("GLEAM_REPORT_MAX_ERRORS", "int", default=30, minimum=1,
             maps="report policy: listed errors cap"),
-    KeySpec("GLEAM_REPORT_MAX_REPAIR_REASONS", "int", default=10, minimum=1,
-            maps="report policy: rejection reasons cap"),
     KeySpec("GLEAM_CONTEXT_KEEP_CHARS", "int", default=100, minimum=1,
             maps="context truncation envelope: keep chars"),
     KeySpec("GLEAM_CONTEXT_OVERHEAD_CHARS", "int", default=260, minimum=1,
@@ -476,8 +471,6 @@ _INVESTIGATE_PARAMS: tuple[ParamSpec, ...] = (
     ParamSpec("model_response_max_bytes", "int",
               env_key="GLEAM_MODEL_RESPONSE_MAX_BYTES",
               help="model response read cap in bytes"),
-    ParamSpec("model_proxy", "url", env_key="GLEAM_MODEL_PROXY",
-              help="explicit proxy URL for the model client; unset = direct"),
     ParamSpec("max_rounds", "int", flag="--max-rounds",
               env_key="GLEAM_MAX_ROUNDS",
               help="model round budget (1..64)"),
@@ -542,14 +535,8 @@ _INVESTIGATE_PARAMS: tuple[ParamSpec, ...] = (
               env_key="GLEAM_BTS_CONTROL_MODE",
               help="fetch_bug rendering of messages addressed to "
                    "control@bugs.debian.org: summary or full"),
-    ParamSpec("report_cell_max_chars", "int",
-              env_key="GLEAM_REPORT_CELL_MAX_CHARS",
-              help="report table cell cap"),
     ParamSpec("report_max_errors", "int", env_key="GLEAM_REPORT_MAX_ERRORS",
               help="report listed errors cap"),
-    ParamSpec("report_max_repair_reasons", "int",
-              env_key="GLEAM_REPORT_MAX_REPAIR_REASONS",
-              help="report rejection reasons cap"),
     ParamSpec("context_keep_chars", "int",
               env_key="GLEAM_CONTEXT_KEEP_CHARS",
               help="context envelope kept chars"),

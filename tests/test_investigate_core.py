@@ -1490,7 +1490,6 @@ def _default_display(**overrides: Any) -> dict[str, Any]:
         "max_search_query_chars": 400,
         "min_quote_chars": 8,
         "field_char_cap": 200,
-        "report_cell_max_chars": 2000,
         "report_max_errors": 20,
     }
     base.update(overrides)
@@ -1588,7 +1587,6 @@ class InvestigateConfigAndRuntimeDepsTests(unittest.TestCase):
             model="local-llm",
             model_base="http://127.0.0.1:8000/v1",
             model_api_key="tok",
-            model_proxy=None,
             model_max_tokens=4096,
             model_timeout=90.0,
             model_retries=1,

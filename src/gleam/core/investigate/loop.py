@@ -491,7 +491,6 @@ def execute_investigation(
         "max_search_query_chars": pv["GLEAM_MAX_SEARCH_QUERY_CHARS"],
         "min_quote_chars": pv["GLEAM_MIN_QUOTE_CHARS"],
         "field_char_cap": pv["GLEAM_UDD_FIELD_CHAR_CAP"],
-        "report_cell_max_chars": pv["GLEAM_REPORT_CELL_MAX_CHARS"],
         "report_max_errors": pv["GLEAM_REPORT_MAX_ERRORS"],
     }
     truncation = {
@@ -579,7 +578,6 @@ def execute_investigation(
         "detail": outcome["status_detail"],
         "mode": {
             "model": cfg.model, "model_base": cfg.model_base,
-            "model_proxy": cfg.model_proxy,
             "search_engine": (
                 None if cfg.no_search_web
                 else f"{SEARCH_ENGINE}@{cfg.search_base}"),

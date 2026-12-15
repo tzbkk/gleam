@@ -409,11 +409,9 @@ class BinderValidationTest(EnvFileSandbox):
 
     def test_url_key_accepts_plain_http_urls(self):
         env_path = self.write_env(
-            "GLEAM_SEARCH_BASE=http://127.0.0.1:8888\n"
-            "GLEAM_MODEL_PROXY=http://127.0.0.1:7890\n")
+            "GLEAM_SEARCH_BASE=http://127.0.0.1:8888\n")
         config = bind("investigate", env_file=env_path)
         self.assertEqual(config.search_base, "http://127.0.0.1:8888")
-        self.assertEqual(config.model_proxy, "http://127.0.0.1:7890")
 
     def test_url_flag_rejects_out_of_range_port(self):
         with self.assertRaises(UsageError):

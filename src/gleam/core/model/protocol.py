@@ -58,7 +58,7 @@ Design notes:
   https://repology.org), and the 3rd CLI module ``gleam repology``
   ships the same digests human-driven. Four closed-table keys
   (GLEAM_REPOLOGY_MAX_REQUESTS 6 / GLEAM_REPOLOGY_MIN_INTERVAL 1.1 /
-  GLEAM_REPOLOGY_TIMEOUT 15 / GLEAM_REPOLOGY_BASE, 63 keys total)
+  GLEAM_REPOLOGY_TIMEOUT 15 / GLEAM_REPOLOGY_BASE, 60 keys total)
   follow the BTS budget precedent, and every repology request
   reserves from the investigation's shared HTTP budget. The repology
   client carries a tool-intrinsic robots.txt exemption for the host of

@@ -79,7 +79,6 @@ class InvestigateConfig:
     model: str | None = None
     model_base: str | None = None
     model_api_key: str | None = None
-    model_proxy: str | None = None
     model_max_tokens: int = 8192
     model_timeout: float = 120.0
     model_retries: int = 2
@@ -135,7 +134,6 @@ class InvestigateConfig:
             model=config.model,
             model_base=config.model_base,
             model_api_key=config.model_api_key,
-            model_proxy=config.model_proxy,
             model_max_tokens=config.model_max_tokens,
             model_timeout=config.model_timeout,
             model_retries=config.model_retries,

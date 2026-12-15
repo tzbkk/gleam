@@ -89,7 +89,6 @@ INVESTIGATE_KEYS = frozenset({
     "GLEAM_MODEL_RETRIES",
     "GLEAM_MODEL_TEMPERATURE",
     "GLEAM_MODEL_RESPONSE_MAX_BYTES",
-    "GLEAM_MODEL_PROXY",
     "GLEAM_MAX_ROUNDS",
     "GLEAM_MAX_TOOL_CALLS",
     "GLEAM_MAX_BODY_CHARS",
@@ -104,9 +103,7 @@ INVESTIGATE_KEYS = frozenset({
     "GLEAM_SEARCH_RESPONSE_MAX_BYTES",
     "GLEAM_GITHUB_README_TEXT_CAP",
     "GLEAM_GITHUB_PER_PAGE",
-    "GLEAM_REPORT_CELL_MAX_CHARS",
     "GLEAM_REPORT_MAX_ERRORS",
-    "GLEAM_REPORT_MAX_REPAIR_REASONS",
     "GLEAM_CONTEXT_KEEP_CHARS",
     "GLEAM_CONTEXT_OVERHEAD_CHARS",
     "GLEAM_CONTEXT_MAX_ITERATIONS",
@@ -190,7 +187,6 @@ class ClosedKeyTableTest(unittest.TestCase):
         self.assertIsNone(ENV_KEYS["GLEAM_MODEL"].default)
         self.assertIsNone(ENV_KEYS["GLEAM_MODEL_BASE"].default)
         self.assertIsNone(ENV_KEYS["GLEAM_MODEL_API_KEY"].default)
-        self.assertIsNone(ENV_KEYS["GLEAM_MODEL_PROXY"].default)
 
     def test_model_api_key_shape(self):
         # Optional bearer token for the model endpoint. Plain str,

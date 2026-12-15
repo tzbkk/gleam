@@ -339,7 +339,7 @@ def verbose_ctx(sink, **overrides):
         "display": {"mailto_max": 5, "copyright_max": 5, "footer_max": 5,
                     "max_url_chars": 2048,
                     "max_search_query_chars": 400, "min_quote_chars": 8,
-                    "field_char_cap": 200, "report_cell_max_chars": 2000,
+                    "field_char_cap": 200,
                     "report_max_errors": 20},
         "udd_dsn": "postgresql://udd-mirror.debian.net/udd",
         "udd_policy": None,
