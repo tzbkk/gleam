@@ -57,7 +57,7 @@ def fake_repology_result(status="ok", action="project", slug="ncdu",
         final_url="https://repology.org/api/v1/"
                   + ("projects/?search=ncdu" if action == "search"
                      else f"project/{slug}"),
-        http_status=200, digest=digest,
+        http_status=overrides.pop("http_status", 200), digest=digest,
         content_sha256="0" * 64, content_bytes=42, body=b"[]",
         note="adapter note",
         errors=list(errors or []),
@@ -79,6 +79,10 @@ class RepologyEntryOkPaths(unittest.TestCase):
         payload = json.loads(out)
         self.assertEqual(payload["status"], "ok")
         self.assertEqual(payload["kind"], KIND_REPOLOGY_RESULT)
+        self.assertEqual(
+            set(payload["data"]),
+            {"action", "slug", "total_entries", "versions", "debian",
+             "note", "api_url", "http_status", "robots"})
         self.assertEqual(payload["data"]["slug"], "ncdu")
         self.assertEqual(payload["data"]["total_entries"], 2)
         self.assertEqual(payload["data"]["versions"][0]["version"],
@@ -165,8 +169,46 @@ class RepologyEntryFailedPath(unittest.TestCase):
         payload = json.loads(out)
         self.assertEqual(payload["status"], "failed")
         self.assertEqual(payload["kind"], KIND_REPOLOGY_RESULT)
+        self.assertEqual(
+            set(payload["data"]),
+            {"action", "slug", "total_entries", "versions", "debian",
+             "note", "api_url", "http_status", "robots"})
         self.assertEqual(payload["errors"][0]["code"],
                          "fetch-connection-error")
+
+    def test_failed_data_carries_request_facts(self):
+        # A real adapter failure carries an empty digest (nothing was
+        # parsed), so the JSON data holds exactly the request facts
+        # with the adapter's epistemic note; robots/http_status stay
+        # None when no exchange completed.
+        failed = fake_repology_result(
+            status="failed", digest={}, http_status=None, robots=None,
+            errors=[DiagnosticItem(
+                code="fetch-connection-error",
+                message="repology.org unreachable in test",
+                where=REPOLOGY_WHERE)])
+        with patch("gleam.entries.repology.RepologyClient") as client_cls:
+            client_cls.return_value.query.return_value = failed
+            code, out, err = run_main(["--project", "ncdu", "--json"])
+        self.assertEqual((code, err), (1, ""))
+        data = json.loads(out)["data"]
+        self.assertEqual(list(data),
+                         ["api_url", "http_status", "robots", "note"])
+        self.assertEqual(data["api_url"],
+                         "https://repology.org/api/v1/project/ncdu")
+        self.assertIsNone(data["http_status"])
+        self.assertIsNone(data["robots"])
+        self.assertEqual(data["note"], "adapter note")
+        ok = fake_repology_result()
+        with patch("gleam.entries.repology.RepologyClient") as client_cls:
+            client_cls.return_value.query.return_value = ok
+            code, out, err = run_main(["--project", "ncdu", "--json"])
+        self.assertEqual((code, err), (0, ""))
+        data = json.loads(out)["data"]
+        self.assertEqual(data["api_url"],
+                         "https://repology.org/api/v1/project/ncdu")
+        self.assertEqual(data["http_status"], 200)
+        self.assertEqual(data["note"], "project note")
 
 
 class RepologyEntryUsageErrors(unittest.TestCase):

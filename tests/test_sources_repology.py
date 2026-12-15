@@ -299,7 +299,11 @@ class ClientGradingTests(unittest.TestCase):
         result = client.query("project", slug="ncdu")
         self.assertEqual(result.status, "ok")
         self.assertEqual(result.digest["slug"], "ncdu")
-        self.assertEqual(result.to_data(), result.digest)
+        self.assertEqual(
+            result.to_data(),
+            dict(result.digest,
+                 api_url=result.api_url, http_status=result.http_status,
+                 robots=result.robots, note=result.digest["note"]))
         self.assertEqual(result.query, None)
         self.assertEqual(result.slug, "ncdu")
         self.assertEqual(client.request_count, 1)

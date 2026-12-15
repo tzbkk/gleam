@@ -109,12 +109,20 @@ BTS_DATA_FIELDS = {
     "bug_id", "source", "messages", "message_count", "truncated",
     "more_available", "provenance",
 }
-#: repology.data field set (the project digest; the search
-#: digest shares action/slug/total_entries/note and adds its own
-#: fields -- the ok golden pins the project shape, the failed golden
-#: carries the empty digest).
+#: repology.data field set (the project digest plus the request
+#: facts api_url/http_status/robots; note rides the digest on ok --
+#: the search digest shares action/slug/total_entries/note and adds
+#: its own fields -- and is the adapter note on failure; the ok
+#: golden pins the project shape, the failed golden carries only the
+#: request facts).
 REPOLOGY_DATA_FIELDS = {
     "action", "slug", "total_entries", "versions", "debian", "note",
+    "api_url", "http_status", "robots",
+}
+#: repology failed-result data field set (the empty digest of a
+#: failure leaves the request facts and the adapter note).
+REPOLOGY_FAILED_DATA_FIELDS = {
+    "api_url", "http_status", "robots", "note",
 }
 #: check.data field ORDER (ordered, not a set).
 CHECK_DATA_FIELDS = [
@@ -266,6 +274,7 @@ def build_repology_failed():
                 fake_repology_result(
                     status="failed",
                     digest={},
+                    http_status=None,
                     errors=[DiagnosticItem(
                         code="fetch-connection-error",
                         message="repology.org unreachable in test",
@@ -459,7 +468,7 @@ GOLDEN_CASES = [
         "module": "repology", "status": "failed",
         "kind": KIND_REPOLOGY_RESULT,
         "build": build_repology_failed,
-        "data_fields": set(), "ordered_data": False,
+        "data_fields": REPOLOGY_FAILED_DATA_FIELDS, "ordered_data": False,
     },
     {
         "name": "check-store-valid-ok",

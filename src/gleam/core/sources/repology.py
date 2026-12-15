@@ -459,8 +459,13 @@ class RepologyResult:
     ``digest`` carries the computed search/project summary --
     never raw arrays; ``body`` keeps the raw response bytes for
     observation archival by the managed entry; ``to_data()`` returns
-    exactly the digest (the CLI Result data; the model tool payload
-    carries the same digest under its ``digest`` key).
+    the digest fields plus the request facts -- ``api_url``,
+    ``http_status``, ``robots`` (the transport's robots decision dict
+    or None) and ``note`` (the digest's own note, else the adapter's
+    note, else "") -- as the CLI Result data, the same key set for
+    ok and failed results (a failed digest is empty, so its data
+    carries only the request facts); the model tool payload carries
+    the digest itself under its ``digest`` key.
     """
 
     status: str
@@ -484,8 +489,15 @@ class RepologyResult:
     duration_s: float = 0.0
 
     def to_data(self) -> dict[str, Any]:
-        """The ``repology`` data field set (the digest itself)."""
-        return dict(self.digest)
+        """The ``repology`` data field set: the digest fields plus the
+        request facts (``api_url``, ``http_status``, ``robots``,
+        ``note``), the same key set for ok and failed results."""
+        data = dict(self.digest)
+        data["api_url"] = self.api_url
+        data["http_status"] = self.http_status
+        data["robots"] = self.robots
+        data["note"] = self.digest.get("note") or self.note or ""
+        return data
 
 
 class RepologyClient:
