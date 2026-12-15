@@ -6,7 +6,7 @@ Gleam is Debian QA evidence-investigation infrastructure. It collects verifiable
 
 ## Quick start
 
-The CLI has nine modules: `udd`, `bts`, `repology`, `check`, `investigate`, `searxng`, `serve`, `help`, and `version`. Install the Python dependencies (trafilatura for HTML body text, markdown-it-py for README markdown, verbatimeter for quote verification, pg8000 for the UDD database connection, and PyYAML, pytimeparse and Starlark for serve), then try the offline commands:
+The CLI has nine modules: `udd`, `bts`, `repology`, `check`, `investigate`, `searxng`, `serve`, `help`, and `version`. Install the Python dependencies (trafilatura for HTML body text, markdown-it-py for README markdown, pg8000 for the UDD database connection, and PyYAML, pytimeparse and Starlark for serve), then try the offline commands:
 
 ```bash
 cd /path/to/gleam
