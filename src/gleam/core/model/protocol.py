@@ -53,12 +53,12 @@ Design notes:
    and a rejected candidate quote is repaired by reading a cited
    observation back through read_evidence, never by resubmitting it
    unchanged.
-- The 8th managed tool is ``repology`` (actions ``search``/``project``
+- The 7th managed tool is ``repology`` (actions ``search``/``project``
   against the operator-configured Repology base, default
-  https://repology.org), and the 7th CLI module ``gleam repology``
+  https://repology.org), and the 3rd CLI module ``gleam repology``
   ships the same digests human-driven. Four closed-table keys
   (GLEAM_REPOLOGY_MAX_REQUESTS 6 / GLEAM_REPOLOGY_MIN_INTERVAL 1.1 /
-  GLEAM_REPOLOGY_TIMEOUT 15 / GLEAM_REPOLOGY_BASE, 61 keys total)
+  GLEAM_REPOLOGY_TIMEOUT 15 / GLEAM_REPOLOGY_BASE, 63 keys total)
   follow the BTS budget precedent, and every repology request
   reserves from the investigation's shared HTTP budget. The repology
   client carries a tool-intrinsic robots.txt exemption for the host of
@@ -183,8 +183,11 @@ TOOL_SPECS = [
                        "next_links_offset tell you how to continue.",
         "parameters": {"type": "object",
                        "properties": {
-                           "observation_id": {"type": "string",
-                                              "description": "e.g. obs-0001"},
+                           "observation_id": {
+                               "type": "string",
+                               "description": "the observation id exactly "
+                                              "as a tool result returned it "
+                                              "(64 hex characters)"},
                            "offset": {"type": "integer",
                                       "description": "body text char "
                                                      "offset (>= 0)"},
@@ -196,28 +199,43 @@ TOOL_SPECS = [
     }},
     {"type": "function", "function": {
         "name": "fetch_bug",
-        "description": "Fetch the full public discussion of one Debian "
-                       "BTS bug (all log messages) through the documented "
-                       "public BTS machine interface (Debbugs/SOAP "
-                       "get_bug_log; bounded, read-only; robots facts "
-                       "recorded). source=auto (default) tries SOAP first "
-                       "and falls back to the official mbox view only for "
-                       "eligible failures (transport/parse/challenge) AND "
-                       "only when robots.txt clearly permits it — never on "
-                       "rate-limit/not-found/budget exhaustion, never "
-                       "bypassing robots; source=soap|mbox is explicit "
-                       "with no fallback. Returns per-message metadata "
-                       "(message-id, date, from, subject), bounded body "
-                       "text with preserved message order/boundaries, URLs "
-                       "found in bodies, per-source attempt provenance, "
-                       "and attachment METADATA only (attachments are "
-                       "never separately extracted, written, or executed; "
-                       "encoded data may remain inside the preserved raw "
-                       "artifact; the SOAP attachments array is not "
-                       "extracted). A proof-of-work challenge, if "
-                       "encountered, is reported honestly (solved or "
-                       "explicit failure); errors mean unknown, never "
-                       "'no discussion'.",
+        "description": "Fetch the public discussion of one Debian BTS "
+                       "bug through the documented public BTS machine "
+                       "interface (Debbugs/SOAP get_bug_log; bounded, "
+                       "read-only; robots facts recorded). source=auto "
+                       "(default) tries SOAP first and falls back to "
+                       "the official mbox view only for eligible failures "
+                       "(transport error, timeout, SOAP fault, parse "
+                       "error) AND only when robots.txt clearly permits "
+                       "it — never on rate-limit/not-found/budget "
+                       "exhaustion, never after an unsolved proof-of-work "
+                       "challenge, never bypassing robots; source=soap|mbox "
+                       "is explicit with no fallback. Returns per-message "
+                       "metadata (message-id, date, from, subject), "
+                       "bounded body text in original message order, "
+                       "URLs found in bodies, per-source attempt "
+                       "provenance, and attachment METADATA only "
+                       "(attachments are never separately extracted, "
+                       "written, or executed; encoded data may remain "
+                       "inside the preserved raw artifact; the SOAP "
+                       "attachments array is not extracted). At most "
+                       "the first 40 messages are shown; messages_hidden "
+                       "counts the rest and messages_note says how to "
+                       "read them back through read_evidence. A message "
+                       "addressed to control@bugs.debian.org is a "
+                       "control command batch, not discussion: it "
+                       "carries is_control true plus a control object "
+                       "(command counts, the command line that references "
+                       "the investigated package or this bug, first/last "
+                       "command). A short control message (at most 3 "
+                       "commands) keeps its text behind a [BTS control] "
+                       "marker line; a long one (bulk command batches) "
+                       "has its body replaced by a compact summary that "
+                       "states how many commands it holds and which line "
+                       "references the investigated package or this bug. "
+                       "A proof-of-work challenge, if encountered, is "
+                       "reported honestly (solved or explicit failure); "
+                       "errors mean unknown, never 'no discussion'.",
         "parameters": {"type": "object",
                        "properties": {
                            "bug_id": {"description": "Debian bug number "
