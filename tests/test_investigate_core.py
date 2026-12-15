@@ -1790,6 +1790,76 @@ class ToolRuntimeWebToolsTests(unittest.TestCase):
             "capability-unavailable",
         )
 
+    def test_search_web_zero_result_success_registers_ok(self):
+        # ok must follow the note branch's success condition (failure is
+        # explicit via errors), not the presence of results
+        registered: list[dict[str, Any]] = []
+
+        class _EmptySearchClient:
+            base = "http://127.0.0.1:8888"
+
+            def search(self, query: str) -> SearxngResult:
+                return SearxngResult(
+                    status="ok",
+                    query=query,
+                    final_url=f"{self.base}/search?q={query}",
+                    http_status=200,
+                    results=[],
+                    raw_body=b'{"results":[]}',
+                    rendered_text="no results",
+                )
+
+        ctx = _make_runtime(search_client=_EmptySearchClient())
+        original = ctx.register_evidence
+
+        def recording(**kwargs: Any) -> None:
+            registered.append(kwargs)
+            original(**kwargs)
+
+        ctx.register_evidence = recording  # test seam: capture the kwarg
+        payload = ctx.execute("search_web", {"query": "wizznic"})
+        self.assertNotIn("error", payload)
+        self.assertEqual(payload["results"], [])
+        self.assertEqual(payload["result_count"], 0)
+        self.assertIs(registered[0]["ok"], True)
+        self.assertEqual(registered[0]["kind"], "search")
+
+    def test_search_web_failed_search_registers_not_ok(self):
+        registered: list[dict[str, Any]] = []
+
+        class _FailedSearchClient:
+            base = "http://127.0.0.1:8888"
+
+            def search(self, query: str) -> SearxngResult:
+                return SearxngResult(
+                    status="failed",
+                    query=query,
+                    final_url=f"{self.base}/search?q={query}",
+                    http_status=None,
+                    results=[],
+                    raw_body=b"",
+                    rendered_text="",
+                    errors=[
+                        DiagnosticItem(
+                            code="transport-error",
+                            message="connection refused",
+                            where="searxng",
+                        )
+                    ],
+                )
+
+        ctx = _make_runtime(search_client=_FailedSearchClient())
+        original = ctx.register_evidence
+
+        def recording(**kwargs: Any) -> None:
+            registered.append(kwargs)
+            original(**kwargs)
+
+        ctx.register_evidence = recording
+        payload = ctx.execute("search_web", {"query": "wizznic"})
+        self.assertEqual(payload["error"]["kind"], "transport-error")
+        self.assertIs(registered[0]["ok"], False)
+
     def test_github_absorbs_budget_covers_repo_and_maps_usage_error(self):
         seen_init: list[dict[str, Any]] = []
         sink_lines: list[str] = []

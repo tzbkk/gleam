@@ -586,6 +586,41 @@ class FetchErrorStatus(unittest.TestCase):
         self.assertEqual(summary["counts"]["tool_calls"], 1)
 
 
+class FetchAnchorsNoteTest(unittest.TestCase):
+    """Attribution discloses the anchors dropped by the provenance cap
+    (anchors_note), mirroring the links_note pattern."""
+
+    @staticmethod
+    def _page(anchor_count):
+        hrefs = "".join(
+            f'<a href="https://e.example/{i}">link {i}</a>'
+            for i in range(anchor_count))
+        return (f"<html><body><p>Upstream page</p>{hrefs}</body></html>"
+                ).encode("utf-8")
+
+    def test_page_over_the_cap_discloses_hidden_anchors(self):
+        fetcher = FakeFetcher(self._page(70),
+                              url="https://github.com/yorhel/ncdu",
+                              content_type="text/html")
+        with gate_ctx(fetcher=fetcher) as ctx:
+            payload = ctx.tool_fetch_url(
+                {"url": "https://github.com/yorhel/ncdu"})
+        anchors = payload["attribution"]["anchors"]
+        self.assertEqual(len(anchors), 60)
+        self.assertEqual(payload["attribution"]["anchors_note"],
+                         "10 more anchors not shown")
+
+    def test_small_page_carries_no_anchors_note(self):
+        fetcher = FakeFetcher(self._page(3),
+                              url="https://github.com/yorhel/ncdu",
+                              content_type="text/html")
+        with gate_ctx(fetcher=fetcher) as ctx:
+            payload = ctx.tool_fetch_url(
+                {"url": "https://github.com/yorhel/ncdu"})
+        self.assertEqual(len(payload["attribution"]["anchors"]), 3)
+        self.assertNotIn("anchors_note", payload["attribution"])
+
+
 # ---------------------------------------------------------------------------
 # The repology managed tool
 # ---------------------------------------------------------------------------

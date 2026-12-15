@@ -109,6 +109,11 @@ def tool_fetch_url(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
         link_cap = int(ctx.limits["max_links"])
         links = rich.links
         shown, hidden = links[:link_cap], len(links) - link_cap
+        anchor_entries = [
+            {"text": a["text"], "url": a["url"]}
+            for a in rich.anchors
+            if a["url"]
+        ][:link_cap]
         if is_2xx(result.status):
             for link in shown:
                 ctx.discover_github_repo(link)
@@ -121,11 +126,7 @@ def tool_fetch_url(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
                 "extractor": rich.extractor,
                 "attribution": {
                     "metadata": rich.metadata,
-                    "anchors": [
-                        {"text": a["text"], "url": a["url"]}
-                        for a in rich.anchors
-                        if a["url"]
-                    ][:link_cap],
+                    "anchors": anchor_entries,
                     "mailto": rich.mailtos[: int(ctx.display["mailto_max"])],
                     "copyright_lines": rich.copyright_lines[
                         : int(ctx.display["copyright_max"])
@@ -141,6 +142,11 @@ def tool_fetch_url(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
             payload["extraction_notes"] = rich.notes
         if hidden > 0:
             payload["links_note"] = f"{hidden} more links not shown"
+        anchors_hidden = max(0, rich.anchors_total - len(anchor_entries))
+        if anchors_hidden:
+            payload["attribution"]["anchors_note"] = (
+                f"{anchors_hidden} more anchors not shown"
+            )
     if result.error:
         payload["error"] = result.error
     elif (
@@ -319,7 +325,7 @@ def tool_search_web(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
         requested_url=payload["final_url"],
         final_url=resp.final_url,
         redirects=[],
-        ok=bool(resp.results),
+        ok=not error,
         links=[
             r["url"]
             for r in resp.results
