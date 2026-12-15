@@ -524,6 +524,7 @@ def execute_investigation(
         search_enabled=not cfg.no_search_web, search_client=search_client,
         github_base=github_base, github_policy=github_policy,
         bts_enabled=not cfg.no_bts, bts_policy=bts_policy,
+        bts_control_mode=cfg.bts_control_mode,
         repology_enabled=not cfg.no_repology,
         repology_base=repology_base, repology_policy=repology_policy,
         robots_exempt_hosts=cfg.robots_exempt_hosts, verbose=verbose,

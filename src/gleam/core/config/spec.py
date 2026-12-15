@@ -19,7 +19,7 @@ layers; this module expresses only the first two.
 
 The investigate group lists the investigation policy keys
 (``GLEAM_INVESTIGATE_STORE`` .. ``GLEAM_MIN_QUOTE_CHARS``), so the
-closed table holds 6 + 8 + 10 + 4 + 33 + 1 = 62 keys. Where hard ranges
+closed table holds 6 + 8 + 11 + 4 + 33 + 1 = 63 keys. Where hard ranges
 are frozen (budgets, ``per_page``, model token/timeout caps) they are
 transcribed exactly; where only a default is frozen, the range is the
 minimal safe bound (positive/non-negative) and is documented per key.
@@ -45,6 +45,13 @@ precedent; the API terms require <=1 request/second) —
 entry and the investigate ``repology`` tool; the ``searxng`` entry
 adds no key of its own (its ``--search-base`` reuses
 ``GLEAM_SEARCH_BASE``).
+
+``GLEAM_BTS_CONTROL_MODE`` sits with the BTS keys but is a request
+field that is never handed to ``BtsPolicy``: it selects how messages
+addressed to ``control@bugs.debian.org`` are rendered, as
+``--bts-control-mode`` on BOTH the ``bts`` entry (the human output;
+``--json`` always carries verbatim bodies) and ``investigate`` (the
+``fetch_bug`` tool).
 
 Purity: this module is data plus consistency checks. No I/O, no output,
 no process-environment access, no argv parsing.
@@ -214,6 +221,9 @@ _KEY_TABLE: tuple[KeySpec, ...] = (
             exclusive_minimum=True, maps="bts client policy: PoW CPU seconds"),
     KeySpec("GLEAM_BTS_ROBOTS_MAX_BYTES", "int", default=65536, minimum=1,
             maps="bts client policy: robots.txt read cap"),
+    KeySpec("GLEAM_BTS_CONTROL_MODE", "choice", default="summary",
+            choices=("summary", "full"),
+            maps="bts.bts_control_mode; investigate.bts_control_mode"),
     # Repology policy keys (BTS budget precedent; API terms require
     # <=1 request/second).
     KeySpec("GLEAM_REPOLOGY_MAX_REQUESTS", "int", default=6, minimum=1,
@@ -380,6 +390,10 @@ _BTS_PARAMS: tuple[ParamSpec, ...] = (
               help="Debian BTS bug id"),
     ParamSpec("source", "choice", flag="--source", env_key="GLEAM_BTS_SOURCE",
               help="fetch path: auto, soap, or mbox"),
+    ParamSpec("bts_control_mode", "choice", flag="--bts-control-mode",
+              env_key="GLEAM_BTS_CONTROL_MODE",
+              help="human rendering of messages addressed to "
+                   "control@bugs.debian.org: summary or full"),
     _JSON_PARAM,
     _VERBOSE_PARAM,
     _ENV_FILE_PARAM,
@@ -523,6 +537,10 @@ _INVESTIGATE_PARAMS: tuple[ParamSpec, ...] = (
     ParamSpec("repology_timeout", "float", flag="--repology-timeout",
               env_key="GLEAM_REPOLOGY_TIMEOUT",
               help="repology request timeout seconds"),
+    ParamSpec("bts_control_mode", "choice", flag="--bts-control-mode",
+              env_key="GLEAM_BTS_CONTROL_MODE",
+              help="fetch_bug rendering of messages addressed to "
+                   "control@bugs.debian.org: summary or full"),
     ParamSpec("report_cell_max_chars", "int",
               env_key="GLEAM_REPORT_CELL_MAX_CHARS",
               help="report table cell cap"),

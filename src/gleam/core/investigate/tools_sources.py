@@ -1,5 +1,4 @@
 """Structured Debian and upstream source tools (BTS, UDD, Repology)."""
-# noqa: SIZE_OK — cohesive source-tool module; plan C2.4 specs ~560 LOC (<= 750).
 
 from __future__ import annotations
 
@@ -8,7 +7,12 @@ import json
 from typing import Any
 
 from gleam.core.result import UsageError
-from gleam.core.sources.bts import BTS_SOURCES, validate_bug_id
+from gleam.core.sources.bts import (
+    BTS_SOURCES,
+    CONTROL_INLINE_MAX,
+    control_summary,
+    validate_bug_id,
+)
 from gleam.core.sources.udd import (
     DATASET_NAMES,
     DATASETS,
@@ -33,6 +37,47 @@ __all__ = [
     "udd_candidate_urls",
     "udd_effective_limit",
 ]
+
+
+def _render_bts_message(
+    m: dict[str, Any], *, body_cap: int, summarize_control: bool,
+    bug_id: int, package: str,
+) -> tuple[dict[str, Any], str]:
+    """The displayed message entry and its full rendered text.
+
+    A control message in summary mode is rendered by
+    :func:`control_summary`: a batch of more than
+    ``CONTROL_INLINE_MAX`` commands becomes the compact summary (final
+    text, never cut, ``body_truncated`` False); anything else is cut
+    at ``body_cap`` like every other body.
+    """
+    public = {
+        k: v for k, v in m.items()
+        if k != "body_text" and not k.startswith("_")
+    }
+    text = m["body_text"]
+    control = None
+    if summarize_control and m.get("_is_control"):
+        text, control = control_summary(
+            m["_control"], bug_id=bug_id, package=package,
+            body=m["body_text"])
+    folded = (
+        control is not None
+        and control["command_total"] > CONTROL_INLINE_MAX
+    )
+    cut = not folded and len(text) > body_cap
+    entry = {
+        **public,
+        "body_text": text[:body_cap] + (
+            f" […truncated at {body_cap} chars]" if cut else ""
+        ),
+        "body_truncated": (
+            False if folded else bool(public.get("body_truncated") or cut)
+        ),
+    }
+    if control is not None:
+        entry.update(is_control=True, control=control)
+    return entry, text
 
 
 def udd_effective_limit(
@@ -141,22 +186,20 @@ def tool_fetch_bug(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
         BTS_BODY_CAP_FLOOR,
         min(BTS_BODY_CAP_CEIL, int(ctx.limits["max_body_chars"])),
     )
-    shown = []
-    evidence_urls = [result.bug_page_url]
-    for m in result.messages:
-        text = m["body_text"]
-        cut = len(text) > body_cap
-        entry = {k: v for k, v in m.items() if k != "body_text"}
-        entry["body_text"] = text[:body_cap] + (
-            f" […truncated at {body_cap} chars]" if cut else ""
+    rendered = [
+        _render_bts_message(
+            m, body_cap=body_cap, summarize_control=(
+                getattr(ctx, "bts_control_mode", "summary") == "summary"
+            ),
+            bug_id=bug_id, package=ctx.package,
         )
-        entry["body_truncated"] = bool(m.get("body_truncated") or cut)
-        shown.append(entry)
-        evidence_urls.extend(
-            u for u in m.get("urls", []) if isinstance(u, str)
-        )
-        if len(shown) >= BTS_MSG_CAP:
-            break
+        for m in result.messages
+    ]
+    shown = [entry for entry, _ in rendered[:BTS_MSG_CAP]]
+    evidence_urls = [result.bug_page_url] + [
+        u for entry in shown for u in entry.get("urls", [])
+        if isinstance(u, str)
+    ]
     hidden = result.message_count - len(shown)
     payload = {
         "bug_id": bug_id,
@@ -193,8 +236,10 @@ def tool_fetch_bug(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
         )
     full_text = json.dumps(
         [
-            {k: v for k, v in m.items() if k != "attachments"}
-            for m in result.messages
+            {k: v for k, v in entry.items()
+             if k not in ("attachments", "is_control", "control")}
+            | {"body_text": text}
+            for entry, text in rendered
         ],
         ensure_ascii=False,
         indent=1,
@@ -211,6 +256,10 @@ def tool_fetch_bug(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
         kind="bts",
         extra_urls=evidence_urls,
     )
+    for entry in shown:
+        body = entry.get("body_text")
+        if isinstance(body, str):
+            ctx.expose_segment(obs_id, body)
     return payload
 
 
@@ -504,6 +553,18 @@ def tool_fetch_udd(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
         kind="udd",
         extra_urls=evidence_urls,
     )
+    for entry in payload["datasets_data"].values():
+        columns = entry.get("columns", [])
+        for row in entry.get("rows", []):
+            lines = []
+            for column, value in zip(columns, row):
+                rendered = (
+                    value
+                    if isinstance(value, str)
+                    else json.dumps(value, ensure_ascii=False)
+                )
+                lines.append(f"{column}: {rendered}")
+            ctx.expose_segment(obs_id, "\n".join(lines))
     return payload
 
 

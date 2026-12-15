@@ -90,6 +90,18 @@ Flags, grouped:
                             the working directory; .env key
                             GLEAM_ROBOTS_EXEMPT_FILE)
 
+  BTS rendering:
+    --bts-control-mode MODE  how fetch_bug shows a message addressed to
+                             control@bugs.debian.org (default summary:
+                             a message of up to 3 commands is printed
+                             verbatim under a [BTS control] marker line,
+                             a larger batch becomes a compact command
+                             summary; full: the message body like any
+                             other message; .env key
+                             GLEAM_BTS_CONTROL_MODE). Control
+                             messages count toward the 40 shown either
+                             way.
+
   Tool toggles:
     --no-search-web         disable the search_web tool
     --no-github             disable the github tool

@@ -37,10 +37,13 @@ UDD_RESULT_CHAR_BUDGET = 24000
 
 #: BTS tool display caps: per-message body window is
 #: bounded to [200, 2000] chars around ``max_body_chars`` and at most
-#: 20 messages are shown per call (the rest via read_evidence).
+#: 40 messages are shown per call (control messages count toward this
+#: cap; the rest via read_evidence). How a message addressed to
+#: control@bugs.debian.org is rendered lives with the BTS domain
+#: (``gleam.core.sources.bts.control``), shared with the bts entry.
 BTS_BODY_CAP_FLOOR = 200
 BTS_BODY_CAP_CEIL = 2000
-BTS_MSG_CAP = 20
+BTS_MSG_CAP = 40
 
 INVESTIGATE_SYSTEM_PROMPT = (
     "You are Gleam's investigation agent for a single Debian source "

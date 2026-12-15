@@ -10,7 +10,13 @@ fetch_bug tool):
   the config domain at call time);
 - :func:`validate_bug_id` -- the shared bug-id rules (raises
   ``UsageError``; the entry maps exit 2);
-- :data:`BTS_SOURCES` -- ``("auto", "soap", "mbox")``.
+- :data:`BTS_SOURCES` -- ``("auto", "soap", "mbox")``;
+- :func:`control_summary` and its helpers (:data:`CONTROL_MARKER`,
+  :data:`CONTROL_INLINE_MAX`, :data:`CONTROL_EDGE_CHARS`,
+  :func:`command_tokens`, :func:`affects_packages`,
+  :func:`control_target`) -- the one rendering of messages addressed
+  to ``control@bugs.debian.org`, shared by the bts entry's human
+  output and the investigate ``fetch_bug`` tool.
 
 Semantics: SOAP ``get_bug_log`` is preferred (the documented machine
 interface); the mbox fallback fires ONLY on an eligibility error
@@ -34,6 +40,15 @@ Tests patch ``gleam.core.sources.bts.http.open_connection`` /
 from __future__ import annotations
 
 from .client import BtsClient, BtsResult, WHERE
+from .control import (
+    CONTROL_EDGE_CHARS,
+    CONTROL_INLINE_MAX,
+    CONTROL_MARKER,
+    affects_packages,
+    command_tokens,
+    control_summary,
+    control_target,
+)
 from .policy import (
     AUTO_FALLBACK_ELIGIBLE,
     BTS_ALLOWED_HOSTS,
@@ -58,11 +73,18 @@ __all__ = [
     "BtsClient",
     "BtsPolicy",
     "BtsResult",
+    "CONTROL_EDGE_CHARS",
+    "CONTROL_INLINE_MAX",
+    "CONTROL_MARKER",
     "DEFAULT_BTS_WEB_BASE",
     "WHERE",
+    "affects_packages",
     "bug_page_url",
     "build_mbox_url",
     "build_soap_get_bug_log",
     "build_soap_url",
+    "command_tokens",
+    "control_summary",
+    "control_target",
     "validate_bug_id",
 ]

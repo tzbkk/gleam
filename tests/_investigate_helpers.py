@@ -502,7 +502,8 @@ def assert_no_rows_key(node, path="record"):
 
 
 @contextmanager
-def gate_ctx(search_client=None, fetcher=None):
+def gate_ctx(search_client=None, fetcher=None, *, deps=None,
+             bts_enabled=False, bts_control_mode="summary"):
     """One real InvestigationContext on a temp store (no model, no
     network): the coverage ledger is exercised through the real tool
     methods with source-adapter doubles."""
@@ -527,11 +528,11 @@ def gate_ctx(search_client=None, fetcher=None):
             fetcher=fetcher or FakeFetcher(b"page body"),
             request_cap=10, search_enabled=True,
             search_client=search_client, github_base="https://api.github.com",
-            github_policy=GithubPolicy(), bts_enabled=False,
-            bts_policy=BtsPolicy(),
+            github_policy=GithubPolicy(), bts_enabled=bts_enabled,
+            bts_policy=BtsPolicy(), bts_control_mode=bts_control_mode,
             repology_enabled=False, repology_base=None,
             repology_policy=RepologyPolicy(),
-            robots_exempt_hosts=frozenset())
+            robots_exempt_hosts=frozenset(), deps=deps)
 
 
 def report_citing_search(payload, url="https://github.com/BratishkaErik/ncdu",

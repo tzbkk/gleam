@@ -111,6 +111,7 @@ class InvestigateConfig:
     no_search_web: bool = False
     no_github: bool = False
     no_bts: bool = False
+    bts_control_mode: str = "summary"
     no_udd: bool = False
     no_repology: bool = False
     origin: str | None = None
@@ -166,6 +167,7 @@ class InvestigateConfig:
             no_search_web=bool(config.no_search_web),
             no_github=bool(config.no_github),
             no_bts=bool(config.no_bts),
+            bts_control_mode=config.bts_control_mode,
             no_udd=bool(config.no_udd),
             no_repology=bool(config.no_repology),
             origin=config.origin,
@@ -214,6 +216,7 @@ class ToolRuntime:
         github_policy: GithubPolicy,
         bts_enabled: bool,
         bts_policy: BtsPolicy,
+        bts_control_mode: str = "summary",
         repology_enabled: bool,
         repology_base: str | None,
         repology_policy: RepologyPolicy,
@@ -255,6 +258,7 @@ class ToolRuntime:
         self.github_policy = github_policy
         self.bts_enabled = bts_enabled
         self.bts_policy = bts_policy
+        self.bts_control_mode = bts_control_mode
         self._bts_client: Any = None
         self.repology_enabled = repology_enabled
         self.repology_base = repology_base

@@ -455,6 +455,11 @@ def tool_github(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
         kind="github-api",
         extra_urls=result.evidence_urls,
     )
+    data = payload.get("data")
+    if action == "readme" and isinstance(data, dict):
+        readme_text = data.get("readme_text")
+        if isinstance(readme_text, str):
+            ctx.expose_segment(obs_id, readme_text)
     return payload
 
 

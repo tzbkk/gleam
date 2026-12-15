@@ -642,7 +642,7 @@ class PromptConstantTests(unittest.TestCase):
         self.assertEqual(UDD_RESULT_CHAR_BUDGET, 24000)
         self.assertEqual(BTS_BODY_CAP_FLOOR, 200)
         self.assertEqual(BTS_BODY_CAP_CEIL, 2000)
-        self.assertEqual(BTS_MSG_CAP, 20)
+        self.assertEqual(BTS_MSG_CAP, 40)
 
     def test_bts_body_cap_window_is_ordered(self):
         self.assertLess(BTS_BODY_CAP_FLOOR, BTS_BODY_CAP_CEIL)
@@ -1620,6 +1620,7 @@ class InvestigateConfigAndRuntimeDepsTests(unittest.TestCase):
             no_search_web=False,
             no_github=True,
             no_bts=False,
+            bts_control_mode="full",
             no_udd=False,
             no_repology=True,
             origin="ci/test",
@@ -1630,12 +1631,18 @@ class InvestigateConfigAndRuntimeDepsTests(unittest.TestCase):
         self.assertEqual(cfg.package, "wizznic")
         self.assertEqual(cfg.datasets, ("sources", "bugs"))
         self.assertEqual(cfg.robots_exempt_hosts, frozenset({"example.org"}))
+        self.assertEqual(cfg.bts_control_mode, "full")
         self.assertTrue(cfg.no_github)
         self.assertTrue(cfg.no_repology)
         self.assertEqual(cfg.origin, "ci/test")
         self.assertEqual(cfg.env_file, ".env.custom")
         with self.assertRaises(FrozenInstanceError):
             setattr(cfg, "package", "other")
+
+    def test_runtime_control_mode_defaults_to_summary(self):
+        self.assertEqual(_make_runtime().bts_control_mode, "summary")
+        self.assertEqual(
+            _make_runtime(bts_control_mode="full").bts_control_mode, "full")
 
     def test_tool_dispatch_matches_exact_tool_surface(self):
         self.assertEqual(

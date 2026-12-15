@@ -31,6 +31,7 @@ from gleam.core.config import (
 )
 from gleam.core.config import env as config_env
 from gleam.core.result import UsageError
+from gleam.entries.bts import parser as bts_parser
 from gleam.entries.investigate import build_config
 
 # --- The closed key table, transcribed verbatim, grouped ---
@@ -78,6 +79,7 @@ BTS_POLICY_KEYS = frozenset({
     "GLEAM_BTS_MAX_URLS_PER_MESSAGE",
     "GLEAM_BTS_POW_CPU_SECONDS",
     "GLEAM_BTS_ROBOTS_MAX_BYTES",
+    "GLEAM_BTS_CONTROL_MODE",
 })
 
 INVESTIGATE_KEYS = frozenset({
@@ -319,6 +321,7 @@ class BudgetDefaultsAndRangesTest(unittest.TestCase):
             "GLEAM_BTS_MAX_URLS_PER_MESSAGE": 20,
             "GLEAM_BTS_POW_CPU_SECONDS": 20.0,
             "GLEAM_BTS_ROBOTS_MAX_BYTES": 65536,
+            "GLEAM_BTS_CONTROL_MODE": "summary",
         }
         for key, default in expected.items():
             self.assertEqual(ENV_KEYS[key].default, default, key)
@@ -357,7 +360,8 @@ class ModuleFlagSurfaceTest(unittest.TestCase):
 
     def test_bts_flags(self):
         self.assertEqual(self.flags["bts"], {
-            "--bug-id", "--source", "--json", "--verbose", "--env-file",
+            "--bug-id", "--source", "--bts-control-mode", "--json",
+            "--verbose", "--env-file",
         })
 
     def test_repology_flags(self):
@@ -391,7 +395,7 @@ class ModuleFlagSurfaceTest(unittest.TestCase):
         investigate = self.flags["investigate"]
         for flag in ("--fetch-max-bytes", "--fetch-timeout",
                      "--fetch-max-redirects", "--fetch-min-interval",
-                     "--max-http-requests"):
+                     "--max-http-requests", "--bts-control-mode"):
             self.assertIn(flag, investigate)
         # The unprefixed fetch flag names do not exist; --timeout stays
         # because it is the udd-inherited query deadline, not the fetch
@@ -458,7 +462,10 @@ class SpecReuseAndBoundariesTest(unittest.TestCase):
 
     def test_env_key_reachability_per_module(self):
         self.assertEqual(env_keys_of("udd"), {"GLEAM_UDD_DSN"})
-        self.assertEqual(env_keys_of("bts"), {"GLEAM_BTS_SOURCE"})
+        # bts reaches its fetch-path choice and the control-message
+        # rendering choice it shares with investigate.
+        self.assertEqual(env_keys_of("bts"),
+                         {"GLEAM_BTS_SOURCE", "GLEAM_BTS_CONTROL_MODE"})
         self.assertEqual(env_keys_of("check"), {"GLEAM_CHECK_STORE"})
         self.assertEqual(env_keys_of("searxng"), {"GLEAM_SEARCH_BASE"})
         self.assertEqual(env_keys_of("serve"), set())
@@ -466,12 +473,14 @@ class SpecReuseAndBoundariesTest(unittest.TestCase):
         self.assertEqual(env_keys_of("help"), set())
         self.assertEqual(env_keys_of("version"), set())
         # investigate reaches every shared key plus every investigate
-        # domain key plus the repology domain keys; the policy-only
-        # udd/bts keys are NOT request fields of any module
+        # domain key plus the repology domain keys plus the
+        # control-rendering key it shares with the bts entry; the
+        # policy-only udd/bts keys are NOT request fields of any module
         # (capability-domain consumers use bind_keys).
         self.assertEqual(
             env_keys_of("investigate"),
             SHARED_KEYS | INVESTIGATE_KEYS | REPOLOGY_POLICY_KEYS
+            | {"GLEAM_BTS_CONTROL_MODE"}
         )
 
     def test_fixed_input_contracts_are_params_not_keys(self):
@@ -556,6 +565,89 @@ class CoerceParamValueTest(unittest.TestCase):
             str(caught.exception),
             "flag --source: expected one of (auto, soap, mbox), got 'xml'")
         self.assertEqual(caught.exception.exit_code, 2)
+
+class BtsControlModeTest(unittest.TestCase):
+    """``GLEAM_BTS_CONTROL_MODE``: how messages addressed to
+    control@bugs.debian.org are rendered -- by the ``bts`` entry's
+    human output and by investigate's ``fetch_bug`` tool.
+
+    A two-value choice defaulting to ``summary``, bound on BOTH
+    surfaces as ``--bts-control-mode``; it sits with the BTS keys but
+    is a request field, never a ``BtsPolicy`` value. Hermetic temporary
+    working directory, same as the exemption-file tests, so no
+    repo-root ``.env`` leaks into the resolution.
+    """
+
+    #: Both binding surfaces, each through its own entry parser.
+    SURFACES = (
+        ("bts", bts_parser),
+        ("investigate", build_config),
+    )
+
+    def setUp(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(chdir(tmp))
+        self.dir = Path(tmp)
+
+    def test_key_and_param_shape(self):
+        spec = ENV_KEYS["GLEAM_BTS_CONTROL_MODE"]
+        self.assertEqual(spec.kind, "choice")
+        self.assertEqual(spec.default, "summary")
+        self.assertEqual(spec.choices, ("summary", "full"))
+        for module, _ in self.SURFACES:
+            with self.subTest(module=module):
+                param = next(p for p in MODULE_SPECS[module]
+                             if p.name == "bts_control_mode")
+                self.assertEqual(param.kind, "choice")
+                self.assertEqual(param.flag, "--bts-control-mode")
+                self.assertEqual(param.env_key, "GLEAM_BTS_CONTROL_MODE")
+                self.assertIsNone(param.default)
+
+    def test_default_is_summary(self):
+        for module, parse in self.SURFACES:
+            with self.subTest(module=module):
+                self.assertEqual(parse(argv=[]).bts_control_mode,
+                                 "summary")
+
+    def test_flag_selects_full(self):
+        for module, parse in self.SURFACES:
+            with self.subTest(module=module):
+                config = parse(argv=["--bts-control-mode", "full"])
+                self.assertEqual(config.bts_control_mode, "full")
+
+    def test_env_key_selects_full_and_flag_beats_env(self):
+        (self.dir / ".env").write_text(
+            "GLEAM_BTS_CONTROL_MODE=full\n", encoding="utf-8")
+        for module, parse in self.SURFACES:
+            with self.subTest(module=module):
+                self.assertEqual(parse(argv=[]).bts_control_mode, "full")
+                self.assertEqual(
+                    parse(argv=["--bts-control-mode", "summary"]
+                          ).bts_control_mode,
+                    "summary")
+
+    def test_invalid_choice_is_usage_error_from_flag_and_env(self):
+        for module, parse in self.SURFACES:
+            with self.subTest(module=module, source="flag"):
+                with self.assertRaises(UsageError) as caught:
+                    parse(argv=["--bts-control-mode", "brief"])
+                self.assertEqual(
+                    str(caught.exception),
+                    "flag --bts-control-mode: expected one of "
+                    "(summary, full), got 'brief'")
+                self.assertEqual(caught.exception.exit_code, 2)
+        (self.dir / ".env").write_text(
+            "GLEAM_BTS_CONTROL_MODE=brief\n", encoding="utf-8")
+        for module, parse in self.SURFACES:
+            with self.subTest(module=module, source="env"):
+                with self.assertRaises(UsageError) as caught:
+                    parse(argv=[])
+                self.assertEqual(
+                    str(caught.exception),
+                    "env GLEAM_BTS_CONTROL_MODE: expected one of "
+                    "(summary, full), got 'brief'")
+                self.assertEqual(caught.exception.exit_code, 2)
+
 
 class RobotsExemptFileTest(unittest.TestCase):
     """The operator exemption list file -> frozenset[str].
