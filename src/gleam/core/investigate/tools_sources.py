@@ -22,7 +22,7 @@ from gleam.core.sources.udd import (
 from gleam.core.storage import source_dir_for_label
 from gleam.core.transport import FetchOutcome, HopResult
 
-from .ledger import error_dict
+from .ledger import bounded_evidence_text, error_dict
 from .prompts import (
     BTS_BODY_CAP_CEIL,
     BTS_BODY_CAP_FLOOR,
@@ -599,11 +599,13 @@ def tool_repology(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
     except UsageError as exc:
         return {"error": {"kind": "argument-invalid", "message": str(exc)}}
     error = error_dict(result.errors[0]) if result.errors else None
+    final_url = result.final_url or result.api_url
     fetch_outcome = FetchOutcome(
         ok=(result.status == "ok"),
         status=result.http_status,
-        final_url=result.api_url,
+        final_url=final_url,
         body=result.body,
+        body_truncated=result.body_truncated,
         error=error,
         robots=result.robots,
     )
@@ -655,13 +657,14 @@ def tool_repology(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
             "cross-distro packaging facts (Repology); weaker than "
             "fetched page content for identity claims"
         )
-    full_text = json.dumps(result.digest, ensure_ascii=False, indent=1)[
-        : int(ctx.limits["max_body_chars"]) * 4
-    ]
+    full_text = bounded_evidence_text(
+        json.dumps(result.digest, ensure_ascii=False, indent=1),
+        int(ctx.limits["max_body_chars"]) * 4,
+    )
     ctx.register_evidence(
         obs_id=obs_id,
         requested_url=result.api_url,
-        final_url=result.api_url,
+        final_url=final_url,
         redirects=[],
         ok=(result.status == "ok"),
         links=[],

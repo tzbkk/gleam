@@ -41,6 +41,16 @@ def error_dict(item: DiagnosticItem) -> dict[str, Any]:
     return {"kind": item.code, "message": item.message}
 
 
+def bounded_evidence_text(text: str, cap: int) -> str:
+    """``text`` cut at ``cap`` characters behind an explicit marker, so
+    a reader of the stored evidence can tell a cut from a complete
+    text."""
+
+    if len(text) <= cap:
+        return text
+    return text[:cap] + f"\n[…evidence text truncated at {cap} chars]"
+
+
 def last_response_body(hops: Sequence[Any]) -> bytes:
     """Return the body of the most recent hop that obtained a status."""
 

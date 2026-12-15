@@ -49,8 +49,8 @@ Examples:
 # Dev notes: all capability lives in the core sources; this module only
 # wires it. parser -> bind over the declarative flag surface (policy
 # value ranges validated there); run -> the exactly-one-of mode check,
-# then one client query; Result kind: repology-result (the same digest
-# shape the investigate repology tool returns); render_human/
+# then one client query; Result kind: repology-result (the digest the
+# investigate repology tool returns under its ``digest`` key); render_human/
 # render_json -> text; main -> exit mapping (usage/config errors exit 2
 # with no Result; every other status via the unified mapper). Honest
 # statuses: adapter failure -> failed; 200-with-empty / zero matches ->

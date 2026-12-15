@@ -1914,6 +1914,59 @@ class ToolRuntimeWebToolsTests(unittest.TestCase):
         self.assertEqual(bad["error"]["kind"], "argument-invalid")
         self.assertEqual(ctx.total_requests(), 4)
 
+    def test_github_success_without_evidence_urls_registers_ok_and_facts(self):
+        registered: list[dict[str, Any]] = []
+
+        class _BareGithubClient:
+            def __init__(self, **kwargs: Any) -> None:
+                self.request_count = 1
+
+            def query(
+                self, action: Any, owner: Any, repo: Any, **kwargs: Any
+            ) -> GithubResult:
+                return GithubResult(
+                    status="ok",
+                    action=action,
+                    owner=owner,
+                    repo=repo,
+                    api_url=f"https://api.github.com/repos/{owner}/{repo}",
+                    final_url=f"https://api.github.com/repositories/1",
+                    http_status=200,
+                    view={"issues": ["x" * 100] * 200},
+                    evidence_urls=[],
+                    body=b"[]",
+                    body_truncated=True,
+                    robots={
+                        "result": "allowed", "detail": "robots rules parsed",
+                        "url": "https://api.github.com/robots.txt",
+                        "cached": False,
+                    },
+                    fetched_at="2026-05-03T00:00:00Z",
+                )
+
+        ctx = _make_runtime(
+            deps=RuntimeDeps(github_client_cls=_BareGithubClient))
+        original = ctx.register_evidence
+
+        def recording(**kwargs: Any) -> None:
+            registered.append(kwargs)
+            original(**kwargs)
+
+        ctx.register_evidence = recording  # test seam: capture the kwarg
+        payload = ctx.execute(
+            "github",
+            {"action": "repo", "owner": "NewOrg", "repo": "wizznic-ng"},
+        )
+        self.assertNotIn("error", payload)
+        self.assertIs(registered[0]["ok"], True)
+        self.assertTrue(registered[0]["full_text"].endswith(
+            "[…evidence text truncated at 16000 chars]"))
+        record = ctx.record_for(payload["observation_id"])
+        self.assertEqual(
+            record["final_url"], "https://api.github.com/repositories/1")
+        self.assertIs(record["body_truncated"], True)
+        self.assertEqual(record["robots"]["result"], "allowed")
+
     def test_read_evidence_inspect_state_and_validate_report_draft(self):
         long_text = (
             "A" * 20
@@ -2431,6 +2484,40 @@ class ToolRuntimeSourceToolsTests(unittest.TestCase):
 
         with self.assertRaises(RepologyError):
             ctx.execute("repology", {"action": "project", "slug": "wizznic"})
+
+    def test_repology_records_the_real_final_url_and_marks_cut_evidence(self):
+        class _RedirectedRepologyClient:
+            def __init__(self, **kwargs: Any) -> None:
+                self.budget_check = kwargs["budget_check"]
+                self.fetcher_policy = {"max_bytes": 65536}
+
+            def query(
+                self, action: str, *, query: Any = None, slug: Any = None
+            ) -> RepologyResult:
+                return RepologyResult(
+                    status="ok",
+                    action="project",
+                    slug=slug,
+                    api_url=f"https://repology.org/api/v1/project/{slug}",
+                    final_url=f"https://repology.org/api/v1/project/{slug}/",
+                    http_status=200,
+                    digest={"versions": [{"version": "x" * 100}] * 200},
+                    body=b"{}",
+                    body_truncated=True,
+                    fetched_at="2026-05-06T00:00:00Z",
+                )
+
+        ctx = _make_runtime(
+            deps=RuntimeDeps(repology_client_cls=_RedirectedRepologyClient))
+        payload = ctx.execute("repology", {"action": "project",
+                                           "slug": "wizznic"})
+        obs_id = payload["observation_id"]
+        final = "https://repology.org/api/v1/project/wizznic/"
+        self.assertEqual(ctx.record_for(obs_id)["final_url"], final)
+        self.assertIs(ctx.record_for(obs_id)["body_truncated"], True)
+        self.assertEqual(ctx.evidence[obs_id]["final_url"], final)
+        self.assertTrue(ctx.evidence[obs_id]["full_text"].endswith(
+            "[…evidence text truncated at 16000 chars]"))
 
 
 class ToolRuntimeGapClosureTests(unittest.TestCase):

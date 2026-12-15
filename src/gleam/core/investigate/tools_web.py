@@ -10,7 +10,7 @@ from gleam.core.result import UsageError
 from gleam.core.storage import source_dir_for_label
 from gleam.core.transport import FetchOutcome, extract_text
 
-from .ledger import error_dict
+from .ledger import bounded_evidence_text, error_dict
 from .prompts import SEARCH_ENGINE
 from .validate import collect_dismissals, is_2xx, validate_report
 
@@ -394,7 +394,9 @@ def tool_github(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
         status=result.http_status,
         final_url=result.final_url,
         body=result.body,
+        body_truncated=result.body_truncated,
         error=error,
+        robots=result.robots,
     )
     github_extra: dict[str, Any] = {"action": action}
     if (
@@ -446,15 +448,15 @@ def tool_github(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
         full_text_parts.append(
             json.dumps(result.view, ensure_ascii=False, indent=1)
         )
-    rendered = "\n".join(full_text_parts)[
-        : int(ctx.limits["max_body_chars"]) * 4
-    ]
+    rendered = bounded_evidence_text(
+        "\n".join(full_text_parts), int(ctx.limits["max_body_chars"]) * 4
+    )
     ctx.register_evidence(
         obs_id=obs_id,
         requested_url=result.api_url,
         final_url=result.final_url,
         redirects=[],
-        ok=bool(result.evidence_urls),
+        ok=(result.status == "ok"),
         links=[],
         full_text=rendered,
         exposed_text=json.dumps(payload, ensure_ascii=False),

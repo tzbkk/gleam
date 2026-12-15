@@ -131,7 +131,9 @@ class GithubResult:
     content_sha256: str = ""
     content_bytes: int = 0
     body: bytes = b""
+    body_truncated: bool = False
     note: str = ""
+    robots: dict[str, Any] | None = None
     errors: list[DiagnosticItem] = field(default_factory=list)
     diagnostics: list[DiagnosticItem] = field(default_factory=list)
     warnings: list[DiagnosticItem] = field(default_factory=list)
@@ -252,6 +254,8 @@ class GithubClient:
             content_sha256=outcome.content_sha256 or "",
             content_bytes=outcome.content_bytes or 0,
             body=outcome.body or b"",
+            body_truncated=outcome.body_truncated,
+            robots=outcome.robots,
         )
         if not outcome.ok:
             return self._transport_failure(base, outcome)

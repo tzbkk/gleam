@@ -459,8 +459,8 @@ class RepologyResult:
     ``digest`` carries the computed search/project summary --
     never raw arrays; ``body`` keeps the raw response bytes for
     observation archival by the managed entry; ``to_data()`` returns
-    exactly the digest (the CLI Result data and the model tool payload
-    carry the same shape).
+    exactly the digest (the CLI Result data; the model tool payload
+    carries the same digest under its ``digest`` key).
     """
 
     status: str
@@ -474,6 +474,7 @@ class RepologyResult:
     content_sha256: str = ""
     content_bytes: int = 0
     body: bytes = b""
+    body_truncated: bool = False
     note: str = ""
     robots: dict[str, Any] | None = None
     errors: list[DiagnosticItem] = field(default_factory=list)
@@ -607,6 +608,7 @@ class RepologyClient:
             content_sha256=outcome.content_sha256 or "",
             content_bytes=outcome.content_bytes or 0,
             body=outcome.body or b"",
+            body_truncated=outcome.body_truncated,
             # the transport's per-fetch robots verdict rides the typed
             # result so the managed caller's observation record shows
             # the exempt path (disclosure requirement)
