@@ -2205,6 +2205,164 @@ class ToolRuntimeSourceToolsTests(unittest.TestCase):
         self.assertEqual(len(store.source_docs), 1)
         self.assertEqual(store.source_docs[0][0], "fetch_udd")
 
+    def test_fetch_udd_stores_uncapped_rows_behind_the_display_cap(self):
+        store = _MemoryStore()
+        homepage = "https://example.org/" + "p" * 450
+
+        class _FakeUddClient:
+            def __init__(self, *, dsn: str, policy: Any, verbose: Any) -> None:
+                pass
+
+            def query(
+                self,
+                datasets: list[str],
+                *,
+                source: str,
+                release: str | None,
+                limit: int,
+            ) -> UddResult:
+                return UddResult(
+                    status="ok",
+                    source=source,
+                    release=release,
+                    datasets=tuple(datasets),
+                    rows=[{"source": source, "homepage": homepage}],
+                    provenance=["udd:sources#row=1"],
+                    row_count=1,
+                    dataset_info={
+                        "sources": {
+                            "row_count": 1,
+                            "limit": limit,
+                            "more_available": False,
+                            "hidden_row_count": 0,
+                        }
+                    },
+                    fetched_at="2026-05-05T00:00:00Z",
+                    dsn_display="postgresql://udd-mirror.debian.net/udd",
+                )
+
+        ctx = _make_runtime(
+            store=store,
+            udd_dataset_scope=("sources",),
+            udd_limit=5,
+            deps=RuntimeDeps(udd_client_cls=_FakeUddClient),
+        )
+        fetched = ctx.execute(
+            "fetch_udd", {"action": "fetch", "datasets": ["sources"]}
+        )
+        shown = fetched["datasets_data"]["sources"]
+        column = shown["columns"].index("homepage")
+        self.assertEqual(
+            shown["rows"][0][column],
+            homepage[:200] + " […field truncated at 200 chars; "
+            "full value in the raw response]")
+        # the stored document is the "raw response" the marker promises
+        stored = store.source_docs[0][1]["extra"]["datasets"]["sources"]
+        self.assertEqual(stored["rows"][0][column], homepage)
+
+    def test_fetch_udd_success_without_candidate_urls_registers_ok(self):
+        registered: list[dict[str, Any]] = []
+
+        class _PlainUddClient:
+            def __init__(self, *, dsn: str, policy: Any, verbose: Any) -> None:
+                pass
+
+            def query(
+                self,
+                datasets: list[str],
+                *,
+                source: str,
+                release: str | None,
+                limit: int,
+            ) -> UddResult:
+                return UddResult(
+                    status="ok",
+                    source=source,
+                    release=release,
+                    datasets=tuple(datasets),
+                    rows=[{"source": source, "version": "1.0-1"}],
+                    provenance=["udd:sources#row=1"],
+                    row_count=1,
+                    fetched_at="2026-05-05T00:00:00Z",
+                    dsn_display="postgresql://udd-mirror.debian.net/udd",
+                )
+
+        ctx = _make_runtime(
+            udd_dataset_scope=("sources",),
+            udd_limit=5,
+            deps=RuntimeDeps(udd_client_cls=_PlainUddClient),
+        )
+        original = ctx.register_evidence
+
+        def recording(**kwargs: Any) -> None:
+            registered.append(kwargs)
+            original(**kwargs)
+
+        ctx.register_evidence = recording  # test seam: capture the kwarg
+        payload = ctx.execute(
+            "fetch_udd", {"action": "fetch", "datasets": ["sources"]}
+        )
+        self.assertNotIn("error", payload)
+        self.assertEqual(registered[0]["extra_urls"], [])
+        # ok follows the query status, not the presence of URL-bearing rows
+        self.assertIs(registered[0]["ok"], True)
+
+    def test_fetch_udd_failure_marks_every_dataset_and_registers_not_ok(self):
+        registered: list[dict[str, Any]] = []
+
+        class _FailedUddClient:
+            def __init__(self, *, dsn: str, policy: Any, verbose: Any) -> None:
+                pass
+
+            def query(
+                self,
+                datasets: list[str],
+                *,
+                source: str,
+                release: str | None,
+                limit: int,
+            ) -> UddResult:
+                return UddResult(
+                    status="failed",
+                    source=source,
+                    release=release,
+                    datasets=tuple(datasets),
+                    errors=[
+                        DiagnosticItem(
+                            code="udd-connection-error",
+                            message="connection refused",
+                            where="udd",
+                        )
+                    ],
+                    fetched_at="2026-05-05T00:00:00Z",
+                    dsn_display="postgresql://udd-mirror.debian.net/udd",
+                )
+
+        store = _MemoryStore()
+        ctx = _make_runtime(
+            store=store,
+            udd_dataset_scope=("sources",),
+            udd_limit=5,
+            deps=RuntimeDeps(udd_client_cls=_FailedUddClient),
+        )
+        original = ctx.register_evidence
+
+        def recording(**kwargs: Any) -> None:
+            registered.append(kwargs)
+            original(**kwargs)
+
+        ctx.register_evidence = recording  # test seam: capture the kwarg
+        fetched = ctx.execute(
+            "fetch_udd", {"action": "fetch", "datasets": ["sources"]}
+        )
+        self.assertIn("error", fetched)
+        # a failed fetch never claims a healthy dataset entry
+        self.assertEqual(fetched["datasets_data"]["sources"]["status"],
+                         "failed")
+        self.assertEqual(fetched["datasets_data"]["sources"]["rows"], [])
+        self.assertIs(registered[0]["ok"], False)
+        self.assertEqual(store.source_docs, [])
+
     def test_repology_lazy_client_budget_and_result_summaries(self):
         store = _MemoryStore()
         seen_init: list[dict[str, Any]] = []

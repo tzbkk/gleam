@@ -371,6 +371,7 @@ def tool_fetch_udd(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
     error = error_dict(result.errors[0]) if result.errors else None
     field_cap = int(ctx.display["field_char_cap"])
     datasets_data: dict[str, dict[str, Any]] = {}
+    document_rows: dict[str, list[list[Any]]] = {}
     for name in result.datasets:
         columns = list(DATASETS[name]["columns"])
         pair = [
@@ -379,6 +380,7 @@ def tool_fetch_udd(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
             if prov.startswith(f"udd:{name}#")
         ]
         rows: list[list[Any]] = []
+        full_rows: list[list[Any]] = []
         provenance: list[str] = []
         for row, prov in pair:
             out_row = []
@@ -392,10 +394,11 @@ def tool_fetch_udd(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
                     )
                 out_row.append(value)
             rows.append(out_row)
+            full_rows.append([row.get(col, "") for col in columns])
             provenance.append(prov)
         info = result.dataset_info.get(name, {})
         entry = {
-            "status": "ok",
+            "status": result.status,
             "columns": columns,
             "rows": rows,
             "provenance": provenance,
@@ -405,13 +408,14 @@ def tool_fetch_udd(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
             "hidden_row_count": info.get("hidden_row_count", 0),
         }
         datasets_data[name] = entry
+        document_rows[name] = full_rows
     stored = None
     record_extra = None
     if ok:
         document_datasets = {
             name: {
                 "columns": entry["columns"],
-                "rows": entry["rows"],
+                "rows": document_rows[name],
                 "provenance": entry["provenance"],
                 "truncated": bool(entry["more_available"]),
             }
@@ -546,7 +550,7 @@ def tool_fetch_udd(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
         requested_url=result.dsn_display,
         final_url=result.dsn_display,
         redirects=[],
-        ok=bool(evidence_urls),
+        ok=ok,
         links=[],
         full_text=full_text,
         exposed_text=json.dumps(payload, ensure_ascii=False),
