@@ -9,11 +9,11 @@ from __future__ import annotations
 
 import json
 import re
+import string
 import urllib.parse
+import unicodedata
 from dataclasses import dataclass
 from typing import Any, Protocol
-
-from verbatimeter import check as verbatim_check
 
 __all__ = [
     "CANDIDATE_KEYS",
@@ -63,23 +63,45 @@ class Candidate:
     fetch: bool = True  # only web candidates are fetched by default
 
 
+def _word_tokens(text: str) -> list[str]:
+    """Quote-gate word tokens: Unicode NFC, punctuation of every kind
+    stripped (ASCII punctuation and each category-P character), case
+    folded, then split on whitespace."""
+    bare = "".join(
+        ch for ch in unicodedata.normalize("NFC", text)
+        if ch not in string.punctuation
+        and not unicodedata.category(ch).startswith("P"))
+    return bare.casefold().split()
+
+
 def quote_verbatim(quote: str, exposed: str) -> bool:
-    """Word-for-word check via verbatimeter (tolerates case, punctuation
-    and markup differences; rejects substituted words). Quotes below the
-    library's 3-word floor (URLs, identifiers) need exact containment."""
+    """Verbatim-quote gate: the quote must occur in the exposed text
+    word for word and in order, as one contiguous passage.
+
+    Raw spellings are compared first with whitespace collapsed (this
+    passes URLs, identifiers and CJK substrings exactly). Failing
+    that, both sides are reduced to word tokens (NFC, all punctuation
+    stripped, case folded) and the quote's token sequence must appear
+    as one contiguous run of the exposed text's tokens: case,
+    punctuation, whitespace and markdown-markup differences
+    (``**bold**``, ``\\~``) are tolerated, while a substituted,
+    inserted or omitted word, a passage stitched from two places, and
+    a quote cut off in the middle of a source word are rejected. An
+    empty or punctuation-only quote never passes."""
     needle = " ".join(quote.split())
-    source = " ".join((exposed or "").split())
-    if needle and needle in source:
+    source_text = exposed or ""
+    if needle and needle in " ".join(source_text.split()):
         return True
-    clean_words = re.findall(r"[\w]+", quote, flags=re.UNICODE)
-    if len(clean_words) >= 3:
-        result = verbatim_check(quote, exposed, ngram=3)
-        return result.differing_tokens == 0 and result.rouge_l == 1.0
-    if not needle:
+    quote_tokens = _word_tokens(quote)
+    if not quote_tokens:
         return False
-    clean_source = " ".join(re.findall(r"[\w]+", source,
-                                        flags=re.UNICODE))
-    return bool(clean_words) and " ".join(clean_words) in clean_source
+    source_tokens = _word_tokens(source_text)
+    first, n = quote_tokens[0], len(quote_tokens)
+    for start in range(len(source_tokens) - n + 1):
+        if source_tokens[start] == first \
+                and source_tokens[start:start + n] == quote_tokens:
+            return True
+    return False
 
 
 def norm_url(url: str) -> str:

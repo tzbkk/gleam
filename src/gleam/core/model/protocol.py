@@ -71,16 +71,18 @@ Design notes:
   stays governed by the operator file. Two fetcher configurations
   coexist by design; each fetch's audit record discloses its own
   effective robots_exempt list.
-- Quote verification delegates to the verbatimeter library (MIT;
-  deterministic, offline, bundled vocabulary) instead of ad-hoc string
-  normalization: a quote passes when every word appears in the cited
-  observation's exposed text, tolerating case, punctuation and markup
-  formatting (a substituted, paraphrased or never-returned quote
-  fails). Quotes below the library's 3-word floor (URLs, identifiers)
-  fall back to exact containment. GitHub README bodies are rendered to
-  plain text at ingestion (markdown-it-py) so the model quotes prose,
-  not markup. The ``finish_investigation`` quote description and
-  system-prompt rubric rule (3) state the tolerance.
+- Quote verification is a stdlib token-contiguity check (offline,
+  deterministic): raw spellings are compared first with whitespace
+  collapsed; failing that, both sides are reduced to word tokens
+  (Unicode NFC, punctuation stripped, case folded) and the quote must
+  occur as ONE CONTIGUOUS run of the exposed text's tokens -- so a
+  substituted, inserted or omitted word, a passage stitched from two
+  places, or a quote cut off in the middle of a source word fails,
+  while case, punctuation, whitespace and markup formatting
+  differences pass. GitHub README bodies are still rendered to plain
+  text at ingestion (markdown-it-py) so the model quotes prose, not
+  markup. The ``finish_investigation`` quote description and
+  system-prompt rubric rule (3) still state the tolerance.
  - A discovered GitHub link the model judges wrong (a topic or user
    page, an unrelated project) may be declared in the report's
    optional ``dismissed_links`` array with a required reason instead
