@@ -100,9 +100,12 @@ def _utc_now() -> str:
 
 @dataclass(frozen=True)
 class SearxngPolicy:
-    """Numeric bounds for one client. Live values come from the config
-    domain at call time (``GLEAM_SEARCH_TIMEOUT``-style keys); these
-    dataclass defaults exist only for standalone testing."""
+    """Numeric bounds for one client. Live values come from the
+    caller's configuration at construction time (the investigate
+    ``--search-timeout`` setting supplies the timeout and the
+    ``GLEAM_SEARCH_RESPONSE_MAX_BYTES`` closed-table key supplies
+    ``max_bytes``); these dataclass defaults exist only for standalone
+    testing."""
 
     timeout_s: float = SEARCH_TIMEOUT_S
     max_bytes: int = SEARCH_MAX_BYTES

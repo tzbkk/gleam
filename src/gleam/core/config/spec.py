@@ -3,7 +3,7 @@
 Three layers are expressed here:
 
 - the CLI flag surfaces of ``udd`` / ``bts`` / ``repology`` / ``check`` /
-  ``investigate`` / ``searxng`` / ``help`` / ``version``;
+  ``investigate`` / ``searxng`` / ``serve`` / ``help`` / ``version``;
 - the closed table of ``GLEAM_*`` ``.env`` keys. The table below is a
   verbatim transcription of the frozen contract; keys must never be
   generated from field names, and no key outside the table may exist.
@@ -192,7 +192,8 @@ _KEY_TABLE: tuple[KeySpec, ...] = (
     KeySpec("GLEAM_UDD_MAX_QUERIES", "int", default=10, minimum=1,
             maps="udd client policy: statements per fetch"),
     KeySpec("GLEAM_UDD_FIELD_CHAR_CAP", "int", default=600, minimum=1,
-            maps="udd client policy: per-field display cap"),
+            maps="investigate display policy: fetch_udd per-field "
+                 "display cap"),
     KeySpec("GLEAM_UDD_MAX_DATASETS", "int", default=6, minimum=1,
             maps="udd client policy: datasets per query"),
     KeySpec("GLEAM_UDD_MAX_ROWS", "int", default=120, minimum=1,
