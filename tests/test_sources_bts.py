@@ -4,7 +4,8 @@ connections, fully offline (module-boundary patches).
 Coverage: strict bug-id validation (UsageError), fixed hosts/paths and
 application-built URLs/envelopes, mbox/SOAP parsing (multiparts,
 charsets, quoted-printable/base64, attachments as metadata only),
-challenge detection and bounded solving, cookie hygiene, the robots
+private control-message metadata, challenge detection and bounded
+solving, cookie hygiene, the robots
 gate, honest grading of budget/throttle/redirect/429/404/soap-fault,
 and the full auto fallback matrix ({SOAP outcome} x {robots verdict}
 -> fallback decision) with the frozen eligibility set.
@@ -16,6 +17,7 @@ import http.client
 import json
 import quopri
 import time
+import unicodedata
 import unittest
 import urllib.parse
 from unittest import mock
@@ -47,6 +49,7 @@ from gleam.core.sources.bts.http import (
 from gleam.core.sources.bts.messages import (
     parse_mbox_messages,
     parse_soap_bug_log,
+    structure_message,
 )
 from gleam.core.transport import FetchError
 from tests._fakes import FakeClock, FakeConnection, FakeResponse
@@ -310,6 +313,215 @@ class MboxParseTest(unittest.TestCase):
             parse_mbox_messages(raw, source_url="u", policy=self.policy())
         self.assertEqual(ctx.exception.kind, "parse-error")
         self.assertIn("RecursionError", ctx.exception.message)
+
+
+# ---- offline: private control-message metadata ----
+
+def rfc822(to: str, body: str, *, subject: str = "Re: bug") -> bytes:
+    """Minimal plain-text message for ``structure_message``. Every
+    message carries a control-looking ``Received:`` line so no test can
+    pass through it by accident."""
+
+    return (
+        "Received: (at control) by bugs.debian.org; 2 Nov 2026\n"
+        "From: Sender <sender@example.org>\n"
+        "Message-ID: <msg@example.org>\n"
+        "Date: Mon, 2 Nov 2026 10:00:00 +0000\n"
+        f"To: {to}\n"
+        f"Subject: {subject}\n"
+        "Content-Type: text/plain; charset=utf-8\n"
+        "\n" + body).encode("utf-8")
+
+
+class ControlMessageTest(unittest.TestCase):
+    """The ``To`` address is the ONLY control identifier; commands are
+    parsed from the full decoded body, before the public cap."""
+
+    POLICY = {"max_messages": 200, "max_msg_body_chars": 20000,
+              "max_urls_per_message": 20}
+    PRIVATE_KEYS = {"_is_control", "_control"}
+
+    def structure(self, raw: bytes) -> dict:
+        return structure_message(raw, index=0, offset=0, source_url="u",
+                                 policy=self.POLICY)
+
+    def test_control_to_header_sets_private_metadata(self):
+        body = ("retitle 1000000 New upstream home\n"
+                "severity 1000000 normal\n"
+                "# a comment naming close 1000000\n"
+                "tags 1000000 + upstream\n"
+                "TAGS 1000000 - wontfix\n"
+                "thanks\n")
+        msg = self.structure(rfc822("control@bugs.debian.org", body))
+        self.assertIs(msg["_is_control"], True)
+        self.assertEqual(msg["_control"], {
+            "body_chars": len(body),
+            "command_counts": {"retitle": 1, "severity": 1, "tags": 2},
+            "command_total": 4,
+            "commands": [
+                "retitle 1000000 New upstream home",
+                "severity 1000000 normal",
+                "tags 1000000 + upstream",
+                "TAGS 1000000 - wontfix"],
+            "first": "retitle 1000000 New upstream home",
+            "last": "TAGS 1000000 - wontfix",
+        })
+        self.assertEqual(msg["body_text"], body)
+        self.assertEqual(msg["body_chars"], len(body))
+        self.assertFalse(msg["body_truncated"])
+
+    def test_control_display_name_and_case_insensitive_address(self):
+        body = "Affects 1000000 src:wizznic\n"
+        for to in ("Control <control@bugs.debian.org>",
+                   "Debian Bug Control <CONTROL@BUGS.DEBIAN.ORG>",
+                   "1234@bugs.debian.org, control@bugs.debian.org"):
+            with self.subTest(to=to):
+                msg = self.structure(rfc822(to, body))
+                self.assertIs(msg["_is_control"], True)
+                self.assertEqual(msg["_control"]["command_counts"],
+                                 {"affects": 1})
+                self.assertEqual(msg["_control"]["commands"],
+                                 ["Affects 1000000 src:wizznic"])
+
+    def test_body_alone_never_marks_control(self):
+        body = "retitle 1234 New title\nclose 1234\nthanks\n"
+        for to in ("1234@bugs.debian.org", "submit@bugs.debian.org",
+                   "control@bugs.debian.org.evil.example", ""):
+            with self.subTest(to=to):
+                msg = self.structure(rfc822(
+                    to, body, subject="Processing: retitle 1234"))
+                self.assertIs(msg["_is_control"], False)
+                self.assertNotIn("_control", msg)
+
+    def test_commands_parsed_from_full_body_beyond_cap(self):
+        filler = ("x" * 79 + "\n") * 300
+        self.assertGreater(len(filler), 20000)
+        target = "affects 1000000 src:wizznic"
+        body = "retitle 1000000 old\n" + filler + target + "\n"
+        msg = self.structure(rfc822("control@bugs.debian.org", body))
+        self.assertTrue(msg["body_truncated"])
+        self.assertNotIn("affects", msg["body_text"])
+        self.assertIn("[...body truncated at 20000 chars]", msg["body_text"])
+        self.assertEqual(msg["_control"], {
+            "body_chars": len(body),
+            "command_counts": {"retitle": 1, "affects": 1},
+            "command_total": 2,
+            "commands": ["retitle 1000000 old", target],
+            "first": "retitle 1000000 old",
+            "last": target,
+        })
+
+    def test_every_message_carries_the_flag(self):
+        msgs, _ = parse_mbox_messages(
+            MBOX_FIXTURE, source_url="u", policy=self.POLICY)
+        self.assertEqual([m["_is_control"] for m in msgs],
+                         [False, False, False])
+        self.assertTrue(all("_control" not in m for m in msgs))
+
+
+class FlattenedBase64BodyTest(unittest.TestCase):
+    """A SOAP body whose header declares ``multipart/alternative`` but
+    whose flattened text carries only the base64 payload (no boundary,
+    no part headers) takes the fallback branch; it must be decoded to
+    text exactly like ``_part_text`` decodes a single part."""
+
+    POLICY = {"max_messages": 200, "max_msg_body_chars": 20000,
+              "max_urls_per_message": 20}
+    HEADER = (
+        "Received: (at 561919) by bugs.debian.org; 20 Mar 2020 05:58:45 +0000\n"
+        "From: Sender <sender@example.org>\n"
+        "Message-ID: <flat@example.org>\n"
+        "Date: Fri, 20 Mar 2020 07:58:28 +0200\n"
+        "Subject: flat\n"
+        "To: undisclosed-recipients:;\n"
+        "Content-Type: multipart/alternative; "
+        'boundary="00000000000038afaf05a142fa04"\n'
+    )
+
+    def parse(self, body: str) -> dict:
+        envelope = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/'
+            'envelope/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
+            'xmlns:xsd="http://www.w3.org/2001/XMLSchema" '
+            'xmlns:soapenc="http://schemas.xmlsoap.org/soap/encoding/">'
+            '<soap:Body><get_bug_logResponse xmlns="urn:Debbugs/SOAP">'
+            '<soapenc:Array xmlns:soapenc="http://schemas.xmlsoap.org/soap/'
+            'encoding/" soapenc:arrayType="xsd:anyType[1]">'
+            + soap_item(self.HEADER, body, 93)
+            + "</soapenc:Array></get_bug_logResponse></soap:Body>"
+            "</soap:Envelope>")
+        messages, _ = parse_soap_bug_log(
+            envelope.encode("utf-8"), source_url="u", policy=self.POLICY)
+        return messages[0]
+
+    def test_base64_payload_is_decoded_to_text(self):
+        text = "你好，\r\n\r\n可以用英語交流嗎？" * 4
+        encoded = base64.b64encode(text.encode("utf-8")).decode("ascii")
+        msg = self.parse(encoded)
+        self.assertIn("StartBoundaryNotFoundDefect", msg["parse_defects"])
+        self.assertEqual(msg["body_text"], text)
+        self.assertEqual(msg["body_chars"], len(text))
+        self.assertFalse(msg["body_truncated"])
+
+    def test_prose_payload_is_unchanged(self):
+        body = "just some flattened prose\nwith two lines\n"
+        self.assertEqual(self.parse(body)["body_text"], body)
+
+    def test_command_batch_that_merely_looks_base64_stays_verbatim(self):
+        body = ("reassign 264062 libcdaudio\nseverity 264062 wishlist\n"
+                "merge 264062 24373\n\nthanks")
+        compact = "".join(body.split())
+        raw = base64.b64decode(compact, validate=True)
+        self.assertTrue(any(unicodedata.category(ch) == "Cc"
+                            for ch in raw.decode("latin-1")))
+        self.assertEqual(self.parse(body)["body_text"], body)
+
+
+class HtmlPartTest(unittest.TestCase):
+    """text/plain outranks text/html whatever the part order, and an
+    html-only body is disclosed as truncated exactly like a plain one."""
+
+    POLICY = {"max_messages": 200, "max_msg_body_chars": 20000,
+              "max_urls_per_message": 20}
+    HEADERS = (
+        "From: Sender <sender@example.org>\n"
+        "Message-ID: <mixed@example.org>\n"
+        "Date: Mon, 2 Nov 2026 10:00:00 +0000\n"
+        "Subject: mixed\n"
+    )
+
+    def structure(self, content_type: str, body: str) -> dict:
+        raw = (self.HEADERS + f"Content-Type: {content_type}\n\n"
+               + body).encode("utf-8")
+        return structure_message(raw, index=0, offset=-1, source_url="u",
+                                 policy=self.POLICY)
+
+    def test_long_html_only_body_is_disclosed_as_truncated(self):
+        html = "<html><body><p>" + "word " * 6000 + "</p></body></html>"
+        msg = self.structure("text/html; charset=utf-8", html)
+        self.assertTrue(msg["html_only"])
+        self.assertTrue(msg["body_truncated"])
+        self.assertEqual(msg["body_chars"], len(html))
+        self.assertTrue(msg["body_text"].endswith(
+            "[...body truncated at 20000 chars]"))
+
+    def test_plain_part_wins_over_html_whatever_the_order(self):
+        plain = ("--X\nContent-Type: text/plain; charset=utf-8\n\n"
+                 "plain version https://plain.example.org/b\n")
+        html = ("--X\nContent-Type: text/html; charset=utf-8\n\n"
+                "<p>html version https://html.example.org/a</p>\n")
+        for order, parts in (("plain-first", plain + html),
+                             ("html-first", html + plain)):
+            with self.subTest(order=order):
+                msg = self.structure(
+                    'multipart/alternative; boundary="X"', parts + "--X--\n")
+                self.assertFalse(msg["html_only"])
+                self.assertIn("plain version", msg["body_text"])
+                self.assertNotIn("html version", msg["body_text"])
+                self.assertIn("https://plain.example.org/b", msg["urls"])
+                self.assertNotIn("https://html.example.org/a", msg["urls"])
+                self.assertEqual(msg["charsets"], ["utf-8"])
 
 
 class SoapParseTest(unittest.TestCase):
@@ -1584,6 +1796,49 @@ class ResultContractTest(unittest.TestCase):
         self.assertEqual(len(r.to_data()["provenance"]), 2)
         # raw bytes never leak into the public schema
         self.assertNotIn("body_bytes", r.to_data())
+
+    def test_to_data_strips_private_control_metadata(self):
+        control_header = (
+            "Received: (at control) by bugs.debian.org; 2 Nov 2026\n"
+            "From: Sender <sender@example.org>\n"
+            "Message-ID: <ctl@example.org>\n"
+            "Date: Mon, 2 Nov 2026 10:00:00 +0000\n"
+            "To: control@bugs.debian.org\n"
+            "Subject: Processing control commands\n"
+            "Content-Type: text/plain; charset=utf-8\n")
+        plain_header = control_header.replace(
+            "control@bugs.debian.org", "1234@bugs.debian.org").replace(
+            "<ctl@example.org>", "<plain@example.org>")
+        envelope = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/'
+            'envelope/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
+            'xmlns:xsd="http://www.w3.org/2001/XMLSchema" '
+            'xmlns:soapenc="http://schemas.xmlsoap.org/soap/encoding/">'
+            '<soap:Body><get_bug_logResponse xmlns="urn:Debbugs/SOAP">'
+            '<soapenc:Array xmlns:soapenc="http://schemas.xmlsoap.org/soap/'
+            'encoding/" soapenc:arrayType="xsd:anyType[2]">'
+            + soap_item(control_header, "retitle 1000000 new\n", 1)
+            + soap_item(plain_header,
+                        "agreeing here\nretitle 1000000 x\n", 2)
+            + "</soapenc:Array></get_bug_logResponse></soap:Body>"
+            "</soap:Envelope>")
+        patch_transport(self, bts_route(soap_body=envelope.encode()))
+        r = BtsClient(policy=fast_policy()).fetch(1000000)
+        self.assertEqual(r.status, "ok")
+        control, plain = r.messages
+        self.assertIs(control["_is_control"], True)
+        self.assertEqual(control["_control"]["commands"],
+                         ["retitle 1000000 new"])
+        self.assertIs(plain["_is_control"], False)
+        self.assertNotIn("_control", plain)
+        # exactly the private keys disappear; every public key survives
+        for shown, private in zip(r.to_data()["messages"], r.messages):
+            self.assertEqual(set(shown),
+                             set(private) - {"_is_control", "_control"})
+            self.assertEqual(shown["body_text"], private["body_text"])
+        # the private records on the result are left intact
+        self.assertIn("_control", r.messages[0])
 
     def test_message_cap_truncation_maps_more_available(self):
         def route(host, path, headers):

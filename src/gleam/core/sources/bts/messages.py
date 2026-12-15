@@ -12,6 +12,13 @@ Body text gets charset decoding and transfer-encoding decoding only.
 The SOAP ``attachments`` array inside ``get_bug_log`` items is NOT
 parsed (no documented structure; speculative parsing is refused) --
 its presence is disclosed in the parse meta notes instead.
+
+Control messages -- identified ONLY by a ``To`` header carrying
+``control@bugs.debian.org`` -- additionally carry PRIVATE metadata
+(``_is_control`` / ``_control``) parsed from the full decoded body
+before truncation. It rides on the structured record for managed
+callers; ``BtsResult.to_data()`` strips every ``_``-prefixed key so
+the public message shape is unchanged.
 """
 
 from __future__ import annotations
@@ -25,6 +32,7 @@ import email.policy
 import email.utils
 import hashlib
 import re
+import unicodedata
 import xml.etree.ElementTree as ET
 
 from .errors import BtsError
@@ -43,6 +51,19 @@ _MBOX_FROM_RE = re.compile(
     rb"[ 0-9]\d \d{2}:\d{2}:\d{2} \d{4}", re.M)
 
 _URL_RE = re.compile(r"https?://[^\s<>\"')\]]+", re.I)
+
+#: The one address that marks a debbugs control message.
+_CONTROL_ADDRESS = "control@bugs.debian.org"
+
+#: debbugs control commands, recognized (case-insensitively) as the
+#: first word of a stripped body line. ``thanks``/``stop`` end the
+#: command section and ``#`` lines are comments -- none is a command.
+_CONTROL_COMMANDS = frozenset({
+    "affects", "tags", "found", "fixed", "notfound", "archive",
+    "unarchive", "block", "unblock", "retitle", "reassign", "severity",
+    "owner", "submitter", "package", "forcemerge", "merge", "close",
+    "reopen", "clone", "noowner", "notforwarded", "forwarded",
+})
 
 
 def split_mbox(data: bytes) -> tuple[list[tuple[int, int]], bool]:
@@ -96,8 +117,22 @@ def _looks_like_base64_body(text: str) -> bool:
     return bool(re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", compact))
 
 
+_MAIL_WHITESPACE = frozenset("\t\n\r\f\x0b")
+
+
+def _without_control_chars(text: str) -> bool:
+    return all(
+        ch in _MAIL_WHITESPACE or unicodedata.category(ch) != "Cc"
+        for ch in text
+    )
+
+
 def _base64_body_text(text: str) -> str | None:
-    """Decode an entirely-base64 body to text, or ``None``."""
+    """Decode an entirely-base64 body to text, or ``None``.
+
+    A command batch is letters and digits once its whitespace is
+    dropped, so prose can pass the base64 sniff and still "decode";
+    the result is bytes carrying control characters and is refused."""
     if not _looks_like_base64_body(text):
         return None
     compact = "".join(text.split())
@@ -111,7 +146,7 @@ def _base64_body_text(text: str) -> str | None:
             decoded = raw.decode(attempt)
         except (UnicodeDecodeError, LookupError):
             continue
-        return decoded
+        return decoded if _without_control_chars(decoded) else None
     return None
 
 
@@ -142,25 +177,63 @@ def _part_text(part) -> str | None:
     return _base64_body_text(text) or text
 
 
-def _strip_html_bounded(html_text: str, cap: int) -> str:
-    """Bounded HTML -> text (used for readability only when a message
-    carries nothing but text/html; the record is flagged html_only).
-    No full HTML semantic parsing: conservative tag removal plus entity
-    dereferencing, with bounded length. The input is pre-truncated to
-    4*cap before the regexes: callers pass the fully decoded body (up
-    to max_bytes) and unclosed <script/<style would otherwise trigger
-    O(k*n) backtracking."""
+def _strip_html_bounded(html_text: str, cap: int) -> tuple[str, bool]:
+    """Bounded HTML -> text, plus whether any input was cut (used for
+    readability only when a message carries nothing but text/html; the
+    record is flagged html_only). No full HTML semantic parsing:
+    conservative tag removal plus entity dereferencing, with bounded
+    length. The input is pre-truncated to 4*cap before the regexes:
+    callers pass the fully decoded body (up to max_bytes) and unclosed
+    <script/<style would otherwise trigger O(k*n) backtracking."""
 
-    if len(html_text) > 4 * cap:
-        html_text = (html_text[:4 * cap]
-                     + f" [...html truncated at {4 * cap} chars]")
+    cut = len(html_text) > 4 * cap
+    if cut:
+        html_text = html_text[:4 * cap]
     text = re.sub(r"(?is)<(script|style).*?</\1>", " ", html_text)
     text = re.sub(r"(?s)<[^>]+>", " ", text)
     text = (text.replace("&lt;", "<").replace("&gt;", ">")
                 .replace("&amp;", "&").replace("&quot;", '"')
                 .replace("&#39;", "'"))
     text = " ".join(text.split())
-    return text[:cap]
+    return text[:cap], cut or len(text) > cap
+
+
+def _addressed_to_control(msg) -> bool:
+    """True when a ``To`` header carries ``control@bugs.debian.org``
+    (display names allowed, case-insensitive). That address is the
+    ONLY control identifier: body text, ``Received:`` and ``Subject:``
+    never decide it."""
+
+    return any(
+        addr.lower() == _CONTROL_ADDRESS
+        for _, addr in email.utils.getaddresses(msg.get_all("To", [])))
+
+
+def _control_metadata(body_text: str) -> dict:
+    """Private control record over the FULL decoded body, so a target
+    command line beyond ``max_msg_body_chars`` is still available:
+    every recognized command line (stripped, in order) plus
+    per-command counts."""
+
+    commands = []
+    counts: dict[str, int] = {}
+    for line in body_text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        name = stripped.split(None, 1)[0].lower()
+        if name not in _CONTROL_COMMANDS:
+            continue
+        commands.append(stripped)
+        counts[name] = counts.get(name, 0) + 1
+    return {
+        "body_chars": len(body_text),
+        "command_counts": counts,
+        "command_total": len(commands),
+        "commands": commands,
+        "first": commands[0] if commands else "",
+        "last": commands[-1] if commands else "",
+    }
 
 
 def structure_message(raw: bytes, *, index: int, offset: int,
@@ -208,9 +281,10 @@ def structure_message(raw: bytes, *, index: int, offset: int,
             date_iso = None
 
     body_text, charsets, html_only, attach_meta = "", [], False, []
+    plain_parts: list = []
+    html_parts: list = []
 
     def walk(part):
-        nonlocal body_text, html_only
         if part.is_multipart():
             for sub in part.get_payload():
                 walk(sub)
@@ -240,19 +314,10 @@ def structure_message(raw: bytes, *, index: int, offset: int,
                         "response artifact",
             })
             return
-        if ctype == "text/plain" and not body_text:
-            body_text = _part_text(part) or ""
-            cs = (part.get_content_charset() or "undetected")
-            if cs not in charsets:
-                charsets.append(cs)
+        if ctype == "text/plain":
+            plain_parts.append(part)
         elif ctype == "text/html":
-            if not body_text:
-                html_text = _part_text(part) or ""
-                body_text = _strip_html_bounded(html_text, cap)
-                html_only = True
-                cs = part.get_content_charset() or "undetected"
-                if cs not in charsets:
-                    charsets.append(cs)
+            html_parts.append(part)
 
     try:
         walk(msg)
@@ -260,6 +325,24 @@ def structure_message(raw: bytes, *, index: int, offset: int,
         raise BtsError("parse-error",
                        "MIME nesting too deep to walk "
                        "(RecursionError); honest parse failure") from exc
+    cut = False
+    full_chars = 0
+    source = None
+    for part in plain_parts:
+        body_text = _part_text(part) or ""
+        if body_text:
+            source, full_chars = part, len(body_text)
+            break
+    if not body_text:
+        for part in html_parts:
+            html_text = _part_text(part) or ""
+            text, part_cut = _strip_html_bounded(html_text, cap)
+            if text:
+                source, body_text, html_only = part, text, True
+                full_chars, cut = len(html_text), part_cut
+                break
+    if source is not None:
+        charsets.append(source.get_content_charset() or "undetected")
     if not body_text and not attach_meta:
         # The SOAP body field is debbugs-flattened text, not the
         # original MIME (multipart/signed boundary lines are absent --
@@ -284,10 +367,17 @@ def structure_message(raw: bytes, *, index: int, offset: int,
                 continue
         else:
             body_text = payload.decode("utf-8", "replace")
+        # the flattened body can still be transfer-encoded (its part
+        # headers are gone): the same base64 sniff _part_text applies
+        body_text = _base64_body_text(body_text) or body_text
+        full_chars = len(body_text)
         if charset and charset not in charsets:
             charsets.append(charset)
+    # private control metadata comes from the FULL decoded body, before
+    # the public body_text is capped
+    is_control = _addressed_to_control(msg)
     defects = [type(d).__name__ for d in getattr(msg, "defects", [])]
-    truncated = len(body_text) > cap
+    truncated = cut or len(body_text) > cap
     body_shown = body_text[:cap]
     if truncated:
         body_shown += f" [...body truncated at {cap} chars]"
@@ -299,7 +389,7 @@ def structure_message(raw: bytes, *, index: int, offset: int,
             urls.append(u)
         if len(urls) >= url_cap:
             break
-    return {
+    record = {
         "index": index,
         "msg_num": msg_num,
         "message_id": (msg.get("Message-ID") or "").strip() or None,
@@ -309,7 +399,7 @@ def structure_message(raw: bytes, *, index: int, offset: int,
         "subject": subject_raw,
         "subject_decoded": _decode_rfc2047(subject_raw),
         "body_text": body_shown,
-        "body_chars": len(body_text),
+        "body_chars": full_chars,
         "body_truncated": truncated,
         "html_only": html_only,
         "charsets": charsets,
@@ -328,7 +418,11 @@ def structure_message(raw: bytes, *, index: int, offset: int,
             "parsed from preserved raw artifact bytes at offset "
             f"{offset}; full raw response stored as this run's "
             f"per-source document"),
+        "_is_control": is_control,
     }
+    if is_control:
+        record["_control"] = _control_metadata(body_text)
+    return record
 
 
 def parse_mbox_messages(data: bytes, *, source_url: str, policy: dict

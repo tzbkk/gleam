@@ -105,6 +105,9 @@ class BtsResult:
     field set; the raw response bytes stay in ``body_bytes`` (never in
     ``to_data``) so managed callers can persist them through the
     evidence store (raw shapes stay out of the public schema).
+    Private ``_``-prefixed per-message keys (the control-message
+    record from :mod:`gleam.core.sources.bts.messages`) are likewise
+    stripped by ``to_data()`` and reachable only through ``messages``.
 
     Entry recipe: ``data = {**result.to_data()}``;
     ``status = "partial" if result.truncated else result.status``;
@@ -142,11 +145,14 @@ class BtsResult:
     envelope_bytes: int = 0
 
     def to_data(self) -> dict[str, Any]:
-        """The ``bts.data`` fields."""
+        """The ``bts.data`` fields; every ``_``-prefixed per-message
+        key is stripped so the public message shape is unchanged."""
         return {
             "bug_id": self.bug_id,
             "source": self.source,
-            "messages": self.messages,
+            "messages": [
+                {k: v for k, v in m.items() if not k.startswith("_")}
+                for m in self.messages],
             "message_count": self.message_count,
             "truncated": self.truncated,
             "more_available": self.more_available,
