@@ -47,7 +47,7 @@ Three modes. `--list-datasets` prints the 18-dataset catalog without touching th
 
 ### bts
 
-Fetch one Debian BTS bug's complete public discussion. Flags: `--bug-id ID` (1..9999999, no leading zeros), `--source auto|soap|mbox` (default `auto`), `--json`, `--verbose`, `--env-file PATH`. The default path uses the documented SOAP machine interface first and falls back to the official mbox view only on transport-class errors and only when robots.txt explicitly allows it. Rate limits, unknown bugs, and budget exhaustion never fall back, and there is no bypass switch.
+Fetch one Debian BTS bug's complete public discussion. Flags: `--bug-id ID` (1..9999999, no leading zeros), `--source auto|soap|mbox` (default `auto`), `--bts-control-mode summary|full` (default `summary`), `--json`, `--verbose`, `--env-file PATH`. The default path uses the documented SOAP machine interface first and falls back to the official mbox view only on transport-class errors and only when robots.txt explicitly allows it. Rate limits, unknown bugs, and budget exhaustion never fall back, and there is no bypass switch. A message addressed to `control@bugs.debian.org` is a batch of debbugs commands, not prose: in the human output `summary` prints a message of up to three commands verbatim under a `[BTS control]` marker line and folds a larger batch into a compact command summary (the same rendering investigate's `fetch_bug` tool applies), `full` prints every body verbatim, and `--json` always carries the verbatim bodies whatever the mode (`.env` key `GLEAM_BTS_CONTROL_MODE`).
 
 ### repology
 

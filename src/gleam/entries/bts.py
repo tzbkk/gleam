@@ -14,10 +14,19 @@ Flags:
                      (required)
   --source MODE      fetch path: auto (default), soap, or mbox (.env
                      key GLEAM_BTS_SOURCE)
-   --json             print the machine-readable Result envelope
-   --verbose          narrate progress to stderr (mutually exclusive
-                      with --json)
-   --env-file PATH    explicit .env path (default: ./.env when present)
+  --bts-control-mode MODE
+                     how the human output shows a message addressed to
+                     control@bugs.debian.org (.env key
+                     GLEAM_BTS_CONTROL_MODE): summary (default) prints
+                     a message of up to three commands verbatim under a
+                     [BTS control] marker line and folds a larger batch
+                     into a compact command summary; full prints every
+                     body verbatim. --json always carries verbatim
+                     bodies, whatever the mode.
+  --json             print the machine-readable Result envelope
+  --verbose          narrate progress to stderr (mutually exclusive
+                     with --json)
+  --env-file PATH    explicit .env path (default: ./.env when present)
 
 Value flags also read from their GLEAM_* .env keys; a flag beats the
 .env value, which beats the default.
@@ -34,9 +43,14 @@ Examples:
 """
 
 # Dev notes: all capability lives in the core domains; this module only
-# wires it. parser -> bind over the declarative flag surface (bug id
-# and source choice validated there); run -> finalized Result (kind:
-# bug-result; data is the adapter's field set); render_human/
+# wires it. parser -> bind over the declarative flag surface (bug id,
+# source choice, and control-mode choice validated there); run ->
+# finalized Result (kind: bug-result; data is the adapter's field set)
+# that also carries the per-message text the human renderer prints
+# (_Rendered.human_bodies: the folded control summary where
+# --bts-control-mode summary applies, the verbatim body otherwise;
+# aligned 1:1 with data["messages"] and never serialized, because
+# to_payload lists the golden fields explicitly); render_human/
 # render_json -> text; main -> exit mapping (usage/config errors exit 2
 # with no Result; every other status via the unified mapper). Honest
 # statuses: adapter failure -> failed; truncation -> partial (never
@@ -47,11 +61,17 @@ Examples:
 from __future__ import annotations
 
 import sys
+from dataclasses import dataclass
 from typing import Sequence
 
 from gleam.core.config import BoundConfig, bind, bind_keys
 from gleam.core.result import Result, UsageError, finalize
-from gleam.core.sources.bts import BtsClient, BtsPolicy
+from gleam.core.sources.bts import (
+    BtsClient,
+    BtsPolicy,
+    BtsResult,
+    control_summary,
+)
 from gleam.core.verbose import make_verbose
 from gleam.entries._cli import run_entry_main
 from gleam.entries._human import WIDTH, problem_lines, wrap
@@ -72,8 +92,9 @@ KIND_BUG_RESULT = "bug-result"
 
 #: BTS client policy keys of the closed config table; resolved
 #: per call and mapped onto ``BtsPolicy`` (numeric defaults live there,
-#: not here). ``GLEAM_BTS_SOURCE`` is a request field (``--source``),
-#: not client policy.
+#: not here). ``GLEAM_BTS_SOURCE`` and ``GLEAM_BTS_CONTROL_MODE`` are
+#: request fields (``--source``, ``--bts-control-mode``), not client
+#: policy.
 _POLICY_KEYS = (
     "GLEAM_BTS_TIMEOUT",
     "GLEAM_BTS_MAX_OUTPUT_BYTES",
@@ -96,8 +117,9 @@ def parser(
 
     The flag surface is declarative (``MODULE_SPECS["bts"]``);
     unknown flags, stray positionals, and contract violations (bug
-    id, source choice) raise ``UsageError`` here. Required-ness
-    stays with :func:`run` (binder-deliberate, as in the udd template).
+    id, source and control-mode choices) raise ``UsageError`` here.
+    Required-ness stays with :func:`run` (binder-deliberate, as in the
+    udd template).
     """
     return bind(_MODULE, argv=argv, env_file=env_file, **overrides)
 
@@ -111,7 +133,10 @@ def run(
 
     Returns the finalized :class:`gleam.core.result.Result`; rendering
     and the exit code stay with the caller. ``overrides`` are explicit
-    function-argument values (highest precedence).
+    function-argument values (highest precedence). In summary mode the
+    returned object also carries the folded control texts that
+    :func:`render_human` prints; ``data`` and ``to_json`` are the same
+    in every mode.
     """
     config = parser(argv=argv, env_file=env_file, **overrides)
     if config.verbose and config.json:
@@ -121,6 +146,38 @@ def run(
     # the identical .env view (explicit file > --env-file flag > ./.env).
     resolved_env = env_file if env_file is not None else config.env_file
     return _execute(config, resolved_env)
+
+
+@dataclass(frozen=True, kw_only=True)
+class _Rendered(Result):
+    """A bts Result plus the body text the human renderer prints.
+
+    ``human_bodies`` is aligned 1:1 with ``data["messages"]`` and
+    differs from ``body_text`` only for a control message folded by
+    ``--bts-control-mode summary``. It never reaches ``--json``:
+    ``Result.to_payload`` lists the golden fields explicitly.
+    """
+
+    human_bodies: tuple[str, ...] = ()
+
+
+def _human_bodies(bts: BtsResult, *, summarize: bool) -> tuple[str, ...]:
+    """Per-message text for the human renderer, aligned with
+    ``bts.to_data()["messages"]``: the ``control_summary`` rendering
+    for a control message in summary mode (the entry has no package
+    context: the message's own body under the marker, or the folded
+    summary for a large batch), the verbatim body otherwise. Read off
+    the raw adapter messages, before ``to_data()`` strips the private
+    control record."""
+    bodies: list[str] = []
+    for message in bts.messages:
+        if summarize and message.get("_is_control"):
+            bodies.append(control_summary(
+                message["_control"], bug_id=bts.bug_id, package=None,
+                body=message["body_text"])[0])
+        else:
+            bodies.append(message["body_text"])
+    return tuple(bodies)
 
 
 def _execute(config: BoundConfig, env_file: str | None) -> Result:
@@ -150,13 +207,15 @@ def _execute(config: BoundConfig, env_file: str | None) -> Result:
     else:
         status = "ok"  # includes the honest empty discussion
     return finalize(
-        Result(
+        _Rendered(
             status=status,
             kind=KIND_BUG_RESULT,
             data={**bts.to_data()},
             errors=list(bts.errors),
             diagnostics=list(bts.diagnostics),
             warnings=list(bts.warnings),
+            human_bodies=_human_bodies(
+                bts, summarize=config.bts_control_mode == "summary"),
         )
     )
 
@@ -167,9 +226,16 @@ def render_json(result: Result) -> str:
 
 
 def render_human(result: Result) -> str:
-    """Human-readable text (stdout whenever ``--json`` is absent)."""
+    """Human-readable text (stdout whenever ``--json`` is absent).
+
+    A message body comes from the aligned ``human_bodies`` the entry's
+    :func:`run` attaches (the folded control summary in summary mode);
+    a plain ``Result`` or a short tuple falls back to the verbatim
+    ``body_text`` per message, so no message is ever dropped.
+    """
     data = result.data
     messages = data["messages"]
+    bodies = getattr(result, "human_bodies", ())
     stamps = [(m.get("date_iso") or m.get("date") or "")[:10]
               for m in messages]
     stamps = [stamp for stamp in stamps if stamp]
@@ -195,7 +261,10 @@ def render_human(result: Result) -> str:
                    or message.get("subject") or "(no subject)")
         lines.append(wrap(subject))
         lines.append("")
-        body = (message.get("body_text") or "").strip("\n")
+        body = (
+            bodies[position - 1] if position <= len(bodies)
+            else message.get("body_text") or ""
+        ).strip("\n")
         if body:
             lines.extend(("    " + line).rstrip()
                          for line in body.splitlines())
