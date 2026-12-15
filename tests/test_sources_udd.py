@@ -555,7 +555,9 @@ class SuccessPathTests(unittest.TestCase):
         data = result.to_data()
         self.assertEqual(set(data), {
             "source", "release", "datasets", "rows", "row_count",
-            "truncated", "more_available", "provenance"})
+            "truncated", "more_available", "provenance",
+            "dataset_info", "notes", "server", "fetched_at",
+            "template_version"})
         self.assertEqual(data["source"], "wizznic")
         self.assertEqual(data["datasets"], ["sources"])
 

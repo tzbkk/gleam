@@ -45,6 +45,15 @@ UDD_DATA_FIELDS = {
     "provenance",
 }
 
+#: Query-only extras; the list-datasets data stays at UDD_DATA_FIELDS.
+UDD_QUERY_DATA_FIELDS = UDD_DATA_FIELDS | {
+    "dataset_info",
+    "notes",
+    "server",
+    "fetched_at",
+    "template_version",
+}
+
 SQL_DATA_FIELDS = {
     "action",
     "statements",
@@ -165,8 +174,7 @@ class QueryPath(unittest.TestCase):
         payload = json.loads(out)
         self.assertEqual(payload["kind"], KIND_QUERY_RESULT)
         self.assertEqual(payload["status"], "ok")
-        for field in UDD_DATA_FIELDS:
-            self.assertIn(field, payload["data"])
+        self.assertEqual(set(payload["data"]), UDD_QUERY_DATA_FIELDS)
         self.assertEqual(payload["data"]["action"], "query")
         self.assertEqual(payload["data"]["source"], "wizznic")
         self.assertEqual(payload["data"]["row_count"], 1)
@@ -209,6 +217,28 @@ class QueryPath(unittest.TestCase):
         self.assertTrue(payload["data"]["truncated"])
         self.assertTrue(payload["data"]["more_available"])
         self.assertEqual(code, exit_code_for("partial"))
+
+    def test_truncated_query_discloses_hidden_rows_and_notes(self):
+        self._patched_client(fake_udd_result(
+            truncated=True, more_available=True,
+            dataset_info={"sources": {
+                "row_count": 1,
+                "limit": 1,
+                "more_available": True,
+                "hidden_row_count": 4,
+            }},
+            notes=["0 rows is a valid honest result"]))
+        code, out, _ = run_main([*self.LIST_ARGV, "--json"])
+        payload = json.loads(out)
+        self.assertEqual(code, exit_code_for("partial"))
+        self.assertEqual(
+            payload["data"]["dataset_info"]["sources"],
+            {"row_count": 1, "limit": 1, "more_available": True,
+             "hidden_row_count": 4})
+        self.assertEqual(payload["data"]["notes"],
+                         ["0 rows is a valid honest result"])
+        self.assertEqual(payload["data"]["template_version"],
+                         "udd-fetch-templates")
 
     def test_adapter_failure_maps_to_failed_with_lifted_errors(self):
         result = fake_udd_result(

@@ -93,6 +93,11 @@ UDD_DATA_FIELDS = {
     "action", "source", "release", "datasets", "rows", "row_count",
     "truncated", "more_available", "provenance",
 }
+#: udd query-result extras (the list-datasets data stays at
+#: UDD_DATA_FIELDS).
+UDD_QUERY_DATA_FIELDS = UDD_DATA_FIELDS | {
+    "dataset_info", "notes", "server", "fetched_at", "template_version",
+}
 #: udd sql-result data field set.
 UDD_SQL_DATA_FIELDS = {
     "action", "statements", "row_count", "truncated", "more_available",
@@ -404,19 +409,19 @@ GOLDEN_CASES = [
         "name": "udd-query-result-ok",
         "module": "udd", "status": "ok", "kind": KIND_QUERY_RESULT,
         "build": build_udd_query_ok,
-        "data_fields": UDD_DATA_FIELDS, "ordered_data": False,
+        "data_fields": UDD_QUERY_DATA_FIELDS, "ordered_data": False,
     },
     {
         "name": "udd-query-result-partial",
         "module": "udd", "status": "partial", "kind": KIND_QUERY_RESULT,
         "build": build_udd_query_partial,
-        "data_fields": UDD_DATA_FIELDS, "ordered_data": False,
+        "data_fields": UDD_QUERY_DATA_FIELDS, "ordered_data": False,
     },
     {
         "name": "udd-query-result-failed",
         "module": "udd", "status": "failed", "kind": KIND_QUERY_RESULT,
         "build": build_udd_query_failed,
-        "data_fields": UDD_DATA_FIELDS, "ordered_data": False,
+        "data_fields": UDD_QUERY_DATA_FIELDS, "ordered_data": False,
     },
     {
         "name": "udd-sql-result-ok",

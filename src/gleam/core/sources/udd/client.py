@@ -150,7 +150,16 @@ class UddResult:
     notes: list[str] = field(default_factory=list)
 
     def to_data(self) -> dict[str, Any]:
-        """The ``udd.data`` fields (the entry adds ``action``)."""
+        """The ``udd.data`` fields of the query kind (the entry adds
+        ``action``): the row payload (``source``, ``release``,
+        ``datasets``, ``rows``, ``row_count``, ``truncated``,
+        ``more_available``, ``provenance``), the per-dataset
+        ``dataset_info`` map (``row_count``/``limit``/
+        ``more_available``/``hidden_row_count`` -- how many rows the
+        per-dataset cap hid), the honesty ``notes``, and the advisory
+        ``server``/``fetched_at``/``template_version`` meta. Every key
+        is present whatever the status (empty dict/list, ``None`` or
+        ``""`` when there is nothing to report)."""
         return {
             "source": self.source,
             "release": self.release,
@@ -160,6 +169,11 @@ class UddResult:
             "truncated": self.truncated,
             "more_available": self.more_available,
             "provenance": list(self.provenance),
+            "dataset_info": self.dataset_info,
+            "notes": list(self.notes),
+            "server": self.server,
+            "fetched_at": self.fetched_at,
+            "template_version": self.template_version,
         }
 
 
