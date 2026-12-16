@@ -13,9 +13,11 @@ classes live here.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import os
 import re
+import socket
 import tempfile
 from contextlib import contextmanager
 from unittest.mock import patch
@@ -34,6 +36,7 @@ from gleam.core.sources.udd import UddPolicy, UddResult
 from gleam.core.storage import RunStore
 from gleam.core.transport import FetchOutcome, HopResult
 from gleam.entries import investigate as inv
+from tests._fakes import FakeConnection
 
 
 # ---------------------------------------------------------------------------
@@ -302,6 +305,9 @@ class FakeFetcher:
                             redirect_chain=[], body=self._body,
                             hops=[hop])
 
+    def expire_transient_robots(self):
+        pass
+
 
 ROBOTS_BODY_ALLOW = b"User-agent: *\nAllow: /\n"
 
@@ -332,6 +338,38 @@ class RobotsBodyFetcher:
                             robots=self._decision(), body=b"page body",
                             hops=[hop])
 
+    def expire_transient_robots(self):
+        pass
+
+
+def patch_env(testcase, dns_records, route):
+    """Wire the REAL transport ``Fetcher`` to ``FakeConnection`` routes:
+    DNS patched at ``safety.socket.getaddrinfo`` and connections at
+    ``net.open_connection`` -- no network."""
+
+    def getaddrinfo(host, *args, **kwargs):
+        try:
+            addr = ipaddress.ip_address(host)
+        except ValueError:
+            if host not in dns_records:
+                raise OSError("no address for", host)
+            addr = ipaddress.ip_address(dns_records[host])
+        family = socket.AF_INET if addr.version == 4 else socket.AF_INET6
+        return [(family, socket.SOCK_STREAM, 6, "", (str(addr), 0))]
+
+    def open_connection(scheme, host, port, pinned_ip, timeout):
+        return FakeConnection(scheme, host, port, pinned_ip, timeout, route)
+
+    for target, replacement in (
+        ("gleam.core.transport.safety.socket.getaddrinfo", getaddrinfo),
+        ("gleam.core.transport.net.open_connection", open_connection),
+    ):
+        patcher = patch(target, replacement)
+        patcher.start()
+        testcase.addCleanup(patcher.stop)
+    FakeConnection.instances.clear()
+    testcase.addCleanup(FakeConnection.instances.clear)
+
 
 def search_result_with_github(*urls):
     return SearxngResult(
@@ -354,11 +392,23 @@ class FakeSearchClient:
 
 
 class FakeGithubClient:
+    """GitHub client double of a run's one client: one request counted
+    per ``query``, every re-applied budget recorded in ``budgets``."""
+
     def __init__(self, result):
-        self.request_count = 1
+        self.request_count = 0
+        self.budgets = []
+        self.robots_expired = 0
         self._result = result
 
+    def set_request_budget(self, remaining):
+        self.budgets.append(remaining)
+
+    def expire_robots_cache(self):
+        self.robots_expired += 1
+
     def query(self, action, owner, repo, page=None, per_page=None):
+        self.request_count += 1
         return self._result
 
 
@@ -515,6 +565,7 @@ def gate_ctx(search_client=None, fetcher=None, *, deps=None,
             limits={"max_rounds": 4, "max_tool_calls": 8,
                     "max_body_chars": 40000, "max_links": 120,
                     "max_context_chars": 320000,
+                    "repology_max_bytes": 2000000,
                     "max_report_repairs": 2},
             display={"mailto_max": 5, "copyright_max": 5, "footer_max": 5,
                      "max_url_chars": 2048,

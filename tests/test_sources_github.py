@@ -21,6 +21,8 @@ from gleam.core.sources.github import (
     build_github_url,
     parse_next_page,
 )
+from tests._fakes import FakeResponse
+from tests._investigate_helpers import patch_env
 
 PATCH_TARGET = "gleam.core.sources.github.client.transport"
 
@@ -194,16 +196,16 @@ class WhitelistAndPathAssemblyTests(unittest.TestCase):
         self.assertIn("page=1", result.api_url)
         self.assertIn("per_page=10", result.api_url)
 
-    def test_forks_defaults_to_full_page(self):
+    def test_forks_defaults_to_the_policy_page_size(self):
         body = json.dumps(FORKS_PAYLOAD).encode()
         client = client_with(self, outcome(200, body))
-        result = client.forks("o", "r")
+        result = client.query("forks", "o", "r")
         self.assertEqual(result.page, 1)
-        self.assertEqual(result.per_page, 100)
+        self.assertEqual(result.per_page, 10)
         self.assertEqual(
             result.api_url,
             "https://api.github.com/repos/o/r/forks"
-            "?sort=newest&page=1&per_page=100")
+            "?sort=newest&page=1&per_page=10")
 
 
 class RequestSemanticsTests(unittest.TestCase):
@@ -263,6 +265,25 @@ class RequestSemanticsTests(unittest.TestCase):
         self.assertIn("NOT proof", result.note)
         self.assertEqual(result.view, {})
         self.assertEqual(result.evidence_urls, [])
+
+    def test_404_notes_say_whether_to_call_again(self):
+        client = client_with(self, outcome(404, b""))
+        repo = client.repo("o", "r")
+        self.assertEqual(repo.errors[0].code, "http-404")
+        self.assertIn("do not call github for it again", repo.note)
+        readme = client.readme("o", "r")
+        self.assertEqual(readme.errors[0].code, "http-404")
+        self.assertIn("no README", readme.note)
+
+    def test_truncated_body_is_a_failure_naming_the_smaller_page(self):
+        client = client_with(self, outcome(
+            None, b"", ok=False, error={
+                "kind": "response-too-large",
+                "message": "body exceeded the byte cap"}))
+        result = client.query("forks", "o", "r")
+        self.assertEqual(result.status, "failed")
+        self.assertEqual(result.errors[0].code, "fetch-response-too-large")
+        self.assertIn("per_page", result.errors[0].message)
 
     def test_transport_failure_means_unknown(self):
         client = client_with(self, outcome(None, b"", ok=False, error={
@@ -378,6 +399,19 @@ class SuccessShapingTests(unittest.TestCase):
         self.assertEqual(result.status, "ok")
         self.assertEqual(result.view["count"], 2)
 
+    def test_unadopted_next_link_is_announced(self):
+        headers = {"link": [
+            '<https://evil.example.org/repos/o/r/forks?page=2>; rel="next"']}
+        client = client_with(
+            self, outcome(200, json.dumps(FORKS_PAYLOAD).encode(), headers))
+        result = client.query("forks", "o", "r")
+        self.assertEqual(result.status, "ok")
+        self.assertIsNone(result.next_page)
+        self.assertEqual(
+            result.view["pagination_note"],
+            "GitHub reports a next page whose link gleam did not adopt "
+            "(origin or path check); request page 2 explicitly (bounded)")
+
     def test_readme_base64_decoded_and_capped(self):
         text = "A" * 500
         payload = {
@@ -446,6 +480,25 @@ class LinkPaginationTests(unittest.TestCase):
                 'rel="next"')
         self.assertIsNone(parse_next_page(link, url))
 
+    def test_repositories_id_link_to_the_same_action_is_parsed(self):
+        url = "https://api.github.com/repos/o/r/forks?page=1&per_page=10"
+        link = ('<https://api.github.com/repositories/7634677/forks?page=2>'
+                '; rel="next"')
+        self.assertEqual(parse_next_page(link, url), 2)
+
+    def test_repositories_id_link_not_matching_the_request_is_dropped(self):
+        url = "https://api.github.com/repos/o/r/forks?page=1&per_page=10"
+        for link in (
+            '<https://other.example.org/repositories/7634677/forks?page=2>'
+            '; rel="next"',
+            '<https://api.github.com/repositories/7634677/commits?page=2>'
+            '; rel="next"',
+            '<https://api.github.com/repositories/7634677/forks?page=0>'
+            '; rel="next"',
+        ):
+            with self.subTest(link=link):
+                self.assertIsNone(parse_next_page(link, url))
+
     def test_out_of_bound_page_dropped(self):
         url = "https://api.github.com/repos/o/r/releases?page=1"
         link = ('<https://api.github.com/repos/o/r/releases?page=101>; '
@@ -459,6 +512,57 @@ class LinkPaginationTests(unittest.TestCase):
         self.assertIsNone(parse_next_page(link, url))
         self.assertIsNone(parse_next_page(None, url))
         self.assertIsNone(parse_next_page("", url))
+
+
+class OwnFetcherTests(unittest.TestCase):
+    """What the client asks of its own Fetcher: the byte cap a caller
+    passes (the real Fetcher class over patched DNS and connections)
+    and the request ceiling ``set_request_budget`` moves."""
+
+    def client_over(self, route, **fetch_policy):
+        patch_env(self, {"api.github.com": "93.184.216.34"}, route)
+        return GithubClient(
+            fetch_policy={"min_interval_s": 0, **fetch_policy})
+
+    @staticmethod
+    def allowing_route(page_body, page_paths):
+        def route(host, path):
+            if path == "/robots.txt":
+                return FakeResponse(200, body=b"User-agent: *\nDisallow:\n")
+            page_paths.append(path)
+            return FakeResponse(200, body=page_body)
+        return route
+
+    def test_body_over_the_cap_fails_instead_of_parsing_a_cut_document(
+        self,
+    ):
+        client = self.client_over(
+            self.allowing_route(b"[" + b"x" * 400 + b"]", []),
+            max_bytes=128)
+        result = client.query("forks", "o", "r")
+        self.assertEqual(result.status, "failed")
+        self.assertEqual(result.errors[0].code, "fetch-response-too-large")
+        self.assertIn("per_page", result.errors[0].message)
+
+    def test_set_request_budget_allows_that_many_more_requests(self):
+        page_paths: list[str] = []
+        client = self.client_over(self.allowing_route(b"[]", page_paths))
+        self.assertEqual(client.query("forks", "o", "r").status, "ok")
+        self.assertEqual(client.request_count, 2)
+        client.set_request_budget(3)
+        for _ in range(3):
+            self.assertEqual(client.query("forks", "o", "r").status, "ok")
+        self.assertEqual(len(page_paths), 4)
+        fourth = client.query("forks", "o", "r")
+        self.assertEqual(fourth.status, "failed")
+        self.assertEqual(fourth.errors[0].code, "fetch-budget-exhausted")
+        self.assertEqual(len(page_paths), 4)
+
+    def test_expire_robots_cache_reaches_the_fetcher_once(self):
+        with patch(PATCH_TARGET) as mocked:
+            GithubClient().expire_robots_cache()
+            (mocked.Fetcher.return_value.expire_transient_robots
+             .assert_called_once_with())
 
 
 if __name__ == "__main__":

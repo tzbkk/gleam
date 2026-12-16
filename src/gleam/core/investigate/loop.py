@@ -141,6 +141,18 @@ class RoundState:
         return store.write_round(self.round_no, doc)
 
 
+def expire_transient_robots(ctx: ToolRuntime) -> None:
+    """Round-start hook: the transient robots verdicts (a timeout, a
+    redirect-cap overrun) that were reused inside the closed round are
+    dropped, so the new round judges those origins again; verdicts that
+    hold for the run stay cached."""
+
+    if ctx.fetcher is not None:
+        ctx.fetcher.expire_transient_robots()
+    if ctx.github_client is not None:
+        ctx.github_client.expire_robots_cache()
+
+
 def run_investigation_loop(
     *, ctx: ToolRuntime, store: RunStore, model_client: Any,
     limits: dict[str, Any], truncation: dict[str, Any],
@@ -191,6 +203,7 @@ def run_investigation_loop(
             break
 
         round_call.clear()
+        expire_transient_robots(ctx)
         state = RoundState(round_no=round_no, records=round_call)
         round_entry = state.round_entry
         rounds.append(round_entry)

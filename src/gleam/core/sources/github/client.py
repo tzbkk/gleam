@@ -15,15 +15,19 @@ Honest epistemic grading (README data semantics: failure = unknown):
 - 403/429 surface the ``x-ratelimit-*`` / ``retry-after`` headers in
   the typed result and NEVER retry automatically;
 - 404 is an explicit unknown (the repository may be private, renamed,
-  or without releases) -- never proof of death;
+  or without a README) -- never proof of death;
+- a body cut at the fetch byte cap is a ``fetch-response-too-large``
+  failure that names the smaller-page remedy, never a partial parse;
 - transport/robots failures are unknowns, not verdicts;
 - a 200 whose body is not strict JSON, or whose shape does not match
   the action, is an explicit ``malformed-json`` failure.
 
 Pagination: ``Link rel="next"`` is parsed into a page number ONLY for
-same-origin, same-path-prefix targets and returned as ``next_page``
-metadata for the next EXPLICIT call -- it is never followed
-automatically.
+same-origin targets that name the same resource (the request's path
+prefix, or GitHub's ``/repositories/<id>/<action>`` form of it) and
+returned as ``next_page`` metadata for the next EXPLICIT call -- it is
+never followed automatically; a next link that fails those checks is
+announced instead of adopted.
 
 Usage mistakes (bad action/owner/repo, out-of-range page/per_page,
 malformed api base) raise :class:`GithubArgError` (a ``UsageError``,
@@ -50,10 +54,10 @@ from .policy import (
     GITHUB_FIXED_HEADERS,
     GITHUB_POLICY_VERSION,
     DEFAULT_GITHUB_API_BASE,
-    PER_PAGE_MAX,
     GithubArgError,
     GithubPolicy,
     build_github_url,
+    has_next_link,
     parse_next_page,
     rate_limit_info,
     validate_api_base,
@@ -174,7 +178,8 @@ class GithubClient:
     (the caller's prefix rides the callable; this client hardcodes no
     module label). The internal :class:`Fetcher` is created here --
     one request budget per client instance (``request_count`` exposes
-    the observation point); no fetcher can be injected.
+    the observation point; ``set_request_budget`` moves the ceiling);
+    no fetcher can be injected.
     """
 
     def __init__(self, api_base: str = DEFAULT_GITHUB_API_BASE,
@@ -184,7 +189,11 @@ class GithubClient:
         validate_api_base(api_base)
         self.api_base = api_base
         self.policy = policy or GithubPolicy()
-        self._fetcher = transport.Fetcher(fetch_policy, verbose=verbose)
+        # A body cut at the byte cap is not a document: the fetcher
+        # reports it as ``response-too-large`` instead of handing over
+        # a truncated body that strict JSON parsing would misgrade.
+        self._fetcher = transport.Fetcher(
+            dict(fetch_policy or {}, reject_truncated=True), verbose=verbose)
 
     @property
     def request_count(self) -> int:
@@ -192,6 +201,23 @@ class GithubClient:
         (robots fetches included, as counted by the transport domain)."""
 
         return self._fetcher.request_count
+
+    def set_request_budget(self, remaining: int) -> None:
+        """Re-apply a caller's shared request budget before a query: from
+        now on the internal fetcher may issue at most ``remaining`` more
+        requests. A client reused across calls keeps its robots cache
+        and its request count; only the ceiling moves."""
+
+        self._fetcher.policy["max_requests"] = (
+            self._fetcher.request_count + max(int(remaining), 0))
+
+    def expire_robots_cache(self) -> None:
+        """Round-start hook for a reused client: drop the transient
+        robots verdicts of the internal fetcher (a timeout, a
+        redirect-cap overrun) so the next query re-judges that origin;
+        verdicts that hold for the run stay cached."""
+
+        self._fetcher.expire_transient_robots()
 
     # -- per-action convenience surface --------------------------------
 
@@ -227,17 +253,16 @@ class GithubClient:
               per_page: int | None = None) -> GithubResult:
         """Fetch one action for ``owner/repo``. ``page``/``per_page``
         are validated whenever supplied (hard 1..100) and defaulted
-        only for the paginated actions (``forks``
-        defaults to ``per_page=100`` so one call covers the fork
-        liveness rubric). Usage mistakes raise
-        :class:`GithubArgError` before any network call."""
+        only for the paginated actions (``page=1`` and the policy's
+        ``per_page_default``, so a default page fits the fetch byte
+        cap). Usage mistakes raise :class:`GithubArgError` before any
+        network call."""
 
         if action in ("releases", "commits", "forks"):
             if page is None:
                 page = 1
             if per_page is None:
-                per_page = (PER_PAGE_MAX if action == "forks"
-                            else self.policy.per_page_default)
+                per_page = self.policy.per_page_default
         url = build_github_url(self.api_base, action, owner, repo,
                                page, per_page)
         started = time.monotonic()
@@ -271,10 +296,14 @@ class GithubClient:
 
     def _transport_failure(self, base: dict, outcome) -> GithubResult:
         error = outcome.error or {"kind": "transport-error",
-                                  "message": "?"}
+                                   "message": "?"}
+        message = str(error.get("message", "fetch failed"))
+        if (error.get("kind") == "response-too-large"
+                and base["action"] in ("forks", "releases", "commits")):
+            message += "; request a smaller page (per_page)"
         item = DiagnosticItem(
             code=f"fetch-{error.get('kind', 'unknown')}",
-            message=str(error.get("message", "fetch failed")),
+            message=message,
             where=WHERE,
             details={"api_url": base["api_url"], "fetch_error": error},
         )
@@ -284,9 +313,18 @@ class GithubClient:
             errors=[item], **base)
 
     def _unknown_404(self, base: dict) -> GithubResult:
-        note = ("404 means unknown: the repository may not exist, may be "
-                "private or renamed, or (releases) may simply have none; "
-                "NOT proof of death and NOT proof of no releases")
+        if base["action"] == "readme":
+            note = ("404 on readme means unknown: the repository has no "
+                    "README at a decodable path, or does not exist, is "
+                    "private or was renamed; NOT proof of death; other "
+                    "actions on this owner/repo may still answer")
+        else:
+            note = ("404 means unknown: the repository may not exist, may "
+                    "be private or renamed; NOT proof of death. This "
+                    "verdict applies to every action of "
+                    f"{base['owner']}/{base['repo']}: the repository is "
+                    "recorded as covered for this run; do not call github "
+                    "for it again")
         item = DiagnosticItem(
             code="http-404", message="404 from GitHub API", where=WHERE,
             details={"api_url": base["api_url"],
@@ -361,13 +399,18 @@ class GithubClient:
             return self._malformed(base, str(view["error"]))
         next_page = None
         link_values = headers.get("link") or []
-        next_page = parse_next_page(
-            link_values[0] if link_values else None, url)
+        link_header = link_values[0] if link_values else None
+        next_page = parse_next_page(link_header, url)
         if next_page:
             view["next_page"] = next_page
             view["pagination_note"] = (
                 "more pages exist; request them explicitly with page=N "
                 "(bounded); not followed automatically")
+        elif has_next_link(link_header):
+            view["pagination_note"] = (
+                f"GitHub reports a next page whose link gleam did not "
+                f"adopt (origin or path check); request page "
+                f"{(base['page'] or 1) + 1} explicitly (bounded)")
         # The identity-dissent note rides as prose only (a clean
         # success must stay ok; diagnostics would downgrade it).
         return GithubResult(

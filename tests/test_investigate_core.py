@@ -125,6 +125,12 @@ from gleam.core.sources.udd import UddClient, UddPolicy
 from gleam.core.sources.udd.client import UddResult
 from gleam.core.storage import RunStore, StorageError, utc_now as core_utc_now
 from gleam.core.transport import Fetcher, FetchOutcome, HopResult
+from tests._fakes import FakeClock, FakeResponse
+from tests._investigate_helpers import (
+    FakeGithubClient,
+    github_ok_result,
+    patch_env,
+)
 
 
 @dataclass
@@ -1568,6 +1574,7 @@ def _default_limits(**overrides: Any) -> dict[str, Any]:
         "max_body_chars": 4000,
         "max_links": 50,
         "max_context_chars": 320000,
+        "repology_max_bytes": 2000000,
         "max_report_repairs": 2,
     }
     base.update(overrides)
@@ -1609,6 +1616,9 @@ class _ScriptedFetcher:
         self.request_count = 0
         self._robots_bodies: dict[str, bytes] = {}
         self.seen_urls: list[str] = []
+
+    def expire_transient_robots(self) -> None:
+        pass
 
     def fetch(self, url: str) -> FetchOutcome:
         self.seen_urls.append(url)
@@ -1960,17 +1970,25 @@ class ToolRuntimeWebToolsTests(unittest.TestCase):
 
     def test_github_absorbs_budget_covers_repo_and_maps_usage_error(self):
         seen_init: list[dict[str, Any]] = []
+        budgets: list[int] = []
         sink_lines: list[str] = []
         sink = sink_lines.append
 
         class _FakeGithubClient:
             def __init__(self, **kwargs: Any) -> None:
                 seen_init.append(kwargs)
-                self.request_count = 2
+                self.request_count = 0
+
+            def set_request_budget(self, remaining: int) -> None:
+                budgets.append(remaining)
+
+            def expire_robots_cache(self) -> None:
+                pass
 
             def query(
                 self, action: Any, owner: Any, repo: Any, **kwargs: Any
             ) -> GithubResult:
+                self.request_count += 2
                 if action == "bad":
                     raise UsageError("unknown github action")
                 return GithubResult(
@@ -2002,7 +2020,6 @@ class ToolRuntimeWebToolsTests(unittest.TestCase):
         self.assertEqual(payload["status"], 200)
         self.assertEqual(ctx.covered_github_repos, {"neworg/wizznic-ng"})
         self.assertEqual(ctx.total_requests(), 2)
-        self.assertEqual(seen_init[0]["fetch_policy"]["max_requests"], 5)
         self.assertIs(seen_init[0]["verbose"], sink)
 
         bad = ctx.execute(
@@ -2011,17 +2028,44 @@ class ToolRuntimeWebToolsTests(unittest.TestCase):
         )
         self.assertEqual(bad["error"]["kind"], "argument-invalid")
         self.assertEqual(ctx.total_requests(), 4)
+        self.assertEqual(budgets, [5, 3])
+
+    def test_github_keeps_one_client_and_absorbs_each_calls_delta(self):
+        fake = FakeGithubClient(github_ok_result())
+        built: list[dict[str, Any]] = []
+
+        def counting_cls(**kwargs: Any) -> FakeGithubClient:
+            built.append(kwargs)
+            return fake
+
+        ctx = _make_runtime(deps=RuntimeDeps(github_client_cls=counting_cls))
+        for owner in ("NewOrg", "OtherOrg"):
+            payload = ctx.execute(
+                "github",
+                {"action": "repo", "owner": owner, "repo": "wizznic-ng"},
+            )
+            self.assertNotIn("error", payload)
+        self.assertEqual(len(built), 1)
+        self.assertEqual(fake.budgets, [10, 9])
+        self.assertEqual(ctx.total_requests(), 2)
 
     def test_github_success_without_evidence_urls_registers_ok_and_facts(self):
         registered: list[dict[str, Any]] = []
 
         class _BareGithubClient:
             def __init__(self, **kwargs: Any) -> None:
-                self.request_count = 1
+                self.request_count = 0
+
+            def set_request_budget(self, remaining: int) -> None:
+                pass
+
+            def expire_robots_cache(self) -> None:
+                pass
 
             def query(
                 self, action: Any, owner: Any, repo: Any, **kwargs: Any
             ) -> GithubResult:
+                self.request_count += 1
                 return GithubResult(
                     status="ok",
                     action=action,
@@ -2159,6 +2203,17 @@ class ToolRuntimeWebToolsTests(unittest.TestCase):
 
 
 class ToolRuntimeSourceToolsTests(unittest.TestCase):
+    def test_repology_client_takes_its_fetch_policy_from_the_run(self):
+        ctx = _make_runtime(
+            fetcher=_ScriptedFetcher(policy={
+                "max_bytes": 65536, "timeout_s": 10.0,
+                "max_redirects": 2, "min_interval_s": 1.0}),
+            limits=_default_limits(repology_max_bytes=1234567),
+        )
+        client = ctx.get_repology_client()
+        self.assertEqual(client.fetcher_policy["max_bytes"], 1234567)
+        self.assertEqual(client.fetcher_policy["max_redirects"], 2)
+
     def test_udd_effective_limit_and_candidate_urls(self):
         policy = UddPolicy(max_rows_per_dataset=25)
         self.assertEqual(udd_effective_limit(None, policy), 25)
@@ -3132,6 +3187,89 @@ class InvestigationLoopCoreTests(unittest.TestCase):
             self.assertEqual(
                 r2["tool_calls"][0]["result_kind"], "final-report-accepted"
             )
+
+    def test_loop_judges_transient_robots_again_in_the_next_round(self):
+        robots_calls: list[str] = []
+        page_paths: list[str] = []
+
+        def route(host, path):
+            if path == "/robots.txt":
+                robots_calls.append(path)
+                if len(robots_calls) == 1:
+                    return TimeoutError("robots fetch timed out")
+                return FakeResponse(404)
+            page_paths.append(path)
+            return FakeResponse(
+                200, body=b"<html><body><p>page</p></body></html>")
+
+        clock = FakeClock()
+        patch_env(self, {"site.example": "93.184.216.34"}, route)
+        fetcher = Fetcher(
+            policy={"min_interval_s": 0, "timeout_s": 5.0, "max_bytes": 1024,
+                    "max_requests": 20, "max_redirects": 3},
+            clock=clock, sleep=clock.advance)
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RunStore.create(tmp, "wizznic")
+            deps = RuntimeDeps(utc_now=_step_clock(0), sleep=lambda _s: None)
+            ctx = _make_runtime(
+                store=store, run_id=store.run_id, fetcher=fetcher,
+                deps=deps)
+            round_call: list[dict[str, Any]] = []
+            refused: list[dict[str, Any]] = []
+
+            def _two_fetch_turn() -> ChatResult:
+                turn = AssistantTurn(
+                    content="",
+                    finish_reason="tool_calls",
+                    tool_calls=tuple(
+                        ToolCall(
+                            id=f"c-1-{index}",
+                            name="fetch_url",
+                            arguments_raw=json.dumps(
+                                {"url": f"https://site.example/{path}"}),
+                        )
+                        for index, path in enumerate(("a", "b"))
+                    ),
+                    safety_failure=False,
+                )
+                return ChatResult(
+                    model="fake-model",
+                    endpoint="http://127.0.0.1:8000/v1/chat/completions",
+                    status=200,
+                    body='{"ok":true}',
+                    turn=turn,
+                    error=None,
+                    duration_s=0.01,
+                )
+
+            def _second_round(messages: list[dict[str, Any]]) -> ChatResult:
+                refused.extend(
+                    json.loads(message["content"])
+                    for message in messages if message["role"] == "tool")
+                return _tool_turn(
+                    "c-2", "fetch_url", {"url": "https://site.example/a"})
+
+            model = _ScriptedModelClient(
+                [_two_fetch_turn(), _second_round], audit=round_call.append)
+            run_investigation_loop(
+                ctx=ctx,
+                store=store,
+                model_client=model,
+                limits=_default_limits(max_rounds=2),
+                truncation=_default_truncation(),
+                round_call=round_call,
+                model_retries=0,
+                deps=deps,
+            )
+
+            self.assertEqual(
+                [payload["error"]["kind"] for payload in refused],
+                ["robots-unknown", "robots-unknown"])
+            self.assertEqual(
+                [payload["robots"]["cached"] for payload in refused],
+                [False, True])
+            self.assertEqual(len(robots_calls), 2)
+            self.assertEqual(page_paths, ["/a"])
 
     def test_loop_terminal_modes_and_tool_call_budget(self):
         url = "https://example.org/p"

@@ -117,6 +117,9 @@ class RoutingFetcher:
         self.request_count += 1
         return self._routes[url]
 
+    def expire_transient_robots(self):
+        pass
+
 
 def six_source_verbose_script():
     return RecordingModel([
@@ -340,6 +343,7 @@ def verbose_ctx(sink, **overrides):
         "limits": {"max_rounds": 4, "max_tool_calls": 8,
                    "max_body_chars": 40000, "max_links": 120,
                    "max_context_chars": 320000,
+                   "repology_max_bytes": 2000000,
                    "max_report_repairs": 2},
         "display": {"mailto_max": 5, "copyright_max": 5, "footer_max": 5,
                     "max_url_chars": 2048,
@@ -367,9 +371,9 @@ def verbose_ctx(sink, **overrides):
 
 class GithubClientVerboseThreadingTests(unittest.TestCase):
     """The round-1 BLOCKER fix: GithubClient's OWN internal Fetcher
-    (:180) receives the caller's sink -- investigate builds a fresh
-    client per github tool call, so the sink must ride the
-    constructor every time."""
+    (:180) receives the caller's sink -- investigate builds the run's
+    one client through the tool runtime, so the sink must ride the
+    constructor."""
 
     def test_verbose_reaches_internal_fetcher(self):
         sink = make_verbose("investigate", True)

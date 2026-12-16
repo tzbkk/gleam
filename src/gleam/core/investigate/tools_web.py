@@ -435,6 +435,29 @@ def tool_search_web(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
+def github_client(ctx: Any) -> Any:
+    """The run's one GitHub client, built on the first ``github`` call:
+    its robots cache and request count span the run, and every call
+    re-applies the remaining shared budget before querying."""
+
+    if ctx.github_client is None:
+        fetch_policy = {
+            "max_bytes": int(ctx.fetcher.policy.get("max_bytes", 262144)),
+            "timeout_s": float(ctx.fetcher.policy.get("timeout_s", 15.0)),
+            "max_redirects": int(ctx.fetcher.policy.get("max_redirects", 3)),
+            "min_interval_s": float(
+                ctx.fetcher.policy.get("min_interval_s", 1.0)
+            ),
+        }
+        ctx.github_client = ctx.deps.github_client_cls(
+            api_base=ctx.github_base,
+            policy=ctx.github_policy,
+            fetch_policy=fetch_policy,
+            verbose=ctx.verbose,
+        )
+    return ctx.github_client
+
+
 def tool_github(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
     if not ctx.github_base:
         return {
@@ -455,21 +478,9 @@ def tool_github(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
     remaining = ctx.remaining_requests()
     if remaining <= 0:
         return {"error": ctx.budget_exhausted_error("github")}
-    fetch_policy = {
-        "max_bytes": int(ctx.fetcher.policy.get("max_bytes", 262144)),
-        "timeout_s": float(ctx.fetcher.policy.get("timeout_s", 15.0)),
-        "max_redirects": int(ctx.fetcher.policy.get("max_redirects", 3)),
-        "min_interval_s": float(
-            ctx.fetcher.policy.get("min_interval_s", 1.0)
-        ),
-        "max_requests": remaining,
-    }
-    client = ctx.deps.github_client_cls(
-        api_base=ctx.github_base,
-        policy=ctx.github_policy,
-        fetch_policy=fetch_policy,
-        verbose=ctx.verbose,
-    )
+    client = github_client(ctx)
+    client.set_request_budget(remaining)
+    before = client.request_count
     try:
         result = client.query(
             action, owner, repo, page=page, per_page=per_page
@@ -479,7 +490,7 @@ def tool_github(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
             "error": {"kind": "argument-invalid", "message": str(exc)}
         }
     finally:
-        ctx.absorb_requests(client.request_count)
+        ctx.absorb_requests(client.request_count - before)
     error = error_dict(result.errors[0]) if result.errors else None
     fetch_outcome = FetchOutcome(
         ok=(result.status == "ok"),

@@ -41,6 +41,7 @@ __all__ = [
     "REPO_RE",
     "build_github_url",
     "candidate_http_url",
+    "has_next_link",
     "parse_next_page",
     "rate_limit_info",
     "validate_api_base",
@@ -150,9 +151,10 @@ def build_github_url(api_base: str, action: str, owner: str, repo: str,
     supplied (the hard 1..100 bound is action-independent) but
     are only SENT for the paginated ``releases``/``commits``/``forks``
     actions. ``forks`` always carries the
-    frozen ``sort=newest`` (pushed-at ordering) and defaults to
-    ``per_page=100`` at the client so one call covers the liveness
-    rubric; pagination stays explicit via ``next_page``.
+    frozen ``sort=newest`` (pushed-at ordering); the client defaults
+    ``per_page`` to the policy's value for every paginated action, so
+    a default page fits the fetch byte cap, and pagination stays
+    explicit via ``next_page``.
     """
 
     if action not in GITHUB_ACTIONS:
@@ -233,20 +235,11 @@ def rate_limit_info(headers: dict) -> dict | None:
     return info if any(v is not None for v in info.values()) else None
 
 
-def parse_next_page(link_header, request_url: str) -> int | None:
-    """Parse the ``page`` parameter of a ``Link rel="next"`` header.
-
-    The page number is adopted ONLY when the Link target shares the
-    request's origin (scheme/host/port) AND sits under the request's
-    path prefix (segment-aware: ``/repos/o/r`` must not match
-    ``/repos/o/rx/...``). Anything else -- cross-origin targets,
-    malformed URLs, out-of-bound pages -- is silently dropped. The
-    returned number is metadata for the NEXT EXPLICIT call; it is
-    never followed automatically.
-    """
+def _next_link_targets(link_header):
+    """Yield the target URL of every ``Link rel="next"`` part."""
 
     if not isinstance(link_header, str) or not link_header:
-        return None
+        return
     for part in link_header.split(","):
         fields = part.split(";")
         if len(fields) < 2:
@@ -255,10 +248,50 @@ def parse_next_page(link_header, request_url: str) -> int | None:
         rel = ";".join(fields[1:]).strip().lower()
         if 'rel="next"' not in rel and "'next'" not in rel:
             continue
-        if not (url_field.startswith("<") and url_field.endswith(">")):
-            continue
+        if url_field.startswith("<") and url_field.endswith(">"):
+            yield url_field[1:-1]
+
+
+def has_next_link(link_header) -> bool:
+    """Whether the ``Link`` header names a next page at all, adopted by
+    :func:`parse_next_page` or not."""
+
+    return any(True for _ in _next_link_targets(link_header))
+
+
+def _same_resource(next_parsed, req_parsed) -> bool:
+    """Whether a Link target names the request's own resource: it sits
+    under the request path (segment-aware: ``/repos/o/r`` must not
+    match ``/repos/o/rx/...``) or it is GitHub's id form of it,
+    ``<base>/repositories/<id>/<action>`` with the request path's last
+    segment."""
+
+    prefix = (req_parsed.path or "/").rsplit("/", 1)[0] or "/"
+    next_path = next_parsed.path or ""
+    if next_path == prefix or next_path.startswith(prefix + "/"):
+        return True
+    last = (req_parsed.path or "/").rsplit("/", 1)[-1]
+    base = prefix.rsplit("/repos/", 1)[0]
+    by_id = re.fullmatch(
+        rf"{re.escape(base)}/repositories/\d+/{re.escape(last)}",
+        next_path)
+    return by_id is not None
+
+
+def parse_next_page(link_header, request_url: str) -> int | None:
+    """Parse the ``page`` parameter of a ``Link rel="next"`` header.
+
+    The page number is adopted ONLY when the Link target shares the
+    request's origin (scheme/host/port) AND names the same resource
+    (see :func:`_same_resource`). Anything else -- cross-origin
+    targets, malformed URLs, out-of-bound pages -- yields ``None``.
+    The returned number is metadata for the NEXT EXPLICIT call; it is
+    never followed automatically.
+    """
+
+    for target in _next_link_targets(link_header):
         try:
-            next_parsed = urllib.parse.urlsplit(url_field[1:-1])
+            next_parsed = urllib.parse.urlsplit(target)
             req_parsed = urllib.parse.urlsplit(request_url)
             next_port = next_parsed.port  # bad ports raise here
             req_port = req_parsed.port
@@ -270,9 +303,7 @@ def parse_next_page(link_header, request_url: str) -> int | None:
                        and next_port == req_port)
         if not same_origin:
             continue
-        prefix = (req_parsed.path or "/").rsplit("/", 1)[0] or "/"
-        next_path = next_parsed.path or ""
-        if next_path != prefix and not next_path.startswith(prefix + "/"):
+        if not _same_resource(next_parsed, req_parsed):
             continue
         try:
             params = urllib.parse.parse_qs(next_parsed.query)

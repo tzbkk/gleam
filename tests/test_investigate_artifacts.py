@@ -72,6 +72,9 @@ class RedirectFetcher:
         self._start = "http://example.org/start"
         self._final = "https://example.org/final"
 
+    def expire_transient_robots(self):
+        pass
+
     def fetch(self, url, headers=None):
         self.request_count += 1
         hops = [
@@ -102,6 +105,9 @@ class RobotsAbstainFetcher:
                        "min_interval_s": 1.0, "user_agent": "test"}
         self.request_count = 0
         self._robots_bodies = {}
+
+    def expire_transient_robots(self):
+        pass
 
     def fetch(self, url, headers=None):
         self.request_count += 1
@@ -146,6 +152,9 @@ class RobotsForbiddenFetcher:
                        "min_interval_s": 1.0, "user_agent": "test"}
         self.request_count = 0
         self._robots_bodies = {}
+
+    def expire_transient_robots(self):
+        pass
 
     def fetch(self, url, headers=None):
         self.request_count += 1

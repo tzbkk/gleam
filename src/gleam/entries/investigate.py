@@ -77,9 +77,9 @@ Flags, grouped:
                             one request per second)
     --repology-timeout SECONDS   Repology request timeout (default 40)
     --repology-max-bytes BYTES   Repology answer byte cap (default
-                            2000000, range 262144..4194304); recorded
-                            in run.json, not yet applied by the
-                            run's repology tool
+                            2000000, range 262144..4194304); an
+                            answer larger than the cap is a failure,
+                            never parsed; recorded in run.json
     --max-report-repairs N  repair attempts for a rejected final
                             report (default 4)
 

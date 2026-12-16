@@ -256,6 +256,7 @@ class ToolRuntime:
         self.search_policy = search_policy
         self.github_base = github_base
         self.github_policy = github_policy
+        self.github_client: Any = None
         self.bts_enabled = bts_enabled
         self.bts_policy = bts_policy
         self.bts_control_mode = bts_control_mode
@@ -476,6 +477,10 @@ class ToolRuntime:
                 operator_exempt_hosts=self.robots_exempt_hosts,
                 budget_check=shared_budget,
                 verbose=self.verbose,
+                fetch_policy={
+                    "max_bytes": int(self.limits["repology_max_bytes"]),
+                    "max_redirects": int(self.fetcher.policy["max_redirects"]),
+                },
             )
         return self._repology_client
 
