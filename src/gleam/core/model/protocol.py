@@ -10,7 +10,7 @@ Design notes:
 
 - The ``github`` action enum includes ``forks`` (fork list sorted by
   most recently pushed,
-  ``/repos/{owner}/{repo}/forks?sort=newest&per_page=100``).
+  ``/repos/{owner}/{repo}/forks?sort=newest&per_page=10``).
 - Operator-owned robots.txt exemption -- a domain-granular hostname
   list (``robots-exempt.txt``, key ``GLEAM_ROBOTS_EXEMPT_FILE``) read
   once at startup through the config layer and injected into the public
@@ -46,19 +46,21 @@ Design notes:
   surfaces one repair-loop validation error. The system-prompt rubric
    rule (3) additionally states the quotable-text lifeline: quotes may
    be verbatim substrings of any tool-returned text (fetched page
-   bodies, search snippets, UDD cells -- UDD results are columnar, so
-   from UDD only a cell value as shown is a quotation, never a column
-   name paired with its value); on a failed page fetch the search
-   snippet or UDD cell is cited instead, never a quote from memory,
-   and a rejected candidate quote is repaired by reading a cited
-   observation back through read_evidence, never by resubmitting it
-   unchanged.
+    bodies, search snippets, UDD cells -- UDD results come back as
+    columns and rows, shown as one column: value line per cell, so a
+    quote is a cell value exactly as shown or such a line of a single
+    cell, never cells stitched from different rows); on a failed page
+    fetch the search snippet or UDD cell is cited instead, never a
+    quote from memory, and a rejected candidate quote is repaired by
+    reading a cited observation back through read_evidence, never by
+    resubmitting it unchanged.
 - The 7th managed tool is ``repology`` (actions ``search``/``project``
   against the operator-configured Repology base, default
   https://repology.org), and the 3rd CLI module ``gleam repology``
-  ships the same digests human-driven. Four closed-table keys
+  ships the same digests human-driven. Five closed-table keys
   (GLEAM_REPOLOGY_MAX_REQUESTS 6 / GLEAM_REPOLOGY_MIN_INTERVAL 1.1 /
-  GLEAM_REPOLOGY_TIMEOUT 15 / GLEAM_REPOLOGY_BASE, 60 keys total)
+  GLEAM_REPOLOGY_TIMEOUT 40 / GLEAM_REPOLOGY_MAX_BYTES 2000000 /
+  GLEAM_REPOLOGY_BASE, 61 keys total)
   follow the BTS budget precedent, and every repology request
   reserves from the investigation's shared HTTP budget. The repology
   client carries a tool-intrinsic robots.txt exemption for the host of

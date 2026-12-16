@@ -366,6 +366,44 @@ class InvestigateTerminals(unittest.TestCase):
                     for content in tool_contents), 4)
             self.assertFalse(any('"accepted": true' in content
                                  for content in tool_contents))
+            rejections = [json.loads(content) for content in tool_contents
+                          if '"accepted": false' in content]
+            self.assertEqual(
+                [rejection["message"].split(".")[0]
+                 for rejection in rejections],
+                ["report rejected; this used repair "
+                 f"{number} of 4" for number in range(1, 5)])
+            for rejection in rejections:
+                self.assertIn(
+                    "Call validate_report_draft with the revised report "
+                    "first: it lists the remaining problems without "
+                    "using a repair", rejection["message"])
+
+    def test_truncated_turn_is_explained_and_the_loop_goes_on(self):
+        truncated = safety_turn(
+            {"content": "cut off mid-", "tool_calls": [
+                {"id": "t-1", "function": {"name": "fetch_url",
+                                           "arguments": "{"}}]},
+            finish_reason="length")
+        with tempfile.TemporaryDirectory() as store:
+            script = ScriptedModel(
+                [truncated, prose_result("nothing found")])
+            with model_patch(script):
+                result = inv.run(**run_kwargs(store))
+            summary = read_run_json(only_run_dir(store))
+        self.assertEqual(result.kind, "no-final-report")
+        self.assertEqual(summary["rounds"][0]["error"]["kind"], "truncated")
+        self.assertEqual(summary["rounds"][0]["tool_calls"], [])
+        rejections = [
+            message["content"] for message in script.seen_messages[1]
+            if message.get("role") == "user"
+            and message["content"].startswith("SAFETY REJECTION: ")]
+        self.assertEqual(len(rejections), 1)
+        self.assertIn("cut off at the output-token limit (max_tokens)",
+                      rejections[0])
+        self.assertIn("or go straight to the tool call", rejections[0])
+        self.assertNotIn("was invalid", rejections[0])
+        self.assertIn("Resend a valid turn:", rejections[0])
 
     def test_malformed_envelope_zero_tools_loop_continues(self):
         with tempfile.TemporaryDirectory() as store:

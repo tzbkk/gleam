@@ -247,15 +247,26 @@ def run_investigation_loop(
             round_entry["error"] = safety_error
             errors.append(f"round {round_no}: {safety_error['kind']}: "
                           f"{safety_error.get('message', '')}")
+            if safety_error["kind"] == "truncated":
+                verdict = (
+                    "your previous assistant turn was cut off at the "
+                    "output-token limit (max_tokens) before it was "
+                    "complete; the reasoning or a long tool call "
+                    "filled the output budget: resend the turn with "
+                    "shorter reasoning or a shorter call, or go "
+                    "straight to the tool call. NO")
+            else:
+                verdict = (
+                    f"your previous assistant turn was invalid "
+                    f"({safety_error['kind']}: "
+                    f"{safety_error.get('message', '')}) and NO")
             messages.append({
                 "role": "user",
                 "content": (
-                    "SAFETY REJECTION: your previous assistant turn was "
-                    f"invalid ({safety_error['kind']}: "
-                    f"{safety_error.get('message', '')}) and NO tool "
-                    "calls from it were executed. Resend a valid turn: "
-                    "either assistant text, or well-formed tool_calls "
-                    "with unique ids, string names, and JSON-object "
+                    f"SAFETY REJECTION: {verdict} tool calls from it "
+                    "were executed. Resend a valid turn: either "
+                    "assistant text, or well-formed tool_calls with "
+                    "unique ids, string names, and JSON-object "
                     "arguments."),
             })
             state.flush(store)
@@ -339,11 +350,17 @@ def run_investigation_loop(
                             completed = True
                         else:
                             result_payload["message"] = (
-                                "report rejected; fix these problems and "
-                                "call finish_investigation again — keep "
+                                "report rejected; this used repair "
+                                f"{finish_repairs} of "
+                                f"{limits['max_report_repairs']}. Fix "
+                                "these problems and call "
+                                "finish_investigation again — keep "
                                 "the dismissed_links you already stated "
                                 "and add the rest (the ledger below "
-                                "already subtracts them)")
+                                "already subtracts them). Call "
+                                "validate_report_draft with the revised "
+                                "report first: it lists the remaining "
+                                "problems without using a repair.")
                 else:
                     try:
                         result_payload = ctx.execute(tc.name, args)

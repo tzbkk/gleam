@@ -164,14 +164,16 @@ class SharedRequestBudget:
         self.extra_requests += spent
 
 
+DISMISSAL_RULE = (
+    "Only an observed, uncovered link may be dismissed with a "
+    "reason. A dismissal entry for a repository that is already "
+    "covered is ignored: it is not an error and it is not counted "
+    "as a dismissal."
+)
+
+
 class GithubCoverageLedger:
     """Follow-up ledger for discovered vs. engaged GitHub repositories."""
-
-    DISMISSAL_RULE = (
-        "Only an observed, uncovered link may be dismissed with a "
-        "reason. If a repository is already covered, remove it from "
-        "dismissed_links."
-    )
 
     def __init__(self) -> None:
         self.discovered: dict[str, str] = {}
@@ -207,7 +209,7 @@ class GithubCoverageLedger:
         links = [
             {
                 "repository": repo,
-                "url": display,
+                "url": f"https://{display}",
                 "covered": repo in self.covered,
             }
             for repo, display in sorted(self.discovered.items())
@@ -215,8 +217,10 @@ class GithubCoverageLedger:
         state: dict[str, Any] = {
             "github_links": links,
             "covered_repositories": sorted(self.covered),
-            "uncovered_repositories": self.uncovered(dismissed),
-            "dismissal_rule": self.DISMISSAL_RULE,
+            "uncovered_repositories": [
+                f"https://{display}"
+                for display in self.uncovered(dismissed)],
+            "dismissal_rule": DISMISSAL_RULE,
         }
         if dismissed:
             state["dismissed_repositories"] = sorted(dismissed)

@@ -63,12 +63,68 @@ class Candidate:
     fetch: bool = True  # only web candidates are fetched by default
 
 
+_JSON_ESCAPES = {
+    "n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f",
+    '"': '"', "\\": "\\", "/": "/",
+}
+_HEX4 = re.compile(r"[0-9a-fA-F]{4}")
+
+
+def decode_json_escapes(text: str) -> str:
+    """Turn JSON escape sequences back into characters: ``\\n``, ``\\t``,
+    ``\\r``, ``\\b``, ``\\f``, ``\\"``, ``\\\\``, ``\\/`` and
+    ``\\uXXXX`` (a valid surrogate pair combines into one character).
+
+    One left-to-right pass with JSON's own consumption rule: a
+    recognised pair emits its character and both characters are
+    consumed, so JSON's ``\\\\n`` (a literal backslash then ``n``)
+    becomes backslash + ``n`` and never a newline. Anything else after
+    a backslash -- an unknown letter, ``\\x41``, a truncated or
+    non-hex ``\\u``, a trailing lone backslash -- emits the backslash
+    unchanged, so the decoder never raises on untrusted text."""
+
+    if "\\" not in text:
+        return text
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch != "\\" or i + 1 >= n:
+            out.append(ch)
+            i += 1
+            continue
+        nxt = text[i + 1]
+        if nxt in _JSON_ESCAPES:
+            out.append(_JSON_ESCAPES[nxt])
+            i += 2
+            continue
+        if nxt == "u" and _HEX4.fullmatch(text, i + 2, i + 6):
+            code = int(text[i + 2:i + 6], 16)
+            if (0xD800 <= code <= 0xDBFF
+                    and text[i + 6:i + 8] == "\\u"
+                    and _HEX4.fullmatch(text, i + 8, i + 12)):
+                low = int(text[i + 8:i + 12], 16)
+                if 0xDC00 <= low <= 0xDFFF:
+                    out.append(chr(0x10000 + ((code - 0xD800) << 10)
+                                   + (low - 0xDC00)))
+                    i += 12
+                    continue
+            out.append(chr(code))
+            i += 6
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _word_tokens(text: str) -> list[str]:
-    """Quote-gate word tokens: Unicode NFC, punctuation of every kind
-    stripped (ASCII punctuation and each category-P character), case
-    folded, then split on whitespace."""
+    """Quote-gate word tokens: JSON escapes decoded (evidence text is
+    exposed as a JSON document, so a line break or a non-ASCII
+    character reaches the model as ``\\n`` or ``\\uXXXX``), then
+    Unicode NFC, punctuation of every kind stripped (ASCII punctuation
+    and each category-P character), case folded, split on whitespace."""
     bare = "".join(
-        ch for ch in unicodedata.normalize("NFC", text)
+        ch for ch in unicodedata.normalize("NFC", decode_json_escapes(text))
         if ch not in string.punctuation
         and not unicodedata.category(ch).startswith("P"))
     return bare.casefold().split()
@@ -238,6 +294,33 @@ def _observed_urls_hint(urls: set[str], limit: int = 8) -> str:
     return f"observed spellings there: {shown}{suffix}"
 
 
+_URL_REMEDY = ("cite the search or UDD observation that showed this "
+               "URL, fetch it successfully, or drop it")
+
+
+def _failed_fetch_observation(ctx: ValidationContext,
+                              url_norm: str) -> str | None:
+    """The first page fetch of this run that requested ``url_norm``
+    without qualifying it, or ``None``.
+
+    Evidence entries carry no success flag: a failed fetch is exactly
+    a page-fetch entry whose requested URL is not among its qualifying
+    URLs. ``None`` also when some observation of the run does qualify
+    the URL (a later fetch succeeded): then the candidate only has to
+    cite that observation."""
+
+    if any(url_norm in entry["qualifying_urls_norm"]
+           for entry in ctx.evidence.values()):
+        return None
+    return next(
+        (obs_id for obs_id, entry in ctx.evidence.items()
+         if entry["kind"] == "page-fetch"
+         and any(isinstance(field, str) and norm_url(field) == url_norm
+                 for field in (entry["requested_url"],
+                               entry["final_url"]))),
+        None)
+
+
 def _evidence_label(entry: dict) -> str:
     """How a rejection names one observation: by the kind of text it
     holds for the summary kinds, by its URL for a fetched page."""
@@ -292,7 +375,9 @@ def collect_dismissals(report: dict, ctx: ValidationContext,
 
     ``problems`` collects every rejection reason (the finish-time
     validation); ``None`` collects silently (the rejection ledger and
-    the free draft preview, which must never invent problems).
+    the free draft preview, which must never invent problems). An
+    entry for a repository this run already covers is ignored: no
+    problem, and it is not counted as a dismissal.
     """
 
     def note(message: str) -> None:
@@ -330,10 +415,6 @@ def collect_dismissals(report: dict, ctx: ValidationContext,
                 f"showed)")
             continue
         if parsed[0] in ctx.covered_github_repos:
-            note(
-                f"dismissed_links[{i}].url {url!r} is already "
-                f"covered by this run; remove this dismissal entry "
-                f"instead of changing the URL")
             continue
         if parsed[0] not in ctx.discovered_github_repos:
             note(
@@ -403,15 +484,22 @@ def validate_report(report, ctx: ValidationContext) -> list[str]:
             for obs_id in known_ids:
                 cited_urls_norm |= ctx.evidence[obs_id][
                     "qualifying_urls_norm"]
-            if norm_url(url) not in cited_urls_norm:
-                problems.append(
+            candidate_norm = norm_url(url)
+            if candidate_norm not in cited_urls_norm:
+                problem = (
                     f"candidates[{i}].url {url!r} is not among the URLs "
                     f"observed by the cited supporting observations "
                     f"(their fetched URLs / extracted links); matching "
                     f"ignores a trailing slash and scheme/host case; "
                     f"{_observed_urls_hint(cited_urls_norm)}; "
-                    f"memory-only or unrelated-observation URLs are "
-                    f"rejected")
+                    f"{_URL_REMEDY}")
+                failed = _failed_fetch_observation(ctx, candidate_norm)
+                if failed is not None:
+                    problem += (
+                        f"; this URL was requested in observation "
+                        f"{failed} but that fetch did not succeed, so "
+                        f"it does not qualify yet: {_URL_REMEDY}")
+                problems.append(problem)
         if not isinstance(cand.get("why"), str) \
                 or not cand["why"].strip():
             problems.append(f"candidates[{i}].why must be a non-empty "
@@ -461,7 +549,8 @@ def validate_report(report, ctx: ValidationContext) -> list[str]:
                                        | dismissed):
         problems.append(
             f"uncovered GitHub repository observed in tool results: "
-            f"{repo} — investigate it (github repo/readme/releases), "
+            f"https://{repo} — investigate it (github "
+            f"repo/readme/releases), "
             f"fetch its page, or list it in dismissed_links with your "
             f"reason before citing a verdict that ignores it")
     return problems

@@ -19,6 +19,7 @@ import unittest
 from unittest.mock import patch
 
 from gleam.entries import investigate as inv
+from gleam.core.transport import FetchOutcome
 from tests._investigate_helpers import (
     FakeFetcher,
     FakeGithubClient,
@@ -93,10 +94,12 @@ class UncoveredRepoGate(unittest.TestCase):
                 report_citing_search(payload), ctx)
         # one validation error per uncovered repo, discovery order
         self.assertEqual(len(problems), 2)
-        self.assertIn("uncovered GitHub repository", problems[0])
-        self.assertIn("github.com/BratishkaErik/ncdu", problems[0])
-        self.assertIn("uncovered GitHub repository", problems[1])
-        self.assertIn("github.com/other/project", problems[1])
+        self.assertIn("uncovered GitHub repository observed in tool "
+                      "results: https://github.com/BratishkaErik/ncdu",
+                      problems[0])
+        self.assertIn("uncovered GitHub repository observed in tool "
+                      "results: https://github.com/other/project",
+                      problems[1])
 
     def test_github_any_action_covers_case_insensitively(self):
         search = FakeSearchClient(search_result_with_github(
@@ -147,7 +150,7 @@ class UncoveredRepoGate(unittest.TestCase):
                 quote="fork of the project"), ctx)
         self.assertEqual(len(problems), 1)
         self.assertIn("uncovered GitHub repository observed in tool "
-                      "results: github.com/foo/bar", problems[0])
+                      "results: https://github.com/foo/bar", problems[0])
 
     def test_forks_payload_urls_are_not_discovery(self):
         search = FakeSearchClient(search_result_with_github(
@@ -228,17 +231,17 @@ class DismissedLinksGate(unittest.TestCase):
         self.assertTrue(any("was not observed in tool results of this "
                             "run" in p for p in problems))
 
-    def test_dismissal_of_covered_link_requires_removal(self):
+    def test_dismissal_of_covered_link_is_ignored(self):
         search = FakeSearchClient(search_result_with_github(self.TOPIC))
         with gate_ctx(search_client=search) as ctx:
             payload = ctx.tool_search_web({"query": "ncdu fork"})
             ctx.covered_github_repos.add("topics/yoran-heling")
-            problems = inv.validate_report(self._report(
-                payload, [{"url": self.TOPIC,
-                           "reason": "topic page"}]), ctx)
-        self.assertEqual(len(problems), 1)
-        self.assertIn("already covered by this run", problems[0])
-        self.assertIn("remove this dismissal entry", problems[0])
+            report = self._report(payload, [{"url": self.TOPIC,
+                                             "reason": "topic page"}])
+            self.assertEqual(inv.validate_report(report, ctx), [])
+            preview = ctx.tool_validate_report_draft({"draft": report})
+        self.assertTrue(preview["accepted"])
+        self.assertNotIn("dismissed_repositories", preview["ledger"])
 
     def test_report_state_and_draft_preview_expose_live_ledger(self):
         search = FakeSearchClient(search_result_with_github(self.TOPIC))
@@ -248,7 +251,7 @@ class DismissedLinksGate(unittest.TestCase):
             self.assertEqual(state["uncovered_repositories"], [])
             self.assertEqual(state["github_links"][0], {
                 "repository": "topics/yoran-heling",
-                "url": "github.com/topics/yoran-heling",
+                "url": "https://github.com/topics/yoran-heling",
                 "covered": False})
             draft = self._report(payload, [{
                 "url": self.TOPIC, "reason": "topic page"}])
@@ -317,6 +320,86 @@ class UrlGateNormalization(unittest.TestCase):
         self.assertIn("not among the URLs observed", problems[0])
         self.assertIn("observed spellings there:", problems[0])
         self.assertIn("https://example.org/Path", problems[0])
+        self.assertTrue(problems[0].endswith(
+            "; cite the search or UDD observation that showed this URL, "
+            "fetch it successfully, or drop it"), problems[0])
+        self.assertNotIn("was requested in observation", problems[0])
+
+
+class UrlGateNamesTheFailedObservation(unittest.TestCase):
+    """A candidate URL that only a failed fetch requested is rejected
+    with the observation that requested it; a URL that some
+    observation of the run does qualify gets the remedy alone."""
+
+    DOWN = "https://example.org/down"
+    UP = "https://example.org/up"
+    REMEDY = ("cite the search or UDD observation that showed this URL, "
+              "fetch it successfully, or drop it")
+
+    def _fetcher(self, failures):
+        """FakeFetcher double: each entry of ``failures`` maps a URL to
+        the number of its leading fetches that get no response at all."""
+
+        class _Failing(FakeFetcher):
+            def fetch(self, url, headers=None):
+                left = failures.get(url, 0)
+                if left:
+                    failures[url] = left - 1
+                    self.request_count += 1
+                    return FetchOutcome(
+                        ok=False, final_url=url,
+                        error={"kind": "connection-error",
+                               "message": "refused in test"})
+                return super().fetch(url, headers)
+        return _Failing(b"page body")
+
+    def _url_problem(self, failures, candidate, cited, urls):
+        """Fetch ``urls`` in order, then validate one candidate at
+        ``candidate`` citing the fetches at ``cited`` (indices into
+        ``urls``); returns the fetch payloads and the candidate's
+        URL-gate problem."""
+
+        with gate_ctx(fetcher=self._fetcher(failures)) as ctx:
+            fetches = [ctx.tool_fetch_url({"url": url}) for url in urls]
+            report = {
+                "summary": "upstream presence found",
+                "candidates": [{
+                    "url": candidate,
+                    "why": "seen in a fetch result",
+                    "supporting_obs_ids": [
+                        fetches[index]["observation_id"]
+                        for index in cited],
+                    "quote": "refused in test",
+                }],
+                "uncertainties": "none for the test",
+            }
+            problems = inv.validate_report(report, ctx)
+        self.assertEqual(len(problems), 1, problems)
+        return fetches, problems[0]
+
+    def test_url_only_a_failed_fetch_requested_names_that_observation(
+            self):
+        fetches, problem = self._url_problem(
+            {self.DOWN: 1}, "https://EXAMPLE.org/down/", [0],
+            (self.DOWN, self.UP))
+        self.assertTrue(problem.endswith(
+            f"; this URL was requested in observation "
+            f"{fetches[0]['observation_id']} but that fetch did not "
+            f"succeed, so it does not qualify yet: {self.REMEDY}"),
+            problem)
+
+    def test_url_a_successful_fetch_showed_gets_the_remedy_alone(self):
+        _fetches, problem = self._url_problem(
+            {self.DOWN: 1}, self.UP, [0], (self.DOWN, self.UP))
+        self.assertTrue(problem.endswith(f"; {self.REMEDY}"), problem)
+        self.assertNotIn("was requested in observation", problem)
+
+    def test_recovered_url_is_not_described_as_failed(self):
+        fetches, problem = self._url_problem(
+            {self.DOWN: 1}, self.DOWN, [0], (self.DOWN, self.DOWN))
+        self.assertIn("error", fetches[0])
+        self.assertNotIn("error", fetches[1])
+        self.assertNotIn("was requested in observation", problem)
 
 
 class DiscoverySurfaceGate(unittest.TestCase):
@@ -355,10 +438,13 @@ class DiscoverySurfaceGate(unittest.TestCase):
             ctx.tool_fetch_url({"url": "https://example.org/x"})
             state = ctx.tool_inspect_report_state({})
         self.assertEqual(state["uncovered_repositories"],
-                         ["github.com/dundee/gdu"])
+                         ["https://github.com/dundee/gdu"])
         self.assertEqual([link["repository"]
                           for link in state["github_links"]],
                          ["dundee/gdu", "topics/disk-usage"])
+        self.assertEqual([link["url"] for link in state["github_links"]],
+                         ["https://github.com/dundee/gdu",
+                          "https://github.com/topics/disk-usage"])
 
     def test_reserved_segments_are_site_pages_but_real_owners_are_not(self):
         self.assertTrue(inv._is_github_site_path("topics/disk-usage"))
@@ -419,9 +505,12 @@ class UncoveredRepoGateRepairLoop(unittest.TestCase):
             self.assertEqual(len(feedback["problems"]), 1)
             self.assertIn("uncovered GitHub repository",
                           feedback["problems"][0])
-            self.assertIn("fix these problems", feedback["message"])
+            self.assertIn("report rejected; this used repair 1 of 4. "
+                          "Fix these problems", feedback["message"])
+            self.assertIn("Call validate_report_draft with the revised "
+                          "report first", feedback["message"])
             self.assertEqual(feedback["ledger"]["uncovered_repositories"],
-                             ["github.com/BratishkaErik/ncdu"])
+                             ["https://github.com/BratishkaErik/ncdu"])
             # the accepted report is the resubmitted one; the rejected
             # submission never leaked into run.json
             summary = read_run_json(only_run_dir(store))
@@ -478,9 +567,10 @@ class UncoveredRepoGateRepairLoop(unittest.TestCase):
             self.assertEqual(result.status, "ok", result.data["detail"])
             feedback = json.loads(script.seen_messages[2][-1]["content"])
         self.assertEqual(len(feedback["problems"]), 1)
-        self.assertIn("github.com/other/project", feedback["problems"][0])
+        self.assertIn("results: https://github.com/other/project",
+                      feedback["problems"][0])
         self.assertEqual(feedback["ledger"]["uncovered_repositories"],
-                         ["github.com/other/project"])
+                         ["https://github.com/other/project"])
         self.assertEqual(feedback["ledger"]["dismissed_repositories"],
                          ["some/fork"])
 
@@ -527,10 +617,15 @@ class UncoveredRepoGateRepairLoop(unittest.TestCase):
                 summary["final_report"]["dismissed_links"],
                 [{"url": topic, "reason": reason}])
 
-    def test_covered_dismissal_is_removed_after_feedback(self):
-        topic = "https://github.com/topics/yoran-heling"
+    def test_covered_dismissal_is_accepted_and_kept_verbatim(self):
+        """A dismissal entry for a repository the run already covers
+        costs no repair: the report that carries it is accepted as
+        submitted and stored verbatim."""
 
-        def finish(call_id, dismissed):
+        topic = "https://github.com/topics/yoran-heling"
+        reason = "topic page"
+
+        def finish(call_id):
             def build(messages):
                 for message in reversed(messages):
                     if message.get("role") != "tool":
@@ -539,10 +634,8 @@ class UncoveredRepoGateRepairLoop(unittest.TestCase):
                     if payload.get("engine") == inv.SEARCH_ENGINE:
                         report = report_citing_search(
                             payload, url=topic, quote=topic)
-                        if dismissed:
-                            report["dismissed_links"] = [{
-                                "url": topic,
-                                "reason": "topic page"}]
+                        report["dismissed_links"] = [{
+                            "url": topic, "reason": reason}]
                         return tool_call_turn(call_id,
                                               "finish_investigation",
                                               report)
@@ -556,8 +649,7 @@ class UncoveredRepoGateRepairLoop(unittest.TestCase):
                 tool_call_turn("e-2", "github", {
                     "action": "repo", "owner": "topics",
                     "repo": "yoran-heling"}),
-                finish("e-3", True),
-                finish("e-4", False),
+                finish("e-3"),
             ])
             with patch("gleam.entries.investigate.SearxngClient",
                        return_value=search), \
@@ -567,11 +659,11 @@ class UncoveredRepoGateRepairLoop(unittest.TestCase):
                     model_patch(script):
                 result = inv.run(**run_kwargs(store))
             self.assertEqual(result.status, "ok", result.data["detail"])
-            feedback = json.loads(script.seen_messages[3][-1]["content"])
-            self.assertIn("already covered by this run",
-                          feedback["problems"][0])
+            self.assertEqual(result.data["final_report_validation"], "ok")
             summary = read_run_json(only_run_dir(store))
-            self.assertNotIn("dismissed_links", summary["final_report"])
+        self.assertEqual(script.turns, [])
+        self.assertEqual(summary["final_report"]["dismissed_links"],
+                         [{"url": topic, "reason": reason}])
 
 
 if __name__ == "__main__":

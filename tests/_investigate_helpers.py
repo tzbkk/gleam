@@ -179,7 +179,7 @@ def forged_finish_turn(call_id):
     report = {
         "summary": "forged report",
         "candidates": [{
-            "url": "https://memory-only.example/forged",
+            "url": "https://unobserved.example/forged",
             "why": "from model memory",
             "supporting_obs_ids": ["does-not-exist"],
             "quote": "THIS QUOTE NEVER APPEARED IN ANY TOOL RESULT",

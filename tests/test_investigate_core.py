@@ -147,10 +147,12 @@ def make_evidence(
     exposed: list[str],
     kind: str = "page-fetch",
     final_url: str = "https://example.org/page",
+    requested_url: Any = None,
 ) -> dict[str, Any]:
     return {
         "observation_id": obs_id,
         "kind": kind,
+        "requested_url": requested_url,
         "final_url": final_url,
         "qualifying_urls_norm": {norm_url(u) for u in urls},
         "exposed_segments": list(exposed),
@@ -298,6 +300,27 @@ class CollectDismissalsTests(unittest.TestCase):
         self.assertIn("dismissed_links[1].url must be a non-empty string",
                       problems[1])
 
+    def test_covered_repository_dismissal_is_no_problem_and_not_counted(
+            self):
+        ctx = StubValidationContext(
+            discovered_github_repos={
+                "alice/one": "github.com/alice/one",
+                "bob/two": "github.com/bob/two",
+            },
+            covered_github_repos={"bob/two"},
+        )
+        report = {
+            "dismissed_links": [
+                {"url": "https://github.com/bob/two", "reason": ""},
+                {"url": "https://github.com/alice/one",
+                 "reason": "not a fork"},
+            ]
+        }
+        problems: list[str] = []
+        self.assertEqual(
+            collect_dismissals(report, ctx, problems), {"alice/one"})
+        self.assertEqual(problems, [])
+
 
 class ValidateReportCoreTests(unittest.TestCase):
     """Direct validation tests using only StubValidationContext."""
@@ -326,7 +349,11 @@ class ValidateReportCoreTests(unittest.TestCase):
                 {
                     "url": "https://github.com/org/noise",
                     "reason": "Unrelated mirror link.",
-                }
+                },
+                {
+                    "url": "https://github.com/org/covered",
+                    "reason": "Already engaged by the github call.",
+                },
             ],
         )
         self.assertEqual(validate_report(draft, ctx), [])
@@ -484,6 +511,49 @@ class ValidateReportCoreTests(unittest.TestCase):
         self.assertIn("(+2 more)", many_problems[0])
         self.assertIn("https://example.org/p00", many_problems[0])
         self.assertNotIn("https://example.org/p09", many_problems[0])
+
+    def test_url_gate_names_only_a_failed_page_fetch_as_the_requester(self):
+        down = "https://example.org/down"
+        text = "some returned text"
+        failed = make_evidence(
+            "obs-failed", urls=[], exposed=[text],
+            requested_url=down, final_url=down)
+        search = make_evidence(
+            "obs-search", urls=[], exposed=[text],
+            kind="search", requested_url=down, final_url=down)
+        recovered = make_evidence(
+            "obs-recovered", urls=[down], exposed=[text])
+
+        def url_problem(ctx: ValidationContext, cited: list[str]) -> str:
+            draft = valid_draft()
+            draft["candidates"][0].update(
+                url="https://EXAMPLE.org/down/", quote=text,
+                supporting_obs_ids=cited)
+            problems = validate_report(draft, ctx)
+            self.assertEqual(len(problems), 1, problems)
+            return problems[0]
+
+        problem = url_problem(
+            StubValidationContext(evidence={"obs-failed": failed}),
+            ["obs-failed"])
+        self.assertTrue(problem.endswith(
+            "; this URL was requested in observation obs-failed but "
+            "that fetch did not succeed, so it does not qualify yet: "
+            "cite the search or UDD observation that showed this URL, "
+            "fetch it successfully, or drop it"), problem)
+
+        # a search or UDD observation never lists its own request URL
+        # as qualifying, so that shape does not mean a failed fetch
+        problem = url_problem(
+            StubValidationContext(evidence={"obs-search": search}),
+            ["obs-search"])
+        self.assertNotIn("was requested in observation", problem)
+
+        problem = url_problem(
+            StubValidationContext(
+                evidence={"obs-failed": failed, "obs-recovered": recovered}),
+            ["obs-failed"])
+        self.assertNotIn("was requested in observation", problem)
 
     def test_quote_rejection_labels_udd_holder_as_udd_rows(self):
         ctx = StubValidationContext(
@@ -650,6 +720,18 @@ class PromptConstantTests(unittest.TestCase):
     def test_system_prompt_is_nonempty_string(self):
         self.assertIsInstance(INVESTIGATE_SYSTEM_PROMPT, str)
         self.assertTrue(INVESTIGATE_SYSTEM_PROMPT.strip())
+
+    def test_system_prompt_rules_state_what_the_validator_enforces(self):
+        # rule (4) and rule (8a): a github 404 other than readme
+        # counts as covered
+        self.assertIn("on an action other than readme",
+                      INVESTIGATE_SYSTEM_PROMPT)
+        # rule (3): UDD cells, in the wording of the column: value
+        # line per cell rendering
+        self.assertIn("never stitch cells from different rows",
+                      INVESTIGATE_SYSTEM_PROMPT)
+        self.assertNotIn("is your own composition, never a quotation",
+                         INVESTIGATE_SYSTEM_PROMPT)
 
 
 class CountPhraseTests(unittest.TestCase):
@@ -1181,12 +1263,23 @@ class GithubCoverageLedgerTests(unittest.TestCase):
             plain_state["covered_repositories"], ["org/one", "org/two"]
         )
         self.assertEqual(
-            plain_state["uncovered_repositories"], ["github.com/Org/Three"]
+            plain_state["uncovered_repositories"],
+            ["https://github.com/Org/Three"],
         )
         self.assertEqual(
             [link["repository"] for link in plain_state["github_links"]],
             ["features/actions", "org/one", "org/three", "org/two"],
         )
+        self.assertEqual(
+            [link["url"] for link in plain_state["github_links"]],
+            ["https://github.com/features/actions",
+             "https://github.com/Org/One",
+             "https://github.com/Org/Three",
+             "https://github.com/Org/Two"],
+        )
+        self.assertEqual(plain_state["dismissal_rule"],
+                         ledger.DISMISSAL_RULE)
+        self.assertNotIn("remove it from", ledger.DISMISSAL_RULE)
         covered_by_repo = {
             link["repository"]: link["covered"]
             for link in plain_state["github_links"]
@@ -2007,7 +2100,8 @@ class ToolRuntimeWebToolsTests(unittest.TestCase):
 
         state = ctx.execute("inspect_report_state", {})
         self.assertEqual(
-            state["uncovered_repositories"], ["github.com/Org/Uncovered"]
+            state["uncovered_repositories"],
+            ["https://github.com/Org/Uncovered"],
         )
 
         draft = {
