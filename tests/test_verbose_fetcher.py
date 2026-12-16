@@ -158,8 +158,9 @@ class FetcherNarrationTests(unittest.TestCase):
         self.assertFalse(out.ok)
         self.assertEqual(out.error["kind"], "robots-unknown")
         self.assertIn("robots https://site.example/page: unknown "
-                      "(robots body truncated at robots_max_bytes; "
-                      "rules may be incomplete; conservative abstain)",
+                      "(robots.txt at https://site.example:443/robots.txt "
+                      "was cut at robots_max_bytes; rules may be "
+                      "incomplete; conservative abstain)",
                       self.messages())
 
     # -------------------------------------------------------- dns lines

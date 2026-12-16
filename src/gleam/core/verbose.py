@@ -50,7 +50,7 @@ def make_verbose(module: str, enabled: bool, stream=None):
 #: One robots.txt verdict label accepted by :func:`robots_line`.
 RobotsVerdict = Literal["allow", "disallow", "exempt", "unknown"]
 
-_ROBOTS_STATUS = re.compile(r"robots status (\d+); ")
+_ROBOTS_STATUS = re.compile(r"(?:robots status|robots\.txt at \S+ answered status) (\d+); ")
 
 
 def robots_line(url: str, verdict: RobotsVerdict,
@@ -65,8 +65,10 @@ def robots_line(url: str, verdict: RobotsVerdict,
     exempt note label for ``exempt`` (``"operator file"`` or a
     caller-supplied note such as ``"tool-intrinsic, API terms"``),
     and the verdict's detail string for ``unknown``: status-shaped
-    details (``robots status 503; ...``) compress to
-    ``robots 503, abstain``; every other detail is quoted verbatim.
+    details compress to ``robots 503, abstain`` -- the Fetcher's
+    ``robots.txt at <url> answered status 503; ...`` and the bts
+    ``robots status 503; ...`` alike; every other detail is quoted
+    verbatim.
     """
     match verdict:
         case "allow":

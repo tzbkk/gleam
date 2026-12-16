@@ -135,8 +135,10 @@ class ChangingRobotsFetcher(RobotsBodyFetcher):
 
 
 class RobotsForbiddenFetcher:
-    """No-response fetch double with the exact decision net.py
-    produces for a robots 403 answer (conservative abstain, no body)."""
+    """No-response fetch double with the decision net.py produces for a
+    robots 403 answer (status-shaped detail, conservative abstain, no
+    body). The stored record keeps ``result``/``detail``; the round
+    bookkeeping keys (``query``, ``transient``) are not persisted."""
 
     def __init__(self):
         self.policy = {"max_bytes": 262144, "timeout_s": 15.0,
@@ -150,11 +152,14 @@ class RobotsForbiddenFetcher:
         return FetchOutcome(
             ok=False, final_url=url,
             robots={"result": "unknown",
-                    "detail": "robots status 403; conservative abstain",
+                    "detail": "robots.txt at http://example.org:80/robots.txt"
+                              " answered status 403; conservative abstain",
                     "url": "http://example.org:80/robots.txt",
-                    "cached": False},
+                    "cached": False, "path": "/x", "query": "",
+                    "transient": False},
             error={"kind": "robots-unknown",
-                   "message": "robots status 403; conservative abstain"})
+                   "message": "robots.txt at http://example.org:80/robots.txt"
+                              " answered status 403; conservative abstain"})
 
 
 class SourceDocumentTests(unittest.TestCase):
@@ -387,8 +392,9 @@ class RobotsProvenanceTests(unittest.TestCase):
 
     def test_robots_403_abstain_records_null_provenance(self):
         """Failure path: a robots 403 conservative abstain carries the
-        transport decision (result "unknown" as net.py produces it)
-        with ``content_sha256``/``path`` null and no robots file."""
+        transport decision (result "unknown" as net.py produces it,
+        status-shaped detail) with ``content_sha256``/``path`` null and
+        no robots file."""
         with tempfile.TemporaryDirectory() as store:
             fetcher = RobotsForbiddenFetcher()
             script = ScriptedModel([

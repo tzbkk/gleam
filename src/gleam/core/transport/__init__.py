@@ -8,7 +8,7 @@ investigate entry):
   ``REDIRECT_STATUSES``, ``open_connection``
 - safety: ``check_host(host) -> HostCheck``, ``validate surface``
   (``FetchError``, ``origin_key``, ``ALLOWED_SCHEMES``,
-  ``public_address``, ``validate_url``)
+  ``public_address``, ``public_addresses``, ``validate_url``)
 - extraction: ``extract_text(body, content_type, base_url=None) ->
   RichExtraction`` (``.text``/``.extractor``/... plus ``.to_dict()``),
   ``extract_page``, ``decode_readme``
@@ -31,7 +31,8 @@ from .net import (DEFAULT_POLICY, REDIRECT_STATUSES, FetchOutcome, Fetcher,
 from .outcomes import (ABSTAIN, ABSTAIN_KINDS, HTTP_ERROR, OK, OUTCOMES,
                        TRANSPORT_ERROR, outcome_for)
 from .safety import (ALLOWED_SCHEMES, FetchError, HostCheck, check_host,
-                     origin_key, public_address, validate_url)
+                      origin_key, public_address, public_addresses,
+                      validate_url)
 
 __all__ = [
     "ABSTAIN", "ABSTAIN_KINDS", "ALLOWED_SCHEMES", "DEFAULT_POLICY",
@@ -40,5 +41,5 @@ __all__ = [
     "RichExtraction", "TRAFILATURA_VERSION", "TRANSPORT_ERROR",
     "check_host", "decode_readme", "extract_page", "extract_text",
     "open_connection", "origin_key", "outcome_for", "public_address",
-    "validate_url",
+    "public_addresses", "validate_url",
 ]

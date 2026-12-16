@@ -226,11 +226,13 @@ class RobotsLineTests(unittest.TestCase):
             "robots repology.org: exempt (tool-intrinsic, API terms)")
 
     def test_unknown_status_details_compress(self):
-        # The Fetcher shapes "...; conservative abstain", bts shapes
-        # "...; recorded" — both compress to "robots <status>, abstain".
+        # The Fetcher shapes "robots.txt at <url> answered status <n>;
+        # conservative abstain", bts shapes "robots status <n>; recorded"
+        # -- both compress to "robots <status>, abstain" from position 0.
         self.assertEqual(
             robots_line("https://site/x", "unknown",
-                        "robots status 503; conservative abstain"),
+                        "robots.txt at https://site:443/robots.txt "
+                        "answered status 503; conservative abstain"),
             "robots https://site/x: unknown (robots 503, abstain)")
         self.assertEqual(
             robots_line("https://site/x", "unknown",
@@ -238,7 +240,9 @@ class RobotsLineTests(unittest.TestCase):
             "robots https://site/x: unknown (robots 503, abstain)")
 
     def test_unknown_raw_detail_verbatim_fallback(self):
-        detail = ("robots fetch failed (timeout: stalled); "
+        detail = ("robots.txt at https://site:443/robots.txt could not be "
+                  "fetched (timeout: no answer from site:443 within 5s "
+                  "(connect/TLS handshake; tried 1 address(es))); "
                   "conservative abstain")
         self.assertEqual(
             robots_line("https://site/x", "unknown", detail),

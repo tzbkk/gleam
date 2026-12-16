@@ -43,7 +43,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import assert_never
 
-from .safety import FetchError, origin_key, public_address, validate_url
+from .safety import FetchError, origin_key, public_addresses, validate_url
 from ..user_agent import USER_AGENT
 from ..verbose import QUIET, robots_line
 
@@ -139,12 +139,14 @@ def _single_request(url: str, timeout: float, max_bytes: int, user_agent: str,
     parsed = validate_url(url)
     host = parsed.hostname
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    pinned_ip = public_address(host)
+    # At most two validated addresses per request: the first is dialed,
+    # the second is the fallback for a connect / TLS-handshake timeout.
+    # Every candidate passed the public-unicast check on its own.
+    candidates = public_addresses(host)[:2]
     path = parsed.path or "/"
     if parsed.query:
         path += "?" + parsed.query
 
-    conn = open_connection(parsed.scheme, host, port, pinned_ip, timeout)
     headers = {
         "User-Agent": user_agent,
         "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5",
@@ -156,8 +158,38 @@ def _single_request(url: str, timeout: float, max_bytes: int, user_agent: str,
     # inject arbitrary headers
     for key, value in (extra_headers or {}).items():
         headers[str(key)] = str(value)
+    for index, pinned_ip in enumerate(candidates):
+        conn = open_connection(parsed.scheme, host, port, pinned_ip, timeout)
+        try:
+            # The lazy TCP connect and the TLS handshake both happen
+            # inside request() (http.client connects on the first send),
+            # so that call is the only phase allowed to switch address.
+            conn.request(method, path, headers=headers)
+        except (socket.timeout, TimeoutError) as exc:
+            _close(conn)
+            if index + 1 < len(candidates):
+                continue
+            raise FetchError(
+                "timeout",
+                f"no answer from {host}:{port} within {timeout:g}s "
+                f"(connect/TLS handshake; tried {len(candidates)} "
+                f"address(es))") from exc
+        except ssl.SSLError as exc:
+            _close(conn)
+            raise FetchError(
+                "connection-error",
+                f"TLS handshake with {host}:{port} (pinned {pinned_ip}) "
+                f"failed: {type(exc).__name__}: {exc}") from exc
+        except OSError as exc:
+            _close(conn)
+            raise FetchError(
+                "connection-error",
+                f"connection to {host}:{port} (pinned {pinned_ip}) "
+                f"failed: {type(exc).__name__}: {exc}") from exc
+        # The request was sent: this connection now carries the response
+        # and the finally below closes it
+        break
     try:
-        conn.request(method, path, headers=headers)
         response = conn.getresponse()
         status = response.status
         headers = _response_headers(response)
@@ -170,8 +202,9 @@ def _single_request(url: str, timeout: float, max_bytes: int, user_agent: str,
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise FetchError("timeout",
-                                     f"body read deadline exceeded for {url}")
+                    raise FetchError(
+                        "timeout",
+                        f"body read deadline exceeded for {url} ({timeout:g}s)")
                 if conn.sock is not None:
                     conn.sock.settimeout(remaining)
                 chunk = response.read(8192)
@@ -189,26 +222,44 @@ def _single_request(url: str, timeout: float, max_bytes: int, user_agent: str,
         except FetchError as exc:
             body_error = exc
         except (socket.timeout, TimeoutError) as exc:
-            body_error = FetchError("timeout", f"{type(exc).__name__}: {exc}")
+            body_error = FetchError(
+                "timeout",
+                f"{type(exc).__name__} during the body read of {url} "
+                f"({timeout:g}s limit): {exc}")
         except OSError as exc:
-            body_error = FetchError("connection-error",
-                                    f"{type(exc).__name__}: {exc}")
+            # Includes an ssl.SSLError here: raised during the body read,
+            # which is not a handshake failure
+            body_error = FetchError(
+                "connection-error",
+                f"{type(exc).__name__} during the body read of {url} "
+                f"({timeout:g}s limit): {exc}")
         return HopResult(url=url, status=status, pinned_ip=pinned_ip,
                          headers=headers, body=b"".join(chunks),
                          body_truncated=truncated, error=body_error)
     except FetchError:
         raise
     except (socket.timeout, TimeoutError) as exc:
-        raise FetchError("timeout", f"{type(exc).__name__}: {exc}") from exc
+        # The header wait: response headers never arrived
+        raise FetchError(
+            "timeout",
+            f"no response headers from {host}:{port} within "
+            f"{timeout:g}s") from exc
     except OSError as exc:
-        raise FetchError("connection-error", f"{type(exc).__name__}: {exc}") from exc
-    except (http.client.HTTPException, ssl.SSLError, ValueError) as exc:
+        raise FetchError(
+            "connection-error",
+            f"connection to {host}:{port} (pinned {pinned_ip}) "
+            f"failed: {type(exc).__name__}: {exc}") from exc
+    except (http.client.HTTPException, ValueError) as exc:
         raise FetchError("transport-error", f"{type(exc).__name__}: {exc}") from exc
     finally:
-        try:
-            conn.close()
-        except Exception:
-            pass
+        _close(conn)
+
+
+def _close(conn) -> None:
+    try:
+        conn.close()
+    except Exception:
+        pass
 
 
 @dataclass
@@ -263,6 +314,9 @@ class Fetcher:
         # redirect destination) issues no extra request
         self._robots_rules: dict[str, dict] = {}
         self._robots_bodies: dict[str, bytes] = {}
+        # Crawl-delay declared by a host's robots.txt, keyed by the
+        # lowercased netloc of the URLs judged against it (capped at 30 s)
+        self._crawl_delay: dict[str, float] = {}
         self._clock = clock
         self._sleep = sleep
         # Operator exemption: domain-granular, lowercased. The
@@ -285,7 +339,8 @@ class Fetcher:
         self.request_count += 1
 
     def _throttle(self, netloc: str) -> None:
-        interval = float(self.policy["min_interval_s"])
+        interval = max(float(self.policy["min_interval_s"]),
+                       self._crawl_delay.get(netloc, 0.0))
         if interval <= 0:
             return
         last = self._last_hit.get(netloc)
@@ -341,52 +396,61 @@ class Fetcher:
         cached = self._robots_rules.get(key)
         if cached is not None:
             return dict(cached, cached=True)
-        rules = {"mode": "unknown", "detail": "not fetched", "url": robots_url}
         try:
             hop = self._fetch_follow(
                 robots_url, max_bytes=int(self.policy["robots_max_bytes"]))
         except FetchError as exc:
+            if exc.kind == "budget-exhausted":
+                # A run-wide cap, not a host-level verdict: propagates as
+                # itself (matching the page-request side), unchanged
+                raise
             if exc.kind in ("dns-error", "connection-error",
-                            "unsafe-destination", "budget-exhausted"):
+                            "unsafe-destination"):
                 # Host-level failure (including an unsafe address): the page
                 # fetch would fail the same way, so surface the original
                 # error instead of mislabeling an unreachable/unsafe host as
-                # a robots abstain; budget exhaustion likewise propagates as
-                # itself (matching the page-request side), not as unknown
-                raise
+                # a robots abstain
+                raise FetchError(
+                    exc.kind,
+                    f"robots.txt check failed: {robots_url} could not be "
+                    f"fetched ({exc.message}); host-level failure, it "
+                    f"applies to every URL on {key}") from exc
             rules = {"mode": "unknown",
-                     "detail": f"robots fetch failed ({exc.kind}: {exc.message}); "
+                     "detail": f"robots.txt at {robots_url} could not be "
+                               f"fetched ({exc.kind}: {exc.message}); "
                                f"conservative abstain",
-                     "url": robots_url}
-            if exc.kind not in ("timeout", "redirect-cap"):
-                # Timeouts and redirect-cap overruns are transient: their
-                # unknown verdict is not cached per origin, so the next
-                # decision fetches robots again instead of turning a
-                # transient unknown into a sticky abstain
-                self._robots_rules[key] = rules
+                     "url": robots_url,
+                     "transient": exc.kind in ("timeout", "redirect-cap")}
+            self._robots_rules[key] = rules
             return dict(rules, cached=False)
         status = hop.status or 0
         if hop.error is not None:
             rules = {"mode": "unknown",
-                     "detail": f"robots fetch error mid-body (status {status}, "
-                               f"{hop.error.kind}); conservative abstain",
-                     "url": robots_url}
+                     "detail": f"robots.txt at {robots_url} failed mid-body "
+                               f"(status {status}, {hop.error.kind}); "
+                               f"conservative abstain",
+                     "url": robots_url,
+                     "transient": hop.error.kind == "timeout"}
         elif status in (404, 410):
-            rules = {"mode": "absent", "detail": f"robots absent ({status})",
-                     "url": robots_url}
+            rules = {"mode": "absent",
+                     "detail": f"robots absent ({status})",
+                     "url": robots_url, "transient": False}
         elif status in (401, 403) or status >= 500 or not (200 <= status < 300):
             rules = {"mode": "unknown",
-                     "detail": f"robots status {status}; conservative abstain",
-                     "url": robots_url}
+                     "detail": f"robots.txt at {robots_url} answered "
+                               f"status {status}; conservative abstain",
+                     "url": robots_url,
+                     "transient": status == 429 or status >= 500}
         else:
             if hop.body_truncated:
                 # robots body truncated at robots_max_bytes: trailing
                 # Disallow lines may be lost, the rules are incomplete, so
                 # abstain as unknown -- never read that as "allowed"
                 rules = {"mode": "unknown",
-                         "detail": "robots body truncated at robots_max_bytes; "
-                                   "rules may be incomplete; conservative abstain",
-                         "url": robots_url}
+                         "detail": f"robots.txt at {robots_url} was cut at "
+                                   f"robots_max_bytes; rules may be "
+                                   f"incomplete; conservative abstain",
+                         "url": robots_url, "transient": False}
             else:
                 text = hop.body.decode("utf-8", "replace")
                 self._robots_bodies[key] = hop.body
@@ -396,12 +460,33 @@ class Fetcher:
                 except Exception as exc:  # parser failures are unknown
                     rules = {"mode": "unknown",
                              "detail": f"robots parse error: {exc}",
-                             "url": robots_url}
+                             "url": robots_url, "transient": False}
                 else:
+                    self._remember_crawl_delay(parser, parsed)
                     rules = {"mode": "rules", "parser": parser,
-                             "detail": "robots rules parsed", "url": robots_url}
+                             "detail": "robots rules parsed",
+                             "url": robots_url, "transient": False}
         self._robots_rules[key] = rules
         return dict(rules, cached=False)
+
+    def _remember_crawl_delay(self, parser, parsed) -> None:
+        """Store a robots.txt Crawl-delay (capped at 30 s) under the judged
+        URL's lowercased netloc: the exact key ``_throttle`` looks up."""
+
+        delay = parser.crawl_delay(self.policy["user_agent"])
+        if delay is None:
+            delay = parser.crawl_delay("*")
+        if delay is not None and delay > 0:
+            self._crawl_delay[parsed.netloc.lower()] = min(float(delay), 30.0)
+
+    def expire_transient_robots(self) -> None:
+        """Drop every cached robots verdict marked transient (a timeout, a
+        429/5xx answer, a redirect-cap overrun) so the next decision on
+        that origin fetches again; everything else stays cached."""
+
+        for key in [key for key, rules in self._robots_rules.items()
+                    if rules.get("transient")]:
+            del self._robots_rules[key]
 
     def _narrate_robots(self, url: str, host: str, decision: dict) -> None:
         """One robots verdict narration line per decision, through the
@@ -438,17 +523,25 @@ class Fetcher:
             self._narrate_robots(url, host, decision)
             return decision
         rules = self._robots_rules_for(parsed)
+        path = parsed.path or "/"
+        query = parsed.query or ""
         base = {"detail": rules["detail"], "url": rules.get("url"),
-                "cached": bool(rules.get("cached"))}
+                "cached": bool(rules.get("cached")),
+                "path": path, "query": query,
+                "transient": bool(rules.get("transient"))}
         if rules["mode"] == "absent":
             decision = dict(base, result="allowed")
         elif rules["mode"] == "unknown":
             decision = dict(base, result="unknown")
         else:
             allowed = rules["parser"].can_fetch("*", url)
-            decision = dict(base,
-                            result="allowed" if allowed else "disallow",
-                            path=parsed.path or "/")
+            path_with_query = path + ("?" + query if query else "")
+            decision = dict(
+                base, result="allowed" if allowed else "disallow",
+                detail=(f"robots.txt at {rules['url']} allows this URL"
+                        if allowed else
+                        f"robots.txt at {rules['url']} disallows "
+                        f"{path_with_query}"))
         self._narrate_robots(url, host, decision)
         return decision
 
@@ -489,7 +582,7 @@ class Fetcher:
                     hop = self._request_counted(current, headers=headers)
                 except FetchError as exc:
                     # Address pinning failed inside the request (raised
-                    # by public_address before any connection); only
+                    # by public_addresses before any connection); only
                     # the two address-rejection kinds narrate a dns line
                     if exc.kind in ("unsafe-destination", "dns-error"):
                         self._verbose(
@@ -530,6 +623,18 @@ class Fetcher:
                                "message": f"server error status {hop.status}"})
                 # 2xx / 3xx-terminal / 4xx: the HTTP exchange completed (the
                 # semantic grading of 4xx happens in the outcomes layer)
+                if hop.body_truncated and self.policy.get("reject_truncated"):
+                    # A caller that needs whole documents opts in: a body
+                    # cut at the byte cap is unusable, never a partial read
+                    return FetchOutcome(
+                        ok=False, status=hop.status, final_url=current,
+                        redirect_chain=chain, hops=hops, robots=robots,
+                        body=hop.body, body_truncated=True,
+                        error={"kind": "response-too-large",
+                               "message": f"body exceeded the byte cap "
+                                          f"({self.policy['max_bytes']} bytes) "
+                                          f"and was cut; not usable as a "
+                                          f"complete document"})
                 return FetchOutcome(
                     ok=True, status=hop.status, final_url=current,
                     redirect_chain=chain, hops=hops, robots=robots,
@@ -543,7 +648,7 @@ class Fetcher:
                                   f"({self.policy['max_redirects']})"})
         except FetchError as exc:
             return FetchOutcome(
-                ok=False, status=(hops[-1].status if hops else None),
+                ok=False, status=None,
                 final_url=current, redirect_chain=chain, hops=hops,
                 robots=last_robots,
                 error={"kind": exc.kind, "message": exc.message})

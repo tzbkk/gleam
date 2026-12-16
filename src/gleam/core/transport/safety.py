@@ -69,22 +69,24 @@ def _candidate_addresses(host: str) -> list[str]:
         infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
     except OSError as exc:
         raise FetchError("dns-error", f"resolution failed for {host}: {exc}") from exc
-    # The pinned-IP model dials exactly one address with no fallback, so
-    # prefer IPv4 when the resolver offers both families: a host whose AAAA
-    # route is unreachable from the operator network must not shadow a
-    # working A record just because the resolver happens to list IPv6
-    # first (observed as deterministic fetch timeouts behind blackholed
-    # IPv6).
+    # IPv4 comes first when the resolver offers both families: the
+    # fetcher dials the validated addresses in this order and a host
+    # whose AAAA route is unreachable from the operator network must not
+    # shadow a working A record just because the resolver happens to
+    # list IPv6 first (observed as deterministic fetch timeouts behind
+    # blackholed IPv6). The next validated address is the fallback.
     v4 = [info[4][0] for info in infos if info[0] == socket.AF_INET]
     v6 = [info[4][0] for info in infos if info[0] == socket.AF_INET6]
     return v4 + v6
 
 
-def public_address(host: str) -> str:
-    """Resolve host and return the first address passing the public-unicast
-    checks; raise FetchError when no candidate qualifies."""
+def public_addresses(host: str) -> list[str]:
+    """Resolve host and return every candidate address passing the
+    public-unicast checks, IPv4 first (resolver order within a family);
+    raise FetchError when no candidate qualifies."""
 
     problems = []
+    public: list[str] = []
     for raw in _candidate_addresses(host):
         try:
             addr = ipaddress.ip_address(raw)
@@ -103,9 +105,18 @@ def public_address(host: str) -> str:
                 or not addr.is_global):
             problems.append(f"non-public {raw}")
             continue
-        return str(addr)
-    raise FetchError("unsafe-destination", "no public address for host "
-                     + host + "; rejected: " + "; ".join(problems[:4]))
+        public.append(str(addr))
+    if not public:
+        raise FetchError("unsafe-destination", "no public address for host "
+                         + host + "; rejected: " + "; ".join(problems[:4]))
+    return public
+
+
+def public_address(host: str) -> str:
+    """Resolve host and return the first address passing the public-unicast
+    checks; raise FetchError when no candidate qualifies."""
+
+    return public_addresses(host)[0]
 
 
 def check_host(host: str) -> HostCheck:
