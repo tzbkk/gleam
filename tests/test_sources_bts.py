@@ -1642,6 +1642,9 @@ class AutoFallbackMatrixTest(unittest.TestCase):
         self.assertEqual(r.errors[0].code, "transport-error")
         self.assertIn("robots", r.errors[0].message)
         self.assertIn("never bypassed", r.errors[0].message)
+        self.assertIn("explicitly disallows https://bugs.debian.org/",
+                      r.errors[0].message)
+        self.assertNotIn("does not clearly permit", r.errors[0].message)
         self.assertEqual(
             r.attempts,
             [{"source": "soap",
@@ -1667,6 +1670,9 @@ class AutoFallbackMatrixTest(unittest.TestCase):
         self.assertEqual(r.errors[0].code, "transport-error")
         self.assertIn("auto fallback to mbox not attempted",
                       r.errors[0].message)
+        self.assertIn("is unknown (", r.errors[0].message)
+        self.assertIn("conservative abstain", r.errors[0].message)
+        self.assertNotIn("does not clearly permit", r.errors[0].message)
         self.assertEqual(mbox_calls(), [])
 
     def test_robots_body_truncated_is_unknown_no_fallback(self):
@@ -1689,6 +1695,8 @@ class AutoFallbackMatrixTest(unittest.TestCase):
         self.assertEqual(r.errors[0].code, "transport-error")
         self.assertIn("auto fallback to mbox not attempted",
                       r.errors[0].message)
+        self.assertIn("is unknown (", r.errors[0].message)
+        self.assertIn("conservative abstain", r.errors[0].message)
         self.assertEqual(mbox_calls(), [])
 
     def test_mbox_budget_exhaustion_reports_both_attempts(self):

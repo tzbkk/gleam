@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
+from urllib.parse import urlparse
 
 from gleam.core.result import UsageError
 from gleam.core.storage import source_dir_for_label
@@ -49,6 +51,54 @@ def tool_validate_report_draft(ctx: Any, args: dict[str, Any]) -> dict[str, Any]
             "preview does not consume a finish repair"
         ),
     }
+
+
+def _refusal_hint(ctx: Any, kind: str, url: str) -> str | None:
+    """A redirect-to-the-right-tool suggestion for a robots refusal:
+    gleam-authored constants only, matched by exact host (hostname is
+    already lowercased; userinfo, ports and look-alike hosts never
+    match). The two path hints additionally require the ``robots-
+    disallow`` kind (a host-level unknown refusal turns the alternative
+    URL back as well). No match -> None: the payload then carries no
+    hint key."""
+
+    host = urlparse(url).hostname
+    if host == "github.com":
+        if ctx.github_base:
+            return (
+                "use the github tool (actions repo, releases, commits, "
+                "forks, readme) for owner/repo data instead of fetching "
+                "github.com pages"
+            )
+        return (
+            "the github tool is disabled in this run; rely on search "
+            "snippets and state the uncertainty"
+        )
+    if host == "bugs.debian.org":
+        if ctx.bts_enabled:
+            return (
+                "use fetch_bug with the bug number from this URL "
+                "instead of fetching the page"
+            )
+        return (
+            "fetch_bug is disabled in this run; cite the search "
+            "snippet instead"
+        )
+    if kind != "robots-disallow":
+        return None
+    path = urlparse(url).path
+    if host == "salsa.debian.org" and path.startswith("/-/raw/"):
+        return (
+            "fetch the same file as a blob page instead: replace "
+            "/-/raw/ with /-/blob/ in the path"
+        )
+    if host == "sourceforge.net" and re.match(
+            r"^/p/[^/]+/code/?$", path):
+        return (
+            "fetch the browser view instead: insert /HEAD/tree after "
+            "/code in the path"
+        )
+    return None
 
 
 def tool_fetch_url(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
@@ -162,9 +212,39 @@ def tool_fetch_url(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
             ),
         }
     if payload.get("error"):
-        payload["note"] = (
-            "error means unknown, never proof of absence or death"
-        )
+        kind = payload["error"].get("kind")
+        if kind in ("robots-disallow", "robots-unknown"):
+            if kind == "robots-disallow":
+                prefix = ""
+                if result.redirect_chain:
+                    prefix = (
+                        f"after {len(result.redirect_chain)} redirect "
+                        "hop(s) from the requested URL, "
+                    )
+                payload["note"] = (
+                    f"{prefix}not fetched: {result.robots['detail']}. "
+                    "The rule holds for the rest of this run: this URL "
+                    "and every URL it covers on that host will be "
+                    "refused again without a request."
+                )
+            else:
+                tail = (
+                    "; it is re-judged in the next round."
+                    if result.robots.get("transient")
+                    else "; it holds for the rest of this run."
+                )
+                payload["note"] = (
+                    f"not fetched: {result.robots['detail']}. "
+                    "This is a host-level refusal, not a statement "
+                    f"about the page{tail}"
+                )
+            hint = _refusal_hint(ctx, kind, result.final_url or url)
+            if hint:
+                payload["hint"] = hint
+        else:
+            payload["note"] = (
+                "error means unknown, never proof of absence or death"
+            )
     full_text, full_links = "", []
     if rich is not None:
         full_text, full_links = rich.text, rich.links
@@ -256,6 +336,18 @@ def tool_search_web(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
                 "message": f"HTTP {resp.http_status} from search endpoint",
             },
         )
+    elif resp.status != "ok" and error:
+        # The client graded the exchange failed despite a completed
+        # HTTP answer (e.g. the ambiguous all-engines-failed-or-empty
+        # zero-results-plus-engine-failures grade): the observation must
+        # never look like a successful fetch.
+        outcome_result = FetchOutcome(
+            ok=False,
+            status=resp.http_status,
+            final_url=resp.final_url,
+            body=resp.raw_body,
+            error=error,
+        )
     else:
         outcome_result = FetchOutcome(
             ok=True,
@@ -280,7 +372,7 @@ def tool_search_web(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
         "source_kind": "third-party-search-results",
         "retrieved_at": ctx.deps.utc_now(),
     }
-    if resp.status == "ok" or resp.results:
+    if resp.status == "ok" or resp.results or error:
         result_cap = int(ctx.limits["max_links"])
         results = resp.results[:result_cap]
         for entry in results:

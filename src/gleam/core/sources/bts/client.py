@@ -358,12 +358,17 @@ class BtsClient:
             # itself right before its GET (exactly one robots line
             # per run, never two)
             self._narrate_robots(mbox_url, allowed)
-            fallback_note = (
-                "auto fallback to mbox not attempted: robots does not "
-                "clearly permit the web mbox endpoint "
-                f"({self.robots_fact.get('mode')} / "
-                f"{self.robots_fact.get('detail')}); robots is never "
-                f"bypassed")
+            if allowed is False:
+                fallback_note = (
+                    "auto fallback to mbox not attempted: robots.txt at "
+                    f"{self.robots_fact['url']} explicitly disallows "
+                    f"{mbox_url}; robots is never bypassed")
+            else:  # allowed is None: robots state unknown
+                fallback_note = (
+                    "auto fallback to mbox not attempted: robots.txt at "
+                    f"{self.robots_fact['url']} is unknown "
+                    f"({self.robots_fact['detail']}); conservative "
+                    "abstain, robots is never bypassed")
             final = BtsError(
                 soap_error.kind,
                 f"{soap_error.message}; [auto] {fallback_note}")

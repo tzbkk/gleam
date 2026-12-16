@@ -7,7 +7,10 @@ The outcome vocabulary is exactly four values:
   reported a client-side error; the response is retained and this is
   never a verdict of death.
 - ``TRANSPORT_ERROR``: the fetch failed below HTTP (DNS, connection,
-  timeout, 5xx, redirect problems); failure only ever means "unknown".
+  timeout, 5xx, redirect problems), or the search client graded the
+  exchange failed despite a completed HTTP answer (the ambiguous
+  ``all-engines-failed-or-empty`` zero-results-plus-engine-failures
+  grade); failure only ever means "unknown".
 - ``ABSTAIN``: the fetch was intentionally not carried out: robots
   disallow/unknown, exhausted request budget, unsafe destination, or
   offline mode (the five fixed ABSTAIN kinds).

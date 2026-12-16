@@ -37,6 +37,10 @@ engines:
     disabled: false
   - name: 360search
     disabled: false
+    # upstream default timeout (20 s) exceeds gleam's 10 s search
+    # deadline: a slow 360search could only ever end as an
+    # unresponsive-engine entry, so cap it below the deadline
+    timeout: 7
 
 server:
   # Deliberately a public constant: this deployment binds to 127.0.0.1

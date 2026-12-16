@@ -25,6 +25,7 @@ from gleam.core.result import DiagnosticItem, UsageError
 from gleam.core.sources.bts import BtsPolicy, BtsResult
 from gleam.core.sources.github import GithubPolicy
 from gleam.core.sources.repology import RepologyPolicy
+from gleam.core.sources.searxng import SearxngResult
 from gleam.core.sources.udd import UddPolicy, UddResult
 from gleam.core.storage import LAYOUT_DIRS, RunStore
 from gleam.core.transport import FetchOutcome
@@ -32,6 +33,7 @@ from gleam.entries import investigate as inv
 from tests._investigate_helpers import (
     BTS_BUG_PAGE,
     FakeFetcher,
+    FakeSearchClient,
     ScriptedModel,
     assert_no_rows_key as _assert_no_rows_key,
     finish_from_messages,
@@ -584,6 +586,237 @@ class FetchErrorStatus(unittest.TestCase):
         self.assertTrue(summary["errors"][0].startswith(
             "round 1/fetch_url: http-404:"))
         self.assertEqual(summary["counts"]["tool_calls"], 1)
+
+
+class RefusingFetcher:
+    """Fetch double that abstains with a robots refusal shaped like
+    net.py produces (the request was never made: no status, no hops,
+    no body)."""
+
+    def __init__(self, kind, detail, *, robots_url, path="/x",
+                 transient=False, redirect_chain=()):
+        self.policy = {"max_bytes": 262144, "timeout_s": 15.0,
+                       "max_redirects": 3, "max_requests": 12,
+                       "min_interval_s": 1.0, "user_agent": "test"}
+        self.request_count = 0
+        self._kind = kind
+        self._detail = detail
+        self._robots_url = robots_url
+        self._path = path
+        self._transient = transient
+        self._redirect_chain = list(redirect_chain)
+
+    def fetch(self, url, headers=None):
+        self.request_count += 1
+        result = ("disallow" if self._kind == "robots-disallow"
+                  else "unknown")
+        return FetchOutcome(
+            ok=False, final_url=url,
+            redirect_chain=self._redirect_chain,
+            robots={"result": result, "detail": self._detail,
+                    "url": self._robots_url, "cached": False,
+                    "path": self._path, "transient": self._transient},
+            error={"kind": self._kind, "message": self._detail})
+
+
+def _failed_search_result():
+    """The client's ambiguous grade: HTTP 200, zero results, engine
+    failures listed (searxng/client.py _parse_success)."""
+    return SearxngResult(
+        status="failed", query="wizznic upstream",
+        final_url="http://127.0.0.1:8888/search?q=wizznic+upstream",
+        http_status=200,
+        results=[],
+        unresponsive_engines=[["yandex", "timeout"],
+                              ["mwmbl", "connection error"]],
+        number_of_results=0,
+        raw_body=b'{"results": [], "unresponsive_engines": [["yandex",'
+                 b' ["timeout"]]}',
+        rendered_text="",
+        errors=[DiagnosticItem(
+            code="all-engines-failed-or-empty",
+            message="no results and some engines failed; this is "
+                    "ambiguous (cannot prove 'no results'); unresponsive "
+                    "engines are listed",
+            where="gleam.core.sources.searxng.client")],
+    )
+
+
+class FailedSearchRecordTests(unittest.TestCase):
+    """An HTTP-200 search the client graded failed (the ambiguous
+    all-engines-failed-or-empty grade) is stored as a TRANSPORT_ERROR
+    observation whose payload still carries the engine detail."""
+
+    def test_graded_failed_search_is_transport_error_with_engines(self):
+        with gate_ctx(search_client=FakeSearchClient(
+                _failed_search_result())) as ctx:
+            payload = ctx.tool_search_web({"query": "wizznic upstream"})
+        self.assertEqual(payload["status"], 200)
+        self.assertEqual(payload["error"]["kind"],
+                         "all-engines-failed-or-empty")
+        self.assertEqual(
+            payload["unresponsive_engines"],
+            [["yandex", "timeout"], ["mwmbl", "connection error"]])
+        self.assertEqual(payload["result_count"], 0)
+        self.assertIn("number_of_results", payload)
+        self.assertEqual(ctx.records[0]["outcome"], "TRANSPORT_ERROR")
+
+
+class RefusalNoteAndHintTests(unittest.TestCase):
+    """A robots refusal names the rule, whether it holds for the run or
+    is re-judged next round, the redirect hop it occurred after, and a
+    hint naming the tool or URL that works instead (gleam-authored
+    constants, exact host and path match only)."""
+
+    BUG_REFUSAL = (
+        "robots.txt at https://bugs.debian.org/robots.txt disallows "
+        "/1234567/mbox")
+
+    def _fetch(self, fetcher, url, *, github_base="kept", bts=True):
+        with gate_ctx(fetcher=fetcher, bts_enabled=bts) as ctx:
+            if github_base is None:
+                ctx.github_base = None
+            return ctx.tool_fetch_url({"url": url})
+
+    def test_bts_disallow_note_and_fetch_bug_hint(self):
+        fetcher = RefusingFetcher(
+            "robots-disallow", self.BUG_REFUSAL,
+            robots_url="https://bugs.debian.org/robots.txt",
+            path="/1234567/mbox")
+        payload = self._fetch(fetcher, "https://bugs.debian.org/1234567")
+        self.assertEqual(payload["error"]["kind"], "robots-disallow")
+        self.assertTrue(payload["note"].startswith("not fetched: "))
+        self.assertIn("The rule holds for the rest of this run",
+                      payload["note"])
+        self.assertEqual(
+            payload["hint"],
+            "use fetch_bug with the bug number from this URL instead "
+            "of fetching the page")
+
+    def test_unknown_kind_on_bts_host_still_hints_fetch_bug(self):
+        fetcher = RefusingFetcher(
+            "robots-unknown",
+            "robots.txt at https://bugs.debian.org/robots.txt answered "
+            "status 403; conservative abstain",
+            robots_url="https://bugs.debian.org/robots.txt")
+        payload = self._fetch(fetcher, "https://bugs.debian.org/1234567")
+        self.assertEqual(
+            payload["hint"],
+            "use fetch_bug with the bug number from this URL instead "
+            "of fetching the page")
+
+    def test_fetch_bug_disabled_hint_names_the_uncertainty(self):
+        fetcher = RefusingFetcher(
+            "robots-disallow", self.BUG_REFUSAL,
+            robots_url="https://bugs.debian.org/robots.txt",
+            path="/1234567/mbox")
+        payload = self._fetch(fetcher, "https://bugs.debian.org/1234567",
+                              bts=False)
+        self.assertEqual(
+            payload["hint"],
+            "fetch_bug is disabled in this run; cite the search "
+            "snippet instead")
+
+    def test_github_refusal_hint_follows_the_tool_toggle(self):
+        def github_refusal():
+            return RefusingFetcher(
+                "robots-disallow",
+                "robots.txt at https://github.com/robots.txt disallows /o/r",
+                robots_url="https://github.com/robots.txt", path="/o/r")
+        payload = self._fetch(github_refusal(), "https://github.com/o/r")
+        self.assertEqual(
+            payload["hint"],
+            "use the github tool (actions repo, releases, commits, "
+            "forks, readme) for owner/repo data instead of fetching "
+            "github.com pages")
+        payload = self._fetch(github_refusal(), "https://github.com/o/r",
+                              github_base=None)
+        self.assertEqual(
+            payload["hint"],
+            "the github tool is disabled in this run; rely on search "
+            "snippets and state the uncertainty")
+
+    def test_salsa_raw_disallow_gets_blob_hint(self):
+        fetcher = RefusingFetcher(
+            "robots-disallow",
+            "robots.txt at https://salsa.debian.org/robots.txt disallows "
+            "/-/raw/main/README",
+            robots_url="https://salsa.debian.org/robots.txt",
+            path="/-/raw/main/README")
+        payload = self._fetch(
+            fetcher, "https://salsa.debian.org/-/raw/main/README")
+        self.assertEqual(
+            payload["hint"],
+            "fetch the same file as a blob page instead: replace "
+            "/-/raw/ with /-/blob/ in the path")
+
+    def test_salsa_raw_unknown_gets_no_path_hint(self):
+        fetcher = RefusingFetcher(
+            "robots-unknown",
+            "robots.txt at https://salsa.debian.org/robots.txt answered "
+            "status 403; conservative abstain",
+            robots_url="https://salsa.debian.org/robots.txt",
+            path="/-/raw/main/README")
+        payload = self._fetch(
+            fetcher, "https://salsa.debian.org/-/raw/main/README")
+        self.assertNotIn("hint", payload)
+        self.assertIn(
+            "This is a host-level refusal, not a statement about the "
+            "page; it holds for the rest of this run.", payload["note"])
+
+    def test_unknown_transient_refusal_is_rejudged_next_round(self):
+        fetcher = RefusingFetcher(
+            "robots-unknown",
+            "robots.txt at https://salsa.debian.org/robots.txt could not "
+            "be fetched (timeout); recorded, no inference made",
+            robots_url="https://salsa.debian.org/robots.txt",
+            path="/-/raw/main/README", transient=True)
+        payload = self._fetch(
+            fetcher, "https://salsa.debian.org/-/raw/main/README")
+        self.assertIn("; it is re-judged in the next round.",
+                      payload["note"])
+        self.assertNotIn("hint", payload)
+
+    def test_sourceforge_code_gets_head_tree_hint(self):
+        fetcher = RefusingFetcher(
+            "robots-disallow",
+            "robots.txt at https://sourceforge.net/robots.txt disallows /p",
+            robots_url="https://sourceforge.net/robots.txt",
+            path="/p/foo/code/")
+        payload = self._fetch(fetcher, "https://sourceforge.net/p/foo/code/")
+        self.assertEqual(
+            payload["hint"],
+            "fetch the browser view instead: insert /HEAD/tree after "
+            "/code in the path")
+
+    def test_unlisted_and_lookalike_hosts_get_no_hint(self):
+        for url, path in (("https://example.invalid/x", "/x"),
+                          ("https://gist.github.com/o/r", "/o/r")):
+            fetcher = RefusingFetcher(
+                "robots-disallow",
+                f"robots.txt at https://{url.split('//', 1)[1]}/robots.txt"
+                f" disallows {path}",
+                robots_url=f"https://{url.split('//', 1)[1]}/robots.txt",
+                path=path)
+            payload = self._fetch(fetcher, url)
+            self.assertNotIn("hint", payload, url)
+
+    def test_disallow_after_one_redirect_names_the_hop(self):
+        fetcher = RefusingFetcher(
+            "robots-disallow", self.BUG_REFUSAL,
+            robots_url="https://bugs.debian.org/robots.txt",
+            path="/1234567/mbox",
+            redirect_chain=[{"from": "https://deb.li/abc",
+                             "to": "https://bugs.debian.org/1234567",
+                             "status": 301}])
+        payload = self._fetch(fetcher, "https://bugs.debian.org/1234567")
+        self.assertTrue(payload["note"].startswith(
+            "after 1 redirect hop(s) from the requested URL, "
+            "not fetched: "))
+        self.assertEqual(
+            payload["hint"],
+            "use fetch_bug with the bug number from this URL instead "
+            "of fetching the page")
 
 
 class FetchAnchorsNoteTest(unittest.TestCase):

@@ -216,6 +216,11 @@ class InvestigateVerboseSmokeTests(VerbosePinnedClock):
                     body=ok_body)]),
             "https://blocked.example/page": FetchOutcome(
                 ok=False, final_url="https://blocked.example/page",
+                robots={"result": "unknown",
+                        "detail": "robots verdict unknown",
+                        "url": "https://blocked.example/robots.txt",
+                        "cached": False, "path": "/page",
+                        "transient": False},
                 error={"kind": "robots-unknown",
                        "message": "robots verdict unknown"}),
         })
