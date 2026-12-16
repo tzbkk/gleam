@@ -1596,6 +1596,7 @@ class InvestigateConfigAndRuntimeDepsTests(unittest.TestCase):
             search_timeout=5.0,
             github_api_base="https://api.github.com",
             repology_base="https://repology.org",
+            repology_max_bytes=3000000,
             dsn="postgresql://udd-mirror.debian.net/udd",
             datasets=["sources", "bugs"],
             release="sid",
@@ -1634,8 +1635,14 @@ class InvestigateConfigAndRuntimeDepsTests(unittest.TestCase):
         self.assertTrue(cfg.no_repology)
         self.assertEqual(cfg.origin, "ci/test")
         self.assertEqual(cfg.env_file, ".env.custom")
+        self.assertEqual(cfg.repology_max_bytes, 3000000)
         with self.assertRaises(FrozenInstanceError):
             setattr(cfg, "package", "other")
+
+    def test_investigate_config_defaults_for_repology_bytes_and_redirects(self):
+        cfg = InvestigateConfig(package="wizznic")
+        self.assertEqual(cfg.repology_max_bytes, 2000000)
+        self.assertEqual(cfg.fetch_max_redirects, 5)
 
     def test_runtime_control_mode_defaults_to_summary(self):
         self.assertEqual(_make_runtime().bts_control_mode, "summary")

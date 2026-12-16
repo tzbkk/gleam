@@ -21,7 +21,10 @@ Flags:
   --repology-min-interval SECONDS pause between requests (default 1.1;
                                   the API terms require at most one
                                   request per second)
-  --repology-timeout SECONDS      request timeout (default 15)
+  --repology-timeout SECONDS      request timeout (default 40)
+  --repology-max-bytes BYTES      answer byte cap (default 2000000,
+                                  range 262144..4194304); a larger
+                                  answer is a failure, never parsed
    --json                          print the machine-readable Result
                                    envelope
    --verbose                       narrate progress to stderr (mutually
@@ -144,7 +147,11 @@ def _execute(config: BoundConfig, env_file: str | None) -> Result:
         min_interval_s=policy_values["GLEAM_REPOLOGY_MIN_INTERVAL"],
         timeout_s=policy_values["GLEAM_REPOLOGY_TIMEOUT"],
     )
+    # The byte cap rides the bound config: it resolves flag, env file
+    # and default, whereas bind_keys sees only the env file.
     client = RepologyClient(base=config.repology_base, policy=policy,
+                            fetch_policy={
+                                "max_bytes": int(config.repology_max_bytes)},
                             verbose=make_verbose("repology",
                                                  config.verbose))
     if config.project is not None:

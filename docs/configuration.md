@@ -4,8 +4,9 @@ Every module reads an optional `.env` file. Configuration resolution is explicit
 
 - Pass `--env-file PATH` to read an explicit file; without it, gleam reads `./.env` in the current directory when present.
 - The process environment is never read. Configuration comes from CLI flags and the `.env` file only.
-- Only `GLEAM_*` keys are recognized, and the table is closed: 60 keys in total, shared keys such as `GLEAM_UDD_DSN`, `GLEAM_MODEL`, `GLEAM_MODEL_BASE`, `GLEAM_MODEL_API_KEY`, `GLEAM_SEARCH_BASE`, and `GLEAM_GITHUB_API_BASE`, plus per-module policy keys. An unknown `GLEAM_*` key is rejected (exit 2); non-GLEAM lines are ignored; `KEY=` with an empty value behaves as unset.
+- Only `GLEAM_*` keys are recognized, and the table is closed: 61 keys in total, shared keys such as `GLEAM_UDD_DSN`, `GLEAM_MODEL`, `GLEAM_MODEL_BASE`, `GLEAM_MODEL_API_KEY`, `GLEAM_SEARCH_BASE`, and `GLEAM_GITHUB_API_BASE`, plus per-module policy keys. An unknown `GLEAM_*` key is rejected (exit 2); non-GLEAM lines are ignored; `KEY=` with an empty value behaves as unset.
 - Action switches (`--json`, `--list-datasets`, `--no-*`) have no env keys by design.
+- `GLEAM_REPOLOGY_MAX_BYTES` (flag `--repology-max-bytes`, default 2000000, range 262144..4194304) caps one Repology answer. The `repology` entry enforces it: an answer larger than the cap is a failure (`fetch-response-too-large`), never a partial parse. `investigate` binds the same flag and, for now, only records the value in `run.json` (`parameters.limits`).
 
 The closed table in `gleam/core/config/spec.py` is the source of truth for every key, default, and range; each module's help text describes its flags and the env keys behind them. A minimal example for `investigate`:
 

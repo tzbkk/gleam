@@ -121,6 +121,7 @@ REPOLOGY_POLICY_KEYS = frozenset({
     "GLEAM_REPOLOGY_MAX_REQUESTS",
     "GLEAM_REPOLOGY_MIN_INTERVAL",
     "GLEAM_REPOLOGY_TIMEOUT",
+    "GLEAM_REPOLOGY_MAX_BYTES",
     "GLEAM_REPOLOGY_BASE",
 })
 
@@ -216,14 +217,15 @@ class ClosedKeyTableTest(unittest.TestCase):
         self.assertIsNone(param.default)
 
     def test_repology_policy_key_shapes(self):
-        # Four Repology policy keys (BTS budget precedent; the API
-        # terms require <=1 request/second). Three numeric
+        # Five Repology policy keys (BTS budget precedent; the API
+        # terms require <=1 request/second). Four numeric
         # client-policy keys plus the trusted base URL, all bound on
         # BOTH the repology entry surface and investigate.
         expected = {
             "GLEAM_REPOLOGY_MAX_REQUESTS": ("int", 6, 1, None),
             "GLEAM_REPOLOGY_MIN_INTERVAL": ("float", 1.1, 0.0, None),
-            "GLEAM_REPOLOGY_TIMEOUT": ("float", 15.0, 0.0, None),
+            "GLEAM_REPOLOGY_TIMEOUT": ("float", 40.0, 0.0, None),
+            "GLEAM_REPOLOGY_MAX_BYTES": ("int", 2000000, 262144, 4194304),
             "GLEAM_REPOLOGY_BASE": ("url", "https://repology.org",
                                     None, None),
         }
@@ -249,7 +251,9 @@ class ClosedKeyTableTest(unittest.TestCase):
                     ("repology_min_interval", "--repology-min-interval",
                      "GLEAM_REPOLOGY_MIN_INTERVAL"),
                     ("repology_timeout", "--repology-timeout",
-                     "GLEAM_REPOLOGY_TIMEOUT")):
+                     "GLEAM_REPOLOGY_TIMEOUT"),
+                    ("repology_max_bytes", "--repology-max-bytes",
+                     "GLEAM_REPOLOGY_MAX_BYTES")):
                 param = params[name]
                 self.assertEqual(param.flag, flag, (module, name))
                 self.assertEqual(param.env_key, key, (module, name))
@@ -265,6 +269,7 @@ class BudgetDefaultsAndRangesTest(unittest.TestCase):
             "GLEAM_MAX_BODY_CHARS": (40000, 200, 200000),
             "GLEAM_MAX_LINKS": (120, 1, 200),
             "GLEAM_MAX_CONTEXT_CHARS": (320000, 4000, 2000000),
+            "GLEAM_MAX_REDIRECTS": (5, 0, None),
         }
         for key, (default, low, high) in expected.items():
             spec = ENV_KEYS[key]
@@ -364,7 +369,8 @@ class ModuleFlagSurfaceTest(unittest.TestCase):
         self.assertEqual(self.flags["repology"], {
             "--project", "--search", "--repology-base",
             "--repology-max-requests", "--repology-min-interval",
-            "--repology-timeout", "--json", "--verbose", "--env-file",
+            "--repology-timeout", "--repology-max-bytes", "--json",
+            "--verbose", "--env-file",
         })
 
     def test_check_flags(self):

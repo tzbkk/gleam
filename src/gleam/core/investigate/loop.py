@@ -482,6 +482,7 @@ def execute_investigation(
         "max_body_chars": cfg.max_body_chars, "max_links": cfg.max_links,
         "max_context_chars": cfg.max_context_chars,
         "max_report_repairs": cfg.max_report_repairs,
+        "repology_max_bytes": cfg.repology_max_bytes,
     }
     display = {
         "mailto_max": pv["GLEAM_MAILTO_MAX"],

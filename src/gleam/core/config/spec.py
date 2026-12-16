@@ -19,7 +19,7 @@ layers; this module expresses only the first two.
 
 The investigate group lists the investigation policy keys
 (``GLEAM_INVESTIGATE_STORE`` .. ``GLEAM_MIN_QUOTE_CHARS``), so the
-closed table holds 6 + 8 + 11 + 4 + 30 + 1 = 60 keys. Where hard ranges
+closed table holds 6 + 8 + 11 + 5 + 30 + 1 = 61 keys. Where hard ranges
 are frozen (budgets, ``per_page``, model token/timeout caps) they are
 transcribed exactly; where only a default is frozen, the range is the
 minimal safe bound (positive/non-negative) and is documented per key.
@@ -37,13 +37,14 @@ operator-owned robots.txt exemption list (a bare-hostname file, default
 read once at build_config time; the derived ``robots_exempt_hosts``
 frozenset is what downstream consumes.
 
-Four Repology policy keys join the table (budget follows the BTS
+Five Repology policy keys join the table (budget follows the BTS
 precedent; the API terms require <=1 request/second) —
 ``GLEAM_REPOLOGY_MAX_REQUESTS`` (6), ``GLEAM_REPOLOGY_MIN_INTERVAL``
-(1.1), ``GLEAM_REPOLOGY_TIMEOUT`` (15.0), ``GLEAM_REPOLOGY_BASE``
-(https://repology.org). The base key is shared by the ``repology``
-entry and the investigate ``repology`` tool; the ``searxng`` entry
-adds no key of its own (its ``--search-base`` reuses
+(1.1), ``GLEAM_REPOLOGY_TIMEOUT`` (40.0), ``GLEAM_REPOLOGY_BASE``
+(https://repology.org), ``GLEAM_REPOLOGY_MAX_BYTES`` (2000000; the
+client fetch policy's answer byte cap). The base key is shared by the
+``repology`` entry and the investigate ``repology`` tool; the
+``searxng`` entry adds no key of its own (its ``--search-base`` reuses
 ``GLEAM_SEARCH_BASE``).
 
 ``GLEAM_BTS_CONTROL_MODE`` sits with the BTS keys but is a request
@@ -232,9 +233,12 @@ _KEY_TABLE: tuple[KeySpec, ...] = (
     KeySpec("GLEAM_REPOLOGY_MIN_INTERVAL", "float", default=1.1, minimum=0.0,
             maps="repology client policy: min interval seconds "
                  "(API terms: <=1 rps)"),
-    KeySpec("GLEAM_REPOLOGY_TIMEOUT", "float", default=15.0, minimum=0.0,
+    KeySpec("GLEAM_REPOLOGY_TIMEOUT", "float", default=40.0, minimum=0.0,
             exclusive_minimum=True,
             maps="repology client policy: timeout seconds"),
+    KeySpec("GLEAM_REPOLOGY_MAX_BYTES", "int", default=2000000,
+            minimum=262144, maximum=4194304,
+            maps="repology client fetch policy: answer byte cap"),
     KeySpec("GLEAM_REPOLOGY_BASE", "url", default="https://repology.org",
             maps="repology.base; investigate.repology_base"),
     # investigate model/fetch/tool/report policy keys.
@@ -267,7 +271,7 @@ _KEY_TABLE: tuple[KeySpec, ...] = (
             maps="investigate.fetch_max_bytes"),
     KeySpec("GLEAM_TIMEOUT", "float", default=15.0, minimum=0.0,
             exclusive_minimum=True, maps="investigate.fetch_timeout"),
-    KeySpec("GLEAM_MAX_REDIRECTS", "int", default=3, minimum=0,
+    KeySpec("GLEAM_MAX_REDIRECTS", "int", default=5, minimum=0,
             maps="investigate.fetch_max_redirects"),
     KeySpec("GLEAM_MIN_INTERVAL", "float", default=1.0, minimum=0.0,
             maps="investigate.fetch_min_interval"),
@@ -407,7 +411,7 @@ _CHECK_PARAMS: tuple[ParamSpec, ...] = (
 )
 
 # repology flag surface: exactly one of --project/--search is required
-# (the mode check stays with the entry); the four policy fields are
+# (the mode check stays with the entry); the five policy fields are
 # env-keyed closed-table values.
 _REPOLOGY_PARAMS: tuple[ParamSpec, ...] = (
     ParamSpec("project", "str", flag="--project",
@@ -428,6 +432,9 @@ _REPOLOGY_PARAMS: tuple[ParamSpec, ...] = (
     ParamSpec("repology_timeout", "float", flag="--repology-timeout",
               env_key="GLEAM_REPOLOGY_TIMEOUT",
               help="request timeout seconds"),
+    ParamSpec("repology_max_bytes", "int", flag="--repology-max-bytes",
+              env_key="GLEAM_REPOLOGY_MAX_BYTES",
+              help="repology answer byte cap"),
     _JSON_PARAM,
     _VERBOSE_PARAM,
     _ENV_FILE_PARAM,
@@ -531,6 +538,9 @@ _INVESTIGATE_PARAMS: tuple[ParamSpec, ...] = (
     ParamSpec("repology_timeout", "float", flag="--repology-timeout",
               env_key="GLEAM_REPOLOGY_TIMEOUT",
               help="repology request timeout seconds"),
+    ParamSpec("repology_max_bytes", "int", flag="--repology-max-bytes",
+              env_key="GLEAM_REPOLOGY_MAX_BYTES",
+              help="repology answer byte cap"),
     ParamSpec("bts_control_mode", "choice", flag="--bts-control-mode",
               env_key="GLEAM_BTS_CONTROL_MODE",
               help="fetch_bug rendering of messages addressed to "

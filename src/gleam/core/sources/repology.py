@@ -129,7 +129,7 @@ REPOLOGY_POLICY_VERSION = "repology-adapter"
 DEFAULT_POLICY = {
     "max_requests": 6,       # per client instance (BTS precedent)
     "min_interval_s": 1.1,   # API terms require <=1 request/second
-    "timeout_s": 15.0,
+    "timeout_s": 40.0,
 }
 
 SEARCH_NOTE = (
@@ -179,7 +179,7 @@ class RepologyPolicy:
 
     max_requests: int = 6
     min_interval_s: float = 1.1
-    timeout_s: float = 15.0
+    timeout_s: float = 40.0
 
 
 # ---------------------------------------------------------------------------
@@ -540,6 +540,7 @@ class RepologyClient:
             # throttle rides the internal fetcher's own policy.
             "min_interval_s": float(self.policy["min_interval_s"]),
             "max_requests": int(self.policy["max_requests"]),
+            "reject_truncated": True,  # cut JSON is failed, never parsed
         }
         if fetch_policy:
             merged_fetch_policy.update(fetch_policy)

@@ -88,6 +88,7 @@ class InvestigateConfig:
     search_timeout: float = 10.0
     github_api_base: str = "https://api.github.com"
     repology_base: str = "https://repology.org"
+    repology_max_bytes: int = 2000000
     dsn: str = ""
     datasets: tuple[str, ...] = ()
     release: str | None = None
@@ -104,7 +105,7 @@ class InvestigateConfig:
     udd_max_rows: int = 200
     fetch_max_bytes: int = 300000
     fetch_timeout: float = 15.0
-    fetch_max_redirects: int = 3
+    fetch_max_redirects: int = 5
     fetch_min_interval: float = 1.0
     robots_exempt_hosts: frozenset[str] = frozenset()
     no_search_web: bool = False
@@ -143,6 +144,7 @@ class InvestigateConfig:
             search_timeout=config.search_timeout,
             github_api_base=config.github_api_base,
             repology_base=config.repology_base,
+            repology_max_bytes=config.repology_max_bytes,
             dsn=config.dsn,
             datasets=tuple(config.datasets),
             release=config.release,

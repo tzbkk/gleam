@@ -152,6 +152,31 @@ class RepologyEntryOkPaths(unittest.TestCase):
         self.assertEqual(policy.min_interval_s, 0.5)
         self.assertEqual(policy.timeout_s, 9.0)
 
+    def test_byte_cap_reaches_the_client_fetch_policy(self):
+        def fetch_policy(argv, env=""):
+            with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
+                if env:
+                    with open(".env", "w", encoding="utf-8") as handle:
+                        handle.write(env)
+                with patch("gleam.entries.repology.RepologyClient") \
+                        as client_cls:
+                    client_cls.return_value.query.return_value = \
+                        fake_repology_result()
+                    code, out, err = run_main(argv)
+            self.assertEqual((code, err), (0, ""))
+            return client_cls.call_args.kwargs["fetch_policy"]
+
+        self.assertEqual(
+            fetch_policy(["--project", "x", "--repology-max-bytes",
+                          "3000000"]),
+            {"max_bytes": 3000000})
+        self.assertEqual(
+            fetch_policy(["--project", "x"],
+                         env="GLEAM_REPOLOGY_MAX_BYTES=3000000\n"),
+            {"max_bytes": 3000000})
+        self.assertEqual(fetch_policy(["--project", "x"]),
+                         {"max_bytes": 2000000})
+
 
 class RepologyEntryFailedPath(unittest.TestCase):
     def test_adapter_failure_is_failed_exit_one(self):
@@ -267,7 +292,8 @@ class RepologyEntryUsageErrors(unittest.TestCase):
         self.assertIn("Usage: gleam repology", text)
         for token in ("--project", "--search", "--repology-base",
                       "--repology-max-requests", "--repology-min-interval",
-                      "--repology-timeout", "--json", "--env-file"):
+                      "--repology-timeout", "--repology-max-bytes",
+                      "--json", "--env-file"):
             self.assertIn(token, text)
         self.assertIn("never writes to disk", text)
 

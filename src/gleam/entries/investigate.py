@@ -75,14 +75,18 @@ Flags, grouped:
     --repology-min-interval SECONDS  pause between Repology requests
                             (default 1.1; the API terms require at most
                             one request per second)
-    --repology-timeout SECONDS   Repology request timeout (default 15)
+    --repology-timeout SECONDS   Repology request timeout (default 40)
+    --repology-max-bytes BYTES   Repology answer byte cap (default
+                            2000000, range 262144..4194304); recorded
+                            in run.json, not yet applied by the
+                            run's repology tool
     --max-report-repairs N  repair attempts for a rejected final
                             report (default 4)
 
   Fetch policy:
     --fetch-max-bytes N     per-fetch byte cap (default 300000)
     --fetch-timeout SECONDS per-fetch timeout (default 15)
-    --fetch-max-redirects N redirect hop cap (default 3)
+    --fetch-max-redirects N redirect hop cap (default 5)
     --fetch-min-interval SECONDS  same-host minimum interval
                             (default 1)
     --robots-exempt-file PATH  operator-owned robots.txt exemption

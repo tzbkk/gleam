@@ -396,6 +396,27 @@ class ClientGradingTests(unittest.TestCase):
         self.assertEqual(result.status, "failed")
         self.assertEqual(result.errors[0].code, "malformed-json")
 
+    def test_answer_over_the_byte_cap_is_failed_and_never_parsed(self):
+        cap = 262144
+        entry = b'{"repo": "r", "version": "1.0", "status": "newest"},'
+        answer = b"[" + entry * (cap // len(entry) + 1) + b"]"
+        self.assertGreater(len(answer), cap)
+        url = "https://repology.org/api/v1/project/ncdu"
+        with patch("gleam.core.sources.repology._loads_strict") as loads:
+            client = client_with(
+                self,
+                FetchOutcome(ok=False, status=200, final_url=url,
+                             body=answer[:cap], body_truncated=True,
+                             error={"kind": "response-too-large",
+                                    "message": "body exceeded the byte cap"}),
+                fetch_policy={"max_bytes": cap})
+            result = client.query("project", slug="ncdu")
+        loads.assert_not_called()
+        self.assertEqual(result.status, "failed")
+        self.assertEqual(result.errors[0].code,
+                         "fetch-response-too-large")
+        self.assertEqual(result.digest, {})
+
 
 class ClientBudgetTests(unittest.TestCase):
     def test_per_client_cap_enforced(self):
@@ -481,6 +502,22 @@ class IntrinsicExemptionTests(unittest.TestCase):
             self.assertEqual(policy["max_requests"], 3)
             self.assertEqual(policy["min_interval_s"], 0.5)
             self.assertEqual(policy["timeout_s"], 9.0)
+
+    def test_byte_cap_and_truncation_rejection_reach_the_fetcher(self):
+        with patch(PATCH_TARGET) as mocked:
+            RepologyClient(policy=RepologyPolicy(min_interval_s=0.0),
+                           fetch_policy={"max_bytes": 262144})
+        policy = mocked.Fetcher.call_args.args[0]
+        self.assertEqual(policy["max_bytes"], 262144)
+        self.assertIs(policy.get("reject_truncated"), True)
+
+    def test_unconfigured_client_hands_the_standalone_timeout_to_its_fetcher(
+            self):
+        with patch(PATCH_TARGET) as mocked:
+            RepologyClient()
+        self.assertEqual(mocked.Fetcher.call_args.args[0]["timeout_s"],
+                         40.0)
+        self.assertEqual(RepologyPolicy().timeout_s, 40.0)
 
 
 if __name__ == "__main__":
