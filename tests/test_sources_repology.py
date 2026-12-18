@@ -352,27 +352,31 @@ class ClientGradingTests(unittest.TestCase):
         self.assertEqual(result.errors[0].code, "http-404")
         self.assertIn("unknown", result.note)
 
-    def test_transport_failure_is_explicit_failure(self):
-        client = client_with(self, outcome(
-            None, ok=False, error={"kind": "http-5xx",
-                                   "message": "server error status 503"}))
-        result = client.query("project", slug="ncdu")
-        self.assertEqual(result.status, "failed")
-        self.assertEqual(result.errors[0].code, "fetch-http-5xx")
+    def test_client_grading_cases_2(self):
+        cases = (
+            ({"kind": "http-5xx", "message": "server error status 503"},
+             "fetch-http-5xx"),
+            ({"kind": "timeout", "message": "deadline"}, "fetch-timeout"),
+        )
+        for error, expected in cases:
+            with self.subTest(error=error, expected=expected):
+                client = client_with(self, outcome(
+                    None, ok=False, error=error))
+                result = client.query("project", slug="ncdu")
+                self.assertEqual(result.status, "failed")
+                self.assertEqual(result.errors[0].code, expected)
 
-    def test_timeout_is_explicit_failure(self):
-        client = client_with(self, outcome(
-            None, ok=False, error={"kind": "timeout",
-                                   "message": "deadline"}))
-        result = client.query("project", slug="ncdu")
-        self.assertEqual(result.status, "failed")
-        self.assertEqual(result.errors[0].code, "fetch-timeout")
-
-    def test_malformed_json_is_explicit_failure(self):
-        client = client_with(self, outcome(200, b"<html>not json"))
-        result = client.query("project", slug="ncdu")
-        self.assertEqual(result.status, "failed")
-        self.assertEqual(result.errors[0].code, "malformed-json")
+    def test_client_grading_cases(self):
+        cases = (
+            b"<html>not json",
+            b"[{\"version\": NaN}]",
+        )
+        for body in cases:
+            with self.subTest(body=body):
+                client = client_with(self, outcome(200, body))
+                result = client.query("project", slug="ncdu")
+                self.assertEqual(result.status, "failed")
+                self.assertEqual(result.errors[0].code, "malformed-json")
 
     def test_wrong_payload_shape_is_malformed(self):
         cases = [
@@ -389,12 +393,6 @@ class ClientGradingTests(unittest.TestCase):
                                else {"slug": "s"}))
                 self.assertEqual(result.status, "failed")
                 self.assertEqual(result.errors[0].code, "malformed-json")
-
-    def test_strict_json_rejects_nonfinite_constants(self):
-        client = client_with(self, outcome(200, b"[{\"version\": NaN}]"))
-        result = client.query("project", slug="ncdu")
-        self.assertEqual(result.status, "failed")
-        self.assertEqual(result.errors[0].code, "malformed-json")
 
     def test_answer_over_the_byte_cap_is_failed_and_never_parsed(self):
         cap = 262144

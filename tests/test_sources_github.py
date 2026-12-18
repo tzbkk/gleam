@@ -457,34 +457,36 @@ class SuccessShapingTests(unittest.TestCase):
 
 
 class LinkPaginationTests(unittest.TestCase):
-    def test_same_origin_same_prefix_parsed(self):
-        url = "https://api.github.com/repos/o/r/releases?page=1"
-        link = ('<https://api.github.com/repos/o/r/releases?page=2&'
-                'per_page=10>; rel="next"')
-        self.assertEqual(parse_next_page(link, url), 2)
+    def test_link_pagination_cases_2(self):
+        cases = (
+            ("https://api.github.com/repos/o/r/releases?page=1",
+             '<https://api.github.com/repos/o/r/releases?page=2&'
+             'per_page=10>; rel="next"'),
+            ("https://api.github.com/repos/o/r/forks?page=1&per_page=10",
+             '<https://api.github.com/repositories/7634677/forks?page=2>'
+             '; rel="next"'),
+        )
+        for v2, v3 in cases:
+            with self.subTest(v2=v2, v3=v3):
+                url = v2
+                link = (v3)
+                self.assertEqual(parse_next_page(link, url), 2)
 
-    def test_cross_origin_link_not_parsed(self):
-        url = "https://api.github.com/repos/o/r/releases?page=1"
-        link = '<https://evil.example.org/repos/o/r/releases?page=2>; rel="next"'
-        self.assertIsNone(parse_next_page(link, url))
-
-    def test_scheme_mismatch_is_cross_origin(self):
-        url = "https://api.github.com/repos/o/r/releases?page=1"
-        link = '<http://api.github.com/repos/o/r/releases?page=2>; rel="next"'
-        self.assertIsNone(parse_next_page(link, url))
-
-    def test_wrong_path_prefix_not_parsed(self):
-        url = "https://api.github.com/repos/o/r/releases?page=1"
-        # segment-aware: /repos/o/rx must not match prefix /repos/o/r
-        link = ('<https://api.github.com/repos/o/rx/releases?page=2>; '
-                'rel="next"')
-        self.assertIsNone(parse_next_page(link, url))
-
-    def test_repositories_id_link_to_the_same_action_is_parsed(self):
-        url = "https://api.github.com/repos/o/r/forks?page=1&per_page=10"
-        link = ('<https://api.github.com/repositories/7634677/forks?page=2>'
-                '; rel="next"')
-        self.assertEqual(parse_next_page(link, url), 2)
+    def test_link_pagination_cases(self):
+        cases = (
+            ("<https://evil.example.org/repos/o/r/releases?page=2>; "
+             "rel=\"next\""),
+            '<http://api.github.com/repos/o/r/releases?page=2>; rel="next"',
+            ('<https://api.github.com/repos/o/rx/releases?page=2>; '
+             'rel="next"'),
+            ('<https://api.github.com/repos/o/r/releases?page=101>; '
+             'rel="next"'),
+        )
+        for v3 in cases:
+            with self.subTest(v3=v3):
+                url = "https://api.github.com/repos/o/r/releases?page=1"
+                link = v3
+                self.assertIsNone(parse_next_page(link, url))
 
     def test_repositories_id_link_not_matching_the_request_is_dropped(self):
         url = "https://api.github.com/repos/o/r/forks?page=1&per_page=10"
@@ -498,12 +500,6 @@ class LinkPaginationTests(unittest.TestCase):
         ):
             with self.subTest(link=link):
                 self.assertIsNone(parse_next_page(link, url))
-
-    def test_out_of_bound_page_dropped(self):
-        url = "https://api.github.com/repos/o/r/releases?page=1"
-        link = ('<https://api.github.com/repos/o/r/releases?page=101>; '
-                'rel="next"')
-        self.assertIsNone(parse_next_page(link, url))
 
     def test_no_next_rel_returns_none(self):
         url = "https://api.github.com/repos/o/r/releases?page=2"

@@ -455,27 +455,30 @@ class FlattenedBase64BodyTest(unittest.TestCase):
             envelope.encode("utf-8"), source_url="u", policy=self.POLICY)
         return messages[0]
 
-    def test_base64_payload_is_decoded_to_text(self):
+    def test_base64_payload_is_decoded_and_look_alikes_stay_verbatim(self):
         text = "你好，\r\n\r\n可以用英語交流嗎？" * 4
         encoded = base64.b64encode(text.encode("utf-8")).decode("ascii")
-        msg = self.parse(encoded)
-        self.assertIn("StartBoundaryNotFoundDefect", msg["parse_defects"])
-        self.assertEqual(msg["body_text"], text)
-        self.assertEqual(msg["body_chars"], len(text))
-        self.assertFalse(msg["body_truncated"])
-
-    def test_prose_payload_is_unchanged(self):
-        body = "just some flattened prose\nwith two lines\n"
-        self.assertEqual(self.parse(body)["body_text"], body)
-
-    def test_command_batch_that_merely_looks_base64_stays_verbatim(self):
-        body = ("reassign 264062 libcdaudio\nseverity 264062 wishlist\n"
-                "merge 264062 24373\n\nthanks")
-        compact = "".join(body.split())
+        prose = "just some flattened prose\nwith two lines\n"
+        command_batch = ("reassign 264062 libcdaudio\n"
+                         "severity 264062 wishlist\n"
+                         "merge 264062 24373\n\nthanks")
+        compact = "".join(command_batch.split())
         raw = base64.b64decode(compact, validate=True)
         self.assertTrue(any(unicodedata.category(ch) == "Cc"
                             for ch in raw.decode("latin-1")))
-        self.assertEqual(self.parse(body)["body_text"], body)
+        # (payload, body_text): only an entirely base64 payload is
+        # decoded; prose and a command batch that merely looks base64
+        # stay verbatim
+        for label, payload, expected in (
+                ("base64", encoded, text),
+                ("prose", prose, prose),
+                ("command-batch", command_batch, command_batch)):
+            with self.subTest(payload=label):
+                self.assertEqual(self.parse(payload)["body_text"], expected)
+        msg = self.parse(encoded)
+        self.assertIn("StartBoundaryNotFoundDefect", msg["parse_defects"])
+        self.assertEqual(msg["body_chars"], len(text))
+        self.assertFalse(msg["body_truncated"])
 
 
 class HtmlPartTest(unittest.TestCase):
@@ -610,31 +613,33 @@ class SoapParseTest(unittest.TestCase):
 # ---- offline: challenge detection and solving ----
 
 class ChallengeTest(unittest.TestCase):
-    def test_detect_varnish_redirect_and_page(self):
+    def test_detect_challenge_types_and_leaves_normal_traffic_alone(self):
         from gleam.core.sources.bts.challenge import detect_challenge
-        redirect = detect_challenge(
-            302, {"location": ["/.internal/challenge.html?original=%2Fx"]},
-            b"")
-        self.assertIsNotNone(redirect)
-        self.assertEqual(redirect["type"], "varnish-pow")
-        page = detect_challenge(
-            200, {"content-type": ["text/html"]}, VARNISH_CHALLENGE_PAGE)
-        self.assertIsNotNone(page)
-        self.assertEqual(page["type"], "varnish-pow")
-
-    def test_detect_anubis_and_negative_cases(self):
-        from gleam.core.sources.bts.challenge import detect_challenge
-        anubis = detect_challenge(
-            200, {"content-type": ["text/html"]}, ANUBIS_CHALLENGE_PAGE)
-        self.assertIsNotNone(anubis)
-        self.assertEqual(anubis["type"], "pow-challenge")
-        # normal traffic is never graded as a challenge
-        self.assertIsNone(detect_challenge(
-            302, {"location": ["https://bugs.debian.org/cgi-bin/"]}, b""))
-        self.assertIsNone(detect_challenge(
-            200, {"content-type": ["application/mbox"]}, MBOX_FIXTURE))
-        self.assertIsNone(detect_challenge(
-            200, {"content-type": ["text/xml"]}, SOAP_ENVELOPE.encode()))
+        # (case, status, headers, body, challenge type; None = normal
+        # traffic, which is never graded as a challenge)
+        cases = [
+            ("varnish-redirect", 302,
+             {"location": ["/.internal/challenge.html?original=%2Fx"]},
+             b"", "varnish-pow"),
+            ("varnish-page", 200, {"content-type": ["text/html"]},
+             VARNISH_CHALLENGE_PAGE, "varnish-pow"),
+            ("anubis", 200, {"content-type": ["text/html"]},
+             ANUBIS_CHALLENGE_PAGE, "pow-challenge"),
+            ("redirect-elsewhere", 302,
+             {"location": ["https://bugs.debian.org/cgi-bin/"]}, b"", None),
+            ("mbox", 200, {"content-type": ["application/mbox"]},
+             MBOX_FIXTURE, None),
+            ("soap", 200, {"content-type": ["text/xml"]},
+             SOAP_ENVELOPE.encode(), None),
+        ]
+        for case, status, headers, body, expected in cases:
+            with self.subTest(case=case):
+                found = detect_challenge(status, headers, body)
+                if expected is None:
+                    self.assertIsNone(found)
+                else:
+                    self.assertIsNotNone(found)
+                    self.assertEqual(found["type"], expected)
 
     def test_solve_varnish_pow_matches_js_spec_and_is_bounded(self):
         from gleam.core.sources.bts.challenge import solve_varnish_pow
@@ -1414,56 +1419,36 @@ class BtsClientTest(unittest.TestCase):
         self.assertEqual(r.errors[0].code, "budget-exhausted")
         self.assertEqual(mbox_calls(), [])
 
-    def test_rate_limited_429_failed_no_fallback(self):
-        soap = FakeResponse(429, {"retry-after": ["60"]}, b"")
-        patch_transport(self, robots_absent_route(soap=soap))
-        client = BtsClient(policy=fast_policy())
-        r = client.fetch(620025)
-        self.assertEqual(r.status, "failed")
-        self.assertEqual(r.errors[0].code, "rate-limited")
-        self.assertIn("retry-after=60", r.errors[0].message)
-        self.assertEqual(mbox_calls(), [])
-
-    def test_404_failed_no_fallback(self):
-        soap = FakeResponse(404, {}, b"")
-        patch_transport(self, robots_absent_route(soap=soap))
-        client = BtsClient(policy=fast_policy())
-        r = client.fetch(620025)
-        self.assertEqual(r.status, "failed")
-        self.assertEqual(r.errors[0].code, "not-found")
-        self.assertEqual(mbox_calls(), [])
-
-    def test_403_http_4xx_failed_no_fallback(self):
-        # pin: http-4xx is not in the eligibility set -- no fallback
-        soap = FakeResponse(403, {}, b"")
-        patch_transport(self, robots_absent_route(soap=soap))
-        client = BtsClient(policy=fast_policy())
-        r = client.fetch(620025)
-        self.assertEqual(r.status, "failed")
-        self.assertEqual(r.errors[0].code, "http-4xx")
-        self.assertEqual(mbox_calls(), [])
-
-    def test_redirect_failed_no_fallback(self):
-        # pin: redirect is not in the eligibility set -- no fallback
-        soap = FakeResponse(302, {"location": ["https://bugs.debian.org/x"]},
-                            b"")
-        patch_transport(self, robots_absent_route(soap=soap))
-        client = BtsClient(policy=fast_policy())
-        r = client.fetch(620025)
-        self.assertEqual(r.status, "failed")
-        self.assertEqual(r.errors[0].code, "redirect")
-        self.assertIn("not followed", r.errors[0].message)
-        self.assertEqual(mbox_calls(), [])
-
-    def test_soap_fault_500_maps_not_found(self):
-        soap = FakeResponse(500,
-                            {"content-type": ["text/xml; charset=utf-8"]},
-                            SOAP_FAULT.encode())
-        patch_transport(self, robots_absent_route(soap=soap))
-        client = BtsClient(policy=fast_policy())
-        r = client.fetch(9999999)
-        self.assertEqual(r.status, "failed")
-        self.assertEqual(r.errors[0].code, "not-found")
+    def test_ineligible_soap_outcomes_fail_with_their_code_and_never_fall_back(
+            self):
+        for label, bug_id, soap, code, message in (
+                ("429 rate-limited", 620025,
+                 (429, {"retry-after": ["60"]}, b""),
+                 "rate-limited", "retry-after=60"),
+                ("404 not-found", 620025, (404, {}, b""),
+                 "not-found", None),
+                # pin: http-4xx is not in the eligibility set -- no fallback
+                ("403 http-4xx", 620025, (403, {}, b""),
+                 "http-4xx", None),
+                # pin: redirect is not in the eligibility set -- no fallback
+                ("302 redirect", 620025,
+                 (302, {"location": ["https://bugs.debian.org/x"]}, b""),
+                 "redirect", "not followed"),
+                ("500 SOAP fault for an unknown bug", 9999999,
+                 (500, {"content-type": ["text/xml; charset=utf-8"]},
+                  SOAP_FAULT.encode()),
+                 "not-found", None)):
+            with self.subTest(soap=label):
+                status, headers, body = soap
+                patch_transport(self, robots_absent_route(
+                    soap=FakeResponse(status, headers, body)))
+                client = BtsClient(policy=fast_policy())
+                r = client.fetch(bug_id)
+                self.assertEqual(r.status, "failed")
+                self.assertEqual(r.errors[0].code, code)
+                if message is not None:
+                    self.assertIn(message, r.errors[0].message)
+                self.assertEqual(mbox_calls(), [])
 
     def test_read_timeout_partial_body_failed(self):
         class SlowBodyResponse(FakeResponse):
@@ -1549,10 +1534,13 @@ class BtsClientTest(unittest.TestCase):
         # robots + soap (302 carrying pow_challenge) + retry after solve
         self.assertEqual(client.request_count, 3)
 
-    def test_varnish_pow_no_cookie_is_challenge_unknown(self):
-        def route(host, path, headers):
-            if path == "/robots.txt":
-                return FakeResponse(404, {}, b"")
+    def test_unsolvable_challenge_is_challenge_unknown_and_never_falls_back(
+            self):
+        weird = (b"<!DOCTYPE html><html><head><title>challenge</title>"
+                 b"</head><body><p>proof-of-work required</p>"
+                 b"<form><input name=nonce></form></body></html>")
+
+        def varnish_page_without_cookie(host, path, headers):
             if path.startswith("/.internal/challenge.html"):
                 return FakeResponse(
                     200, {"content-type": ["text/html"]},
@@ -1561,30 +1549,28 @@ class BtsClientTest(unittest.TestCase):
                 302,
                 {"location": ["/.internal/challenge.html?original=x"]},
                 b"")
-        patch_transport(self, route)
-        client = BtsClient(policy=fast_policy())
-        r = client.fetch(620025)
-        self.assertEqual(r.status, "failed")
-        self.assertEqual(r.errors[0].code, "challenge-unknown")
-        # challenge-unknown never falls back even though robots
-        # is absent (= permitted) on this route
-        self.assertEqual(mbox_calls(), [])
 
-    def test_unrecognized_challenge_is_challenge_unknown(self):
-        weird = (b"<!DOCTYPE html><html><head><title>challenge</title>"
-                 b"</head><body><p>proof-of-work required</p>"
-                 b"<form><input name=nonce></form></body></html>")
-
-        def route(host, path, headers):
-            if path == "/robots.txt":
-                return FakeResponse(404, {}, b"")
+        def unrecognized_page(host, path, headers):
             return FakeResponse(200, {"content-type": ["text/html"]},
                                 weird)
-        patch_transport(self, route)
-        client = BtsClient(policy=fast_policy())
-        r = client.fetch(620025)
-        self.assertEqual(r.status, "failed")
-        self.assertEqual(r.errors[0].code, "challenge-unknown")
+
+        for label, answer in (
+                ("varnish page without pow_challenge cookie",
+                 varnish_page_without_cookie),
+                ("unrecognized challenge page", unrecognized_page)):
+            with self.subTest(challenge=label):
+                def route(host, path, headers):
+                    if path == "/robots.txt":
+                        return FakeResponse(404, {}, b"")
+                    return answer(host, path, headers)
+                patch_transport(self, route)
+                client = BtsClient(policy=fast_policy())
+                r = client.fetch(620025)
+                self.assertEqual(r.status, "failed")
+                self.assertEqual(r.errors[0].code, "challenge-unknown")
+                # challenge-unknown never falls back even though robots
+                # is absent (= permitted) on this route
+                self.assertEqual(mbox_calls(), [])
 
 
 # ---- auto source: the fallback matrix ----
