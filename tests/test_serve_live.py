@@ -148,60 +148,45 @@ class RowProjectionTest(unittest.TestCase):
                 "origin": "serve/wnpp/4/nas",
                 "summary": "Upstream moved.", "running": False}])
 
-    def test_task_is_the_second_segment_of_a_serve_origin(self):
-        with tempfile.TemporaryDirectory() as store:
-            for index, (origin, task) in enumerate((
-                    ("serve/wnpp/4/nas", "wnpp"),
-                    ("serve/orphan-check/12/libfoo-bar",
-                     "orphan-check"),
-                    ("serve/wnpp", "wnpp"),
-                    ("serve/", ""),
-                    ("serve", ""))):
-                make_run(store, f"r{index}", origin=origin)
-            rows = {row["origin"]: row["task"]
-                    for row in live.scan_runs(store)}
-        self.assertEqual(rows, {
-            "serve/wnpp/4/nas": "wnpp",
-            "serve/orphan-check/12/libfoo-bar": "orphan-check",
-            "serve/wnpp": "wnpp", "serve/": "", "serve": ""})
+    def test_task_is_the_second_segment_of_a_serve_origin_else_empty(
+            self):
+        for origin, task in (
+                ("serve/wnpp/4/nas", "wnpp"),
+                ("serve/orphan-check/12/libfoo-bar", "orphan-check"),
+                ("serve/wnpp", "wnpp"), ("serve/", ""),
+                ("serve", ""), (None, ""),
+                ("manual cli run", ""), (7, "")):
+            with self.subTest(origin=origin), \
+                    tempfile.TemporaryDirectory() as store:
+                make_run(store, "run", origin=origin)
+                self.assertEqual([row["task"] for row in
+                                  live.scan_runs(store)], [task])
 
-    def test_task_is_empty_without_a_serve_origin(self):
-        with tempfile.TemporaryDirectory() as store:
-            make_run(store, "none")
-            make_run(store, "manual", origin="manual cli run")
-            make_run(store, "number", extra={"origin": 7})
-            rows = {row["run_id"]: row["task"]
-                    for row in live.scan_runs(store)}
-        self.assertEqual(rows, {"none": "", "manual": "", "number": ""})
+    def test_summary_is_the_validated_report_summary_else_empty(self):
+        for label, status, extra, summary in (
+                ("validated", "completed",
+                 report(summary="Kept alive.\nSecond line."),
+                 "Kept alive.\nSecond line."),
+                ("invalid", "invalid-report",
+                 report(validation=["candidates[1].quote ..."]), ""),
+                ("unvalidated", "invalid-report",
+                 report(validation=None), ""),
+                ("no-report", "budget-exhausted",
+                 {"final_report": None, "final_report_validation": None},
+                 ""),
+                ("no-validation", "completed",
+                 {"final_report": {"summary": "Never shown."}}, ""),
+                ("list-report", "completed",
+                 {"final_report": ["not", "a", "report"],
+                  "final_report_validation": "ok"}, "")):
+            with self.subTest(report=label), \
+                    tempfile.TemporaryDirectory() as store:
+                make_run(store, "run", status=status, extra=extra)
+                rows = live.scan_runs(store)
+                self.assertEqual([row["summary"] for row in rows],
+                                 [summary])
+                self.assertEqual([row["origin"] for row in rows], [""])
 
-    def test_summary_is_the_validated_report_summary(self):
-        with tempfile.TemporaryDirectory() as store:
-            make_run(store, "ok", extra=report(summary="Kept alive.\n"
-                                               "Second line."))
-            row = live.scan_runs(store)[0]
-        self.assertEqual(row["summary"], "Kept alive.\nSecond line.")
-        self.assertEqual(row["origin"], "")
-
-    def test_summary_is_empty_without_a_validated_report(self):
-        with tempfile.TemporaryDirectory() as store:
-            invalid = report(validation=["candidates[1].quote ..."])
-            make_run(store, "invalid", status="invalid-report",
-                     extra=invalid)
-            make_run(store, "unvalidated", status="invalid-report",
-                     extra=report(validation=None))
-            make_run(store, "no-report", status="budget-exhausted",
-                     extra={"final_report": None,
-                            "final_report_validation": None})
-            make_run(store, "no-validation", extra={
-                "final_report": {"summary": "Never shown."}})
-            make_run(store, "list-report", extra={
-                "final_report": ["not", "a", "report"],
-                "final_report_validation": "ok"})
-            rows = {row["run_id"]: row["summary"]
-                    for row in live.scan_runs(store)}
-        self.assertEqual(rows, {"invalid": "", "unvalidated": "",
-                                "no-report": "", "no-validation": "",
-                                "list-report": ""})
 
     def test_corrupt_run_json_is_skipped_without_aborting(self):
         with tempfile.TemporaryDirectory() as store:
@@ -259,42 +244,30 @@ class InFlightTest(unittest.TestCase):
             "started_at": STAMP_ISO, "finished_at": None, "origin": "",
             "summary": "", "running": True})
 
-    def test_29_minutes_silent_is_running(self):
-        with tempfile.TemporaryDirectory() as store:
-            run_id, run_dir = make_running_dir(store, rounds=2)
-            age(run_dir, 29 * 60)
-            self.assertEqual([row["run_id"] for row in
-                              live.scan_running(store, now=NOW)],
-                             [run_id])
-            row = live.scan_rows(store, now=NOW)[0]
-        self.assertEqual((row["status"], row["running"]),
-                         ("running", True))
-
-    def test_31_minutes_silent_is_interrupted(self):
-        with tempfile.TemporaryDirectory() as store:
-            run_id, run_dir = make_running_dir(store, rounds=2)
-            age(run_dir, 31 * 60)
-            self.assertEqual(live.scan_running(store, now=NOW), [])
-            row = live.scan_rows(store, now=NOW)[0]
-        self.assertEqual(row, {
-            "run_id": run_id, "package": "wizznic", "task": "",
-            "status": "interrupted", "status_detail": None,
-            "started_at": STAMP_ISO, "finished_at": None, "origin": "",
-            "summary": "", "running": False})
-
-    def test_silence_boundary_is_exactly_1800_seconds(self):
+    def test_silence_under_half_an_hour_is_running_over_it_interrupted(
+            self):
         self.assertEqual(live.STALE_AFTER_S, 1800)
-        for seconds, expected in ((1799, "running"), (1800, "running"),
-                                  (1801, "interrupted")):
-            with self.subTest(seconds=seconds), \
+        for label, rounds, seconds, running in (
+                ("29 minutes", 2, 29 * 60, True),
+                ("31 minutes", 2, 31 * 60, False),
+                ("1799 seconds", 1, 1799, True),
+                ("1800 seconds", 1, 1800, True),
+                ("1801 seconds", 1, 1801, False),
+                ("29 minutes, empty directory", 0, 29 * 60, True),
+                ("31 minutes, empty directory", 0, 31 * 60, False)):
+            with self.subTest(silence=label), \
                     tempfile.TemporaryDirectory() as store:
-                _run_id, run_dir = make_running_dir(store, rounds=1)
-                age(run_dir, seconds)
-                rows = live.scan_rows(store, now=NOW)
-                self.assertEqual([row["status"] for row in rows],
-                                 [expected])
-                self.assertEqual(len(live.scan_running(store, now=NOW)),
-                                 1 if expected == "running" else 0)
+                run_id, run_dir = make_running_dir(store, rounds=rounds)
+                age(run_dir, seconds)  # empty: the directory itself
+                self.assertEqual([row["run_id"] for row in
+                                  live.scan_running(store, now=NOW)],
+                                 [run_id] if running else [])
+                self.assertEqual(live.scan_rows(store, now=NOW), [{
+                    "run_id": run_id, "package": "wizznic", "task": "",
+                    "status": "running" if running else "interrupted",
+                    "status_detail": None, "started_at": STAMP_ISO,
+                    "finished_at": None, "origin": "", "summary": "",
+                    "running": running}])
 
     def test_the_directory_mtime_counts(self):
         old, fresh = 31 * 60, 60
@@ -323,17 +296,6 @@ class InFlightTest(unittest.TestCase):
                 age(run_dir, 45 * 60)
                 if with_tmp:
                     os.utime(tmp, (NOW_EPOCH - 120,) * 2)
-                rows = live.scan_rows(store, now=NOW)
-                self.assertEqual([row["status"] for row in rows],
-                                 [expected])
-
-    def test_fresh_empty_directory_uses_its_own_mtime(self):
-        for seconds, expected in ((29 * 60, "running"),
-                                  (31 * 60, "interrupted")):
-            with self.subTest(seconds=seconds), \
-                    tempfile.TemporaryDirectory() as store:
-                _run_id, run_dir = make_running_dir(store)
-                age(run_dir, seconds)  # no file: the directory itself
                 rows = live.scan_rows(store, now=NOW)
                 self.assertEqual([row["status"] for row in rows],
                                  [expected])
@@ -578,13 +540,21 @@ class StatusPayloadTest(unittest.TestCase):
         self.assertEqual((payload["running"], payload["failed"]), (0, 2))
 
     def test_running_excludes_stale_directories(self):
-        with tempfile.TemporaryDirectory() as store:
-            make_running_dir(store, stamp="20260102T025900Z")
-            _stale_id, stale_dir = make_running_dir(
-                store, stamp="20260102T010000Z", uuid=UUID_C, rounds=1)
-            age(stale_dir, 40 * 60)
-            payload = live.status_payload(store, NOW)
-        self.assertEqual((payload["running"], payload["failed"]), (1, 0))
+        for label, fresh, stale_age, running in (
+                ("next to a fresh run", ("20260102T025900Z",),
+                 40 * 60, 1),
+                ("on its own", (), live.STALE_AFTER_S + 1, 0)):
+            with self.subTest(stale=label), \
+                    tempfile.TemporaryDirectory() as store:
+                for stamp in fresh:
+                    make_running_dir(store, stamp=stamp)
+                _stale_id, stale_dir = make_running_dir(
+                    store, stamp="20260102T010000Z", uuid=UUID_C,
+                    rounds=1)
+                age(stale_dir, stale_age)
+                payload = live.status_payload(store, NOW)
+            self.assertEqual((payload["running"], payload["failed"]),
+                             (running, 0))
 
     def test_changed_is_zero_for_an_empty_store(self):
         with tempfile.TemporaryDirectory() as store:
@@ -615,13 +585,6 @@ class StatusPayloadTest(unittest.TestCase):
             payload = live.status_payload(store, NOW)
         self.assertEqual(payload, {"running": 1, "failed": 0,
                                   "changed": recent})
-
-    def test_a_stale_directory_is_never_counted_running(self):
-        with tempfile.TemporaryDirectory() as store:
-            _run_id, run_dir = make_running_dir(store, rounds=1)
-            age(run_dir, live.STALE_AFTER_S + 1)
-            payload = live.status_payload(store, NOW)
-        self.assertEqual(payload["running"], 0)
 
 
 #: The sixteen keys of the C4 run view.
@@ -1027,31 +990,30 @@ class LogEntryTest(unittest.TestCase):
                           ("tool", 'fetch_udd {"action":"list"} '
                                    '\u2192 ok', TOOL_STARTED)])
 
-    def test_failed_round_without_finish_reason_has_no_response(self):
+    def test_the_response_entry_needs_a_finish_reason_or_no_error(self):
         timeout = {"kind": "timeout", "message": "timed out"}
         response = {"status": None, "body_raw": "", "error": timeout}
-        for label, doc in (
-                ("top-level error", round_doc(
+        for label, number, doc, expected in (
+                ("top-level error", 17, round_doc(
                     17, finish=None, error=timeout, response=response,
-                    received=RECEIVED)),
-                ("response error only", round_doc(
+                    received=RECEIVED),
+                 [("error", "timeout: timed out", RECEIVED)]),
+                ("response error only", 17, round_doc(
                     17, finish=None, response=response,
-                    received=RECEIVED))):
+                    received=RECEIVED),
+                 [("error", "timeout: timed out", RECEIVED)]),
+                ("finish reason stored", 3, round_doc(
+                    3, finish="stop", body=completion("Partial."),
+                    error="round failed"),
+                 [("response", "Partial.", None),
+                  ("error", "round failed", None)])):
             with self.subTest(error=label):
-                entries = live.round_log_entries("rounds/0017.json", doc)
+                entries = live.round_log_entries(
+                    f"rounds/{number:04d}.json", doc)
                 self.assertEqual([(entry["kind"], entry["text"],
                                    entry["at"]) for entry in entries],
-                                 [("error", "timeout: timed out",
-                                   RECEIVED)])
+                                 expected)
 
-    def test_round_with_a_finish_reason_keeps_its_response(self):
-        entries = live.round_log_entries("rounds/0003.json", round_doc(
-            3, finish="stop", body=completion("Partial."),
-            error="round failed"))
-        self.assertEqual([(entry["kind"], entry["text"])
-                          for entry in entries],
-                         [("response", "Partial."),
-                          ("error", "round failed")])
 
     def test_tool_text_and_result_kind_precedence(self):
         for label, call, text, failed in (
@@ -1290,14 +1252,20 @@ class StoreWatchTest(unittest.TestCase):
         self.assertEqual(events[0][1]["status"]["failed"], 1)
 
     def test_nothing_changed_means_no_event(self):
-        with tempfile.TemporaryDirectory() as store:
-            make_run(store, "done")
-            _run_id, run_dir = make_running_dir(store, rounds=1)
-            watch = live.StoreWatch(store)
-            clock = Clock()
-            clock.poll(watch)
-            self.assertEqual(clock.poll(watch), [])
-            self.assertEqual(clock.poll(watch), [])
+        for label, seconds, settled in (
+                ("tick", 1.0, False),
+                ("forced rescan", live.FORCE_RESCAN_S, True)):
+            with self.subTest(poll=label), \
+                    tempfile.TemporaryDirectory() as store:
+                make_run(store, "done")
+                _run_id, run_dir = make_running_dir(store, rounds=1)
+                if settled:
+                    settle(store)
+                watch = live.StoreWatch(store)
+                clock = Clock()
+                clock.poll(watch)
+                self.assertEqual(clock.poll(watch, seconds), [])
+                self.assertEqual(clock.poll(watch, seconds), [])
 
     def test_empty_store_hello_is_three_zeros(self):
         with tempfile.TemporaryDirectory() as store:
@@ -1436,18 +1404,6 @@ class StoreWatchTest(unittest.TestCase):
             self.assertEqual(events[0][1], {"running": 0, "failed": 1,
                                             "changed": NOW_EPOCH})
             self.assertEqual(clock.poll(watch), [])
-
-    def test_forced_rescan_re_emits_nothing_new(self):
-        with tempfile.TemporaryDirectory() as store:
-            make_run(store, "done")
-            _run_id, run_dir = make_running_dir(store, rounds=1)
-            settle(store)
-            watch = live.StoreWatch(store)
-            clock = Clock()
-            clock.poll(watch)
-            self.assertEqual(clock.poll(watch, live.FORCE_RESCAN_S), [])
-            self.assertEqual(clock.poll(watch, live.FORCE_RESCAN_S),
-                             [])
 
     def test_a_run_that_falls_silent_becomes_interrupted(self):
         with tempfile.TemporaryDirectory() as store:

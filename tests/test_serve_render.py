@@ -395,19 +395,17 @@ class HeaderTest(PageCase):
         return parse(self.runs_page(make_rows(), live=live))[0].find(
             "p", id="status").text
 
-    def test_status_line_reads_the_counts_and_the_stamp_in_utc(self):
+    def test_status_line_reads_the_counts_and_the_stamp(self):
         # This machine runs at +0800: a stamp read in local time
         # would print 21:50:19Z and cannot pass here.
-        self.assertEqual(
-            self.status_line({"running": 3, "failed": 17,
-                              "changed": CHANGED}),
-            "3 running | 17 failed | Last activity time: "
-            + CHANGED_STAMP)
-
-    def test_the_stamp_of_a_store_without_a_change_is_a_dash(self):
-        self.assertEqual(
-            self.status_line({"running": 0, "failed": 0, "changed": 0.0}),
-            "0 running | 0 failed | Last activity time: -")
+        for live, expected in (
+                ({"running": 3, "failed": 17, "changed": CHANGED},
+                 "3 running | 17 failed | Last activity time: "
+                 + CHANGED_STAMP),
+                ({"running": 0, "failed": 0, "changed": 0.0},
+                 "0 running | 0 failed | Last activity time: -")):
+            with self.subTest(live=live):
+                self.assertEqual(self.status_line(live), expected)
 
     def test_header_is_the_wordmark_and_the_status_line(self):
         header = parse(self.runs_page(make_rows()))[0].find("header")
@@ -638,27 +636,30 @@ class RowTest(PageCase):
              (["run", "is-failed"], LIBAST),
              (["run", "is-interrupted"], NCDU)])
 
-    def test_label_links_filter_that_field_exactly(self):
-        label = rows_of(self.runs_page(make_rows()))[1].find(
-            "span", "label")
-        task, sep, package = label.elements
-        self.assertEqual((task.classes, task.attrs["href"], task.text),
-                         (["task"], "/?task=wnpp", "wnpp"))
-        self.assertEqual((sep.classes, sep.text), (["sep"], "/"))
-        self.assertEqual((package.classes, package.attrs["href"],
-                          package.text),
-                         (["package"], "/?package=nas", "nas"))
-
-    def test_label_links_keep_the_other_active_conditions(self):
-        query = RunQuery(task="wnpp", status="completed")
-        html = self.runs_page(query.select(make_rows(), NOW),
-                              make_rows(), query)
-        task, _sep, package = rows_of(html)[0].find(
-            "span", "label").elements
-        self.assertEqual(task.attrs["href"],
-                         "/?task=wnpp&status=completed")
-        self.assertEqual(package.attrs["href"],
-                         "/?task=wnpp&package=nas&status=completed")
+    def test_label_links_set_their_field_and_keep_the_other_conditions(
+            self):
+        for conditions, index, task_href, package_href in (
+                ({}, 1, "/?task=wnpp", "/?package=nas"),
+                ({"task": "wnpp", "status": "completed"}, 0,
+                 "/?task=wnpp&status=completed",
+                 "/?task=wnpp&package=nas&status=completed")):
+            with self.subTest(query=conditions):
+                query = RunQuery(**conditions)
+                rows = make_rows()
+                html = self.runs_page(
+                    query.select(rows, NOW) if conditions else rows,
+                    rows, query)
+                task, sep, package = rows_of(html)[index].find(
+                    "span", "label").elements
+                self.assertEqual((task.classes, task.attrs["href"],
+                                  task.text),
+                                 (["task"], task_href, "wnpp"))
+                self.assertEqual((sep.classes, sep.text), (["sep"], "/"))
+                self.assertEqual((package.classes, package.attrs["href"],
+                                  package.text),
+                                 (["package"], package_href, "nas"))
+                self.assertEqual(task.attrs["href"], task_href)
+                self.assertEqual(package.attrs["href"], package_href)
 
     def test_row_without_a_task_links_the_package_only(self):
         item = rows_of(self.runs_page(make_rows()))[3]
@@ -668,73 +669,59 @@ class RowTest(PageCase):
                          (["package"], "/?package=ncdu", "ncdu"))
         self.assertIsNone(item.find("span", "sep"))
 
-    def test_running_row_says_running_in_its_colour(self):
-        note = rows_of(self.runs_page(make_rows()))[0].find(
-            "span", "note")
-        self.assertEqual((note.classes, note.text),
-                         (["note", "is-running"], "Running"))
+    def test_note_names_the_state_of_its_row(self):
+        for index, classes, text in (
+                (0, ["note", "is-running"], "Running"),
+                (3, ["note"], "Interrupted"),
+                (2, ["note", "is-failed"], "model-error")):
+            with self.subTest(index=index, text=text):
+                note = rows_of(self.runs_page(make_rows()))[index].find(
+                    "span", "note")
+                self.assertEqual((note.classes, note.text),
+                                 (classes, text))
 
-    def test_interrupted_row_says_interrupted(self):
-        note = rows_of(self.runs_page(make_rows()))[3].find(
-            "span", "note")
-        self.assertEqual((note.classes, note.text),
-                         (["note"], "Interrupted"))
-
-    def test_failed_row_shows_the_stored_status_token(self):
-        note = rows_of(self.runs_page(make_rows()))[2].find(
-            "span", "note")
-        self.assertEqual((note.classes, note.text),
-                         (["note", "is-failed"], "model-error"))
-
-    def test_completed_row_shows_the_first_summary_line(self):
+    def test_completed_row_shows_its_first_summary_line_or_completed(
+            self):
         # A multi-line summary shows its first line only, and blank
         # leading lines are skipped.
         for summary, expected in (("line one\nline two", "line one"),
                                   ("\n\n  \nthird\nfourth", "third"),
                                   ("  spaced line  \nnext",
-                                   "spaced line")):
+                                   "spaced line"),
+                                  ("", "Completed"),
+                                  ("  \n\t", "Completed")):
             with self.subTest(summary=summary):
                 note = rows_of(self.runs_page([row(summary=summary)]))[
                     0].find("span", "note")
                 self.assertEqual((note.classes, note.text),
                                  (["note"], expected))
 
-    def test_completed_row_without_a_summary_says_completed(self):
-        for summary in ("", "  \n\t"):
-            with self.subTest(summary=summary):
-                note = rows_of(self.runs_page([row(summary=summary)]))[
-                    0].find("span", "note")
-                self.assertEqual((note.classes, note.text),
-                                 (["note"], "Completed"))
 
-    def test_stamp_brackets_the_start(self):
-        stamp = rows_of(self.runs_page(make_rows()))[1].find("time")
-        self.assertEqual((stamp.classes, stamp.text),
-                         (["stamp"], "[2026-12-02T13:38:58Z]"))
-
-    def test_stamp_is_a_dash_when_the_start_is_missing(self):
-        for missing in (None, ""):
-            with self.subTest(started_at=missing):
+    def test_stamp_brackets_the_start_or_shows_a_dash(self):
+        for started_at, expected in (
+                ("2026-12-02T13:38:58Z", "[2026-12-02T13:38:58Z]"),
+                (None, "[-]"), ("", "[-]")):
+            with self.subTest(started_at=started_at):
                 stamp = rows_of(self.runs_page(
-                    [row(started_at=missing)]))[0].find("time")
-                self.assertEqual(stamp.text, "[-]")
+                    [row(started_at=started_at)]))[0].find("time")
+                self.assertEqual((stamp.classes, stamp.text),
+                                 (["stamp"], expected))
 
     def test_row_link_opens_the_run(self):
-        item = rows_of(self.runs_page([row()]))[0]
-        link = item.find("a", "row")
-        self.assertEqual(link.attrs,
-                         {"class": "row", "href": f"/runs/{NAS}"})
-        self.assertEqual(
-            [f"{node.tag}.{node.classes[0]}" for node in item.elements],
-            ["span.label", "a.row"])
-        self.assertEqual(
-            [node.classes for node in link.elements],
-            [["note"], ["stamp"]])
-
-    def test_row_link_encoding_follows_the_path_helper(self):
-        link = rows_of(self.runs_page([row("a b+c/d")]))[0].find(
-            "a", "row")
-        self.assertEqual(link.attrs["href"], path_href("runs", "a b+c/d"))
+        for run_id, href in ((NAS, f"/runs/{NAS}"),
+                             ("a b+c/d", path_href("runs", "a b+c/d"))):
+            with self.subTest(run_id=run_id):
+                item = rows_of(self.runs_page([row(run_id)]))[0]
+                link = item.find("a", "row")
+                self.assertEqual(link.attrs,
+                                 {"class": "row", "href": href})
+                self.assertEqual(
+                    [f"{node.tag}.{node.classes[0]}"
+                     for node in item.elements],
+                    ["span.label", "a.row"])
+                self.assertEqual(
+                    [node.classes for node in link.elements],
+                    [["note"], ["stamp"]])
 
     def test_note_is_one_line(self):
         item = rows_of(self.runs_page([row(summary="one\ntwo\nthree")]))[
@@ -834,17 +821,14 @@ class RunPageTest(PageCase):
             [(node.classes, node.text) for node in band.elements],
             [(["id"], f"wnpp/{NAS}"), (["state"], "Completed")])
 
-    def test_band_id_omits_an_empty_task(self):
-        _html, root = self.page(task="")
-        band = root.find("div", id="band")
-        self.assertEqual(band.find("span", "id").text, NAS)
-        self.assertEqual(root.find("title").text,
-                         f"{NAS} \u00b7 gleam sigma")
-
-    def test_the_title_is_the_band_id(self):
-        _html, root = self.page()
-        self.assertEqual(root.find("title").text,
-                         f"wnpp/{NAS} \u00b7 gleam sigma")
+    def test_band_id_omits_an_empty_task_and_is_the_title(self):
+        for task, band_id in (("wnpp", f"wnpp/{NAS}"), ("", NAS)):
+            with self.subTest(task=task):
+                _html, root = self.page(task=task)
+                band = root.find("div", id="band")
+                self.assertEqual(band.find("span", "id").text, band_id)
+                self.assertEqual(root.find("title").text,
+                                 f"{band_id} \u00b7 gleam sigma")
 
     def test_state_word_per_state(self):
         for state, word in (("completed", "Completed"),
@@ -1172,16 +1156,15 @@ class ErrorPageTest(PageCase):
                       "<p>no such run</p></main>", html)
 
     def test_error_page_names_its_kind_and_its_code(self):
-        root = parse(self.error_page())[0]
-        self.assertEqual(root.find("body").attrs,
-                         {"data-page": "error"})
-        self.assertEqual(root.find("title").text,
-                         "404 \u00b7 gleam sigma")
-
-    def test_the_code_may_be_a_number_or_text(self):
-        for code, shown in ((400, "400"), ("405", "405")):
+        for code, message, shown in ((404, "no such run", "404"),
+                                     (400, "bad request", "400"),
+                                     ("405", "bad request", "405")):
             with self.subTest(code=code):
-                root = parse(self.error_page(code, "bad request"))[0]
+                root = parse(self.error_page(code, message))[0]
+                self.assertEqual(root.find("body").attrs,
+                                 {"data-page": "error"})
+                self.assertEqual(root.find("title").text,
+                                 f"{shown} \u00b7 gleam sigma")
                 self.assertEqual(
                     (root.find("h1").text, root.find("title").text),
                     (shown, f"{shown} \u00b7 gleam sigma"))

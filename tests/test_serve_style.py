@@ -461,14 +461,23 @@ class StyleSheetTest(unittest.TestCase):
         for bare in (".run", ".band"):
             self.assertIsNone(value_of(self.sheet, bare, "background"))
 
-    def test_label_links(self) -> None:
-        self.assertEqual(gaps(self.sheet, (
-            (".task", "color", "var(--link)"),
-            (".task", "text-decoration", "underline"),
-            (".package", "color", "var(--link)"),
-            (".package", "text-decoration", "underline"),
-            (".sep", "color", "var(--ink)"),
-        )), [])
+    def test_link_text_takes_the_link_token(self) -> None:
+        """The link text of both pages takes ``--link``: the runs
+        page's task and package labels (underlined, the separator
+        between them in ink) and the run page's raw-file links."""
+        for links, triples in (
+                ("label", (
+                    (".task", "color", "var(--link)"),
+                    (".task", "text-decoration", "underline"),
+                    (".package", "color", "var(--link)"),
+                    (".package", "text-decoration", "underline"),
+                    (".sep", "color", "var(--ink)"))),
+                ("raw file", (
+                    (".raw", "color", "var(--link)"),
+                    (".raw-obs a", "color", "var(--link)"),
+                    (".raw-target a", "color", "var(--link)")))):
+            with self.subTest(links=links):
+                self.assertEqual(gaps(self.sheet, triples), [])
 
     def test_band_and_run_page(self) -> None:
         self.assertEqual(gaps(self.sheet, (
@@ -527,13 +536,6 @@ class StyleSheetTest(unittest.TestCase):
             (".thinking", "color", "var(--dim)"),
             (".log-line.is-error .text", "color", "var(--error)"),
             (".raw", "white-space", "nowrap"),
-        )), [])
-
-    def test_raw_links_take_the_link_token(self) -> None:
-        self.assertEqual(gaps(self.sheet, (
-            (".raw", "color", "var(--link)"),
-            (".raw-obs a", "color", "var(--link)"),
-            (".raw-target a", "color", "var(--link)"),
         )), [])
 
     def test_error_page(self) -> None:
