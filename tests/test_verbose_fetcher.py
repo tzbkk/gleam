@@ -60,18 +60,6 @@ class FetcherNarrationTests(unittest.TestCase):
 
     # ------------------------------------------------------- budget line
 
-    def test_exempt_first_request_shows_full_budget(self):
-        # pre-reserve read: nothing consumed yet, so remaining-
-        # including-this equals the whole cap (the approved 6/6 shape)
-        patch_env(self, {"x.example": PUBLIC_IP}, route_map({}))
-        fetcher = self.make_fetcher(exempt_hosts=frozenset({"x.example"}))
-        cap = fetcher.policy["max_requests"]
-        remaining = cap - fetcher.request_count
-        out = fetcher.fetch("https://x.example/page")
-        self.assertTrue(out.ok)
-        self.assertIn(f"GET https://x.example/page "
-                      f"(budget {remaining}/{cap})", self.messages())
-
     def test_budget_after_consumption_counts_reserved_requests(self):
         # second exempt fetch: one request already reserved, so the
         # number is derived from the live count, not the cap alone
@@ -83,18 +71,6 @@ class FetcherNarrationTests(unittest.TestCase):
         fetcher.fetch("https://x.example/page")
         self.assertIn(f"GET https://x.example/page "
                       f"(budget {cap - consumed}/{cap})", self.messages())
-
-    def test_page_budget_excludes_silent_robots_consumption(self):
-        # non-exempt host: the robots pre-fetch reserves one request
-        # without narrating, so the page GET is exact at cap-1
-        patch_env(self, {"site.example": PUBLIC_IP},
-                  route_map({"/robots.txt": FakeResponse(404)}))
-        fetcher = self.make_fetcher()
-        cap = fetcher.policy["max_requests"]
-        out = fetcher.fetch("https://site.example/page")
-        self.assertTrue(out.ok)
-        self.assertIn(f"GET https://site.example/page "
-                      f"(budget {cap - 1}/{cap})", self.messages())
 
     # --------------------------------------------------- robots wordings
 
@@ -119,14 +95,6 @@ class FetcherNarrationTests(unittest.TestCase):
         # the disallowed page request never starts: no GET line at all
         self.assertFalse([m for m in self.messages()
                           if m.startswith("GET ")])
-
-    def test_robots_exempt_operator_file_label(self):
-        patch_env(self, {"x.example": PUBLIC_IP}, route_map({}))
-        fetcher = self.make_fetcher(exempt_hosts=frozenset({"x.example"}))
-        out = fetcher.fetch("https://x.example/page")
-        self.assertTrue(out.ok)
-        self.assertIn("robots x.example: exempt (operator file)",
-                      self.messages())
 
     def test_robots_exempt_caller_note_label(self):
         patch_env(self, {"x.example": PUBLIC_IP}, route_map({}))
@@ -164,14 +132,6 @@ class FetcherNarrationTests(unittest.TestCase):
                       self.messages())
 
     # -------------------------------------------------------- dns lines
-
-    def test_dns_pin_success_line(self):
-        patch_env(self, {"site.example": PUBLIC_IP},
-                  route_map({"/robots.txt": FakeResponse(404)}))
-        out = self.make_fetcher().fetch("https://site.example/page")
-        self.assertTrue(out.ok)
-        self.assertIn(f"dns site.example -> {PUBLIC_IP} (pinned)",
-                      self.messages())
 
     def test_dns_rejection_lines_for_both_address_kinds(self):
         # exempt host: no robots pre-fetch would raise first, so the
@@ -243,7 +203,8 @@ class FetcherNarrationTests(unittest.TestCase):
 
     def test_robots_pre_fetch_emits_no_get_and_no_dns_line(self):
         # a robots.txt GET really happens (it reserves a request) but
-        # narrates nothing; only the page request narrates both lines
+        # narrates nothing; only the page request narrates both lines,
+        # the page GET budget reading cap-1 for that reserved request
         patch_env(self, {"site.example": PUBLIC_IP},
                   route_map({"/robots.txt": FakeResponse(404)}))
         fetcher = self.make_fetcher()
@@ -272,7 +233,8 @@ class FetcherNarrationTests(unittest.TestCase):
 
     def test_exempt_fetch_transcript_order(self):
         # per-hop emission order: robots verdict -> GET -> dns ->
-        # response (dns is knowable only after the request returns)
+        # response (dns is knowable only after the request returns);
+        # the GET budget is the full cap: nothing is consumed yet
         patch_env(self, {"x.example": PUBLIC_IP}, route_map({}))
         fetcher = self.make_fetcher(exempt_hosts=frozenset({"x.example"}))
         cap = fetcher.policy["max_requests"]

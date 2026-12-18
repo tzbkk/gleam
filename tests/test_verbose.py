@@ -191,9 +191,6 @@ class PublicQuietTests(unittest.TestCase):
     def test_quiet_is_the_private_alias(self):
         self.assertIs(QUIET, _quiet)
 
-    def test_disabled_make_verbose_returns_quiet(self):
-        self.assertIs(make_verbose("x", False), QUIET)
-
     def test_quiet_call_returns_none(self):
         self.assertIsNone(QUIET("ignored"))
 
@@ -204,49 +201,38 @@ class RobotsLineTests(unittest.TestCase):
     — detail is the request path for disallow, the exempt note label
     for exempt, and the verdict's detail string for unknown)."""
 
-    def test_allow(self):
-        self.assertEqual(
-            robots_line("https://site/x", "allow", None),
-            "robots https://site/x: allow")
-
-    def test_disallow_shows_request_path(self):
-        self.assertEqual(
-            robots_line("https://site/x", "disallow", "/private"),
-            "robots https://site/x: disallow (path /private)")
-
-    def test_exempt_operator_file_label(self):
-        self.assertEqual(
-            robots_line("site.org", "exempt", "operator file"),
-            "robots site.org: exempt (operator file)")
-
-    def test_exempt_caller_note_label(self):
-        self.assertEqual(
-            robots_line("repology.org", "exempt",
-                        "tool-intrinsic, API terms"),
-            "robots repology.org: exempt (tool-intrinsic, API terms)")
-
-    def test_unknown_status_details_compress(self):
-        # The Fetcher shapes "robots.txt at <url> answered status <n>;
-        # conservative abstain", bts shapes "robots status <n>; recorded"
-        # -- both compress to "robots <status>, abstain" from position 0.
-        self.assertEqual(
-            robots_line("https://site/x", "unknown",
-                        "robots.txt at https://site:443/robots.txt "
-                        "answered status 503; conservative abstain"),
-            "robots https://site/x: unknown (robots 503, abstain)")
-        self.assertEqual(
-            robots_line("https://site/x", "unknown",
-                        "robots status 503; recorded"),
-            "robots https://site/x: unknown (robots 503, abstain)")
-
-    def test_unknown_raw_detail_verbatim_fallback(self):
-        detail = ("robots.txt at https://site:443/robots.txt could not be "
-                  "fetched (timeout: no answer from site:443 within 5s "
-                  "(connect/TLS handshake; tried 1 address(es))); "
-                  "conservative abstain")
-        self.assertEqual(
-            robots_line("https://site/x", "unknown", detail),
-            f"robots https://site/x: unknown ({detail})")
+    def test_line_per_verdict(self):
+        truncated = ("robots.txt at https://site:443/robots.txt could not be "
+                     "fetched (timeout: no answer from site:443 within 5s "
+                     "(connect/TLS handshake; tried 1 address(es))); "
+                     "conservative abstain")
+        # (verdict, url, detail) -> the line. The Fetcher shapes
+        # "robots.txt at <url> answered status <n>; conservative abstain",
+        # bts shapes "robots status <n>; recorded" -- both compress to
+        # "robots <status>, abstain" from position 0; every other detail
+        # rides the unknown line verbatim.
+        cases = [
+            ("allow", "https://site/x", None,
+             "robots https://site/x: allow"),
+            ("disallow", "https://site/x", "/private",
+             "robots https://site/x: disallow (path /private)"),
+            ("exempt", "site.org", "operator file",
+             "robots site.org: exempt (operator file)"),
+            ("exempt", "repology.org", "tool-intrinsic, API terms",
+             "robots repology.org: exempt (tool-intrinsic, API terms)"),
+            ("unknown", "https://site/x",
+             "robots.txt at https://site:443/robots.txt "
+             "answered status 503; conservative abstain",
+             "robots https://site/x: unknown (robots 503, abstain)"),
+            ("unknown", "https://site/x", "robots status 503; recorded",
+             "robots https://site/x: unknown (robots 503, abstain)"),
+            ("unknown", "https://site/x", truncated,
+             f"robots https://site/x: unknown ({truncated})"),
+        ]
+        for verdict, url, detail, expected in cases:
+            with self.subTest(verdict=verdict, detail=detail):
+                self.assertEqual(robots_line(url, verdict, detail),
+                                 expected)
 
 
 class CountFormatterTests(unittest.TestCase):
