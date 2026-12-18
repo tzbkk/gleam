@@ -156,25 +156,21 @@ class ServeMarkerTests(unittest.TestCase):
 
 
 class ParseServeFlagsTests(unittest.TestCase):
-    def test_space_spellings(self):
-        self.assertEqual(
-            parse_serve_flags(["--store", "/srv/runs", "--port", "1234",
-                               "--bind", "0.0.0.0"]),
-            ("0.0.0.0", 1234, "/srv/runs"))
+    def test_parse_serve_flags_cases(self):
+        cases = (
+            ([ "--store", "/srv/runs", "--port", "1234", "--bind", "0.0.0.0"],
+             ("0.0.0.0", 1234, "/srv/runs")),
+            ([ "--bind=0.0.0.0", "--port=1234", "--store=/srv/runs"],
+             ("0.0.0.0", 1234, "/srv/runs")),
+            ([], ("127.0.0.1", 8090, None)),
+            (["--port", "soon"], ("127.0.0.1", 8090, None)),
+        )
+        for value, expected in cases:
+            with self.subTest(value=value, expected=expected):
+                self.assertEqual(
+                    parse_serve_flags(value),
+                    expected)
 
-    def test_equals_spellings(self):
-        self.assertEqual(
-            parse_serve_flags(["--bind=0.0.0.0", "--port=1234",
-                               "--store=/srv/runs"]),
-            ("0.0.0.0", 1234, "/srv/runs"))
-
-    def test_defaults(self):
-        self.assertEqual(parse_serve_flags([]),
-                         ("127.0.0.1", 8090, None))
-
-    def test_bad_port_keeps_the_default(self):
-        self.assertEqual(parse_serve_flags(["--port", "soon"]),
-                         ("127.0.0.1", 8090, None))
 
 
 class ProcessCwdTests(unittest.TestCase):
@@ -261,22 +257,26 @@ class DiscoverServeTests(unittest.TestCase):
         self.assertEqual(discover_serve(store), (None, "", 0))
         self.assertFalse(os.path.exists(pidfile_path(store)))
 
-    def test_dead_pid_selfcleans(self):
-        store = make_store()
-        with open(pidfile_path(store), "w", encoding="utf-8") as fh:
-            fh.write("4242\n")
-        with fake_proc({}) as root:  # no pid dir: the pid is gone
-            self.assertEqual(discover_serve(store, root), (None, "", 0))
-        self.assertFalse(os.path.exists(pidfile_path(store)))
+    def test_discover_serve_cases(self):
+        cases = (
+            ("4242\n", {}),
+            ("77\n",
+             {
+                 "77": {
+                     "cmdline": b"python3\x00-m\x00gleam\x00udd\x00--json\x00",
+                     "stat": b"77 (python3) S 1 77 77 0 -1 0",
+                 },
+             }),
+        )
+        for value, entries in cases:
+            with self.subTest(value=value, entries=entries):
+                self.check_discover_serve(value, entries)
 
-    def test_cmdline_mismatch_selfcleans(self):
+    def check_discover_serve(self, value, entries):
         store = make_store()
         with open(pidfile_path(store), "w", encoding="utf-8") as fh:
-            fh.write("77\n")
-        with fake_proc({"77": {
-            "cmdline": b"python3\x00-m\x00gleam\x00udd\x00--json\x00",
-            "stat": b"77 (python3) S 1 77 77 0 -1 0",
-        }}) as root:
+            fh.write(value)
+        with fake_proc(entries) as root:  # no pid dir: the pid is gone
             self.assertEqual(discover_serve(store, root), (None, "", 0))
         self.assertFalse(os.path.exists(pidfile_path(store)))
 

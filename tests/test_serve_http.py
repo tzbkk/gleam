@@ -387,6 +387,13 @@ class RouteTest(PanelCase):
             "/packages": "/",
             "/packages/nas": "/?package=nas",
             "/tasks/wnpp/nas": "/?task=wnpp&package=nas",
+            # the values are quoted, never plus-encoded
+            "/tasks/daily%20run": "/?task=daily%20run",
+            "/tasks/a+b": "/?task=a%2Bb",
+            "/tasks/wn%26p": "/?task=wn%26p",
+            "/tasks/caf%C3%A9": "/?task=caf%C3%A9",
+            "/packages/g%2B%2B": "/?package=g%2B%2B",
+            "/tasks/wnpp/na%2Bs": "/?task=wnpp&package=na%2Bs",
         }
         for path, target in moved.items():
             with self.subTest(path=path):
@@ -402,22 +409,6 @@ class RouteTest(PanelCase):
         code, _, body, _ = self.fetch("/tasks/wnpp/nas")
         self.assertEqual(code, 200)
         self.assertEqual(run_ids(body.decode("utf-8")), ["r1"])
-
-    def test_redirect_values_are_quoted_never_plus(self):
-        moved = {
-            "/tasks/daily%20run": "/?task=daily%20run",
-            "/tasks/a+b": "/?task=a%2Bb",
-            "/tasks/wn%26p": "/?task=wn%26p",
-            "/tasks/caf%C3%A9": "/?task=caf%C3%A9",
-            "/packages/g%2B%2B": "/?package=g%2B%2B",
-            "/tasks/wnpp/na%2Bs": "/?task=wnpp&package=na%2Bs",
-        }
-        for path, target in moved.items():
-            with self.subTest(path=path):
-                status, headers, response = self.raw(path)
-                response.read()
-                self.assertEqual(status, 301)
-                self.assertEqual(headers["location"], target)
 
     def test_a_bookmark_filters_by_its_decoded_value(self):
         make_run(self.store, "r3", package="g++",
@@ -493,22 +484,15 @@ class RunsPageTest(PanelCase):
                          "0 running | 2 failed | Last activity time: "
                          "2026-01-02T03:00:00Z")
 
-    def test_exact_filter_keeps_only_exact_matches(self):
-        # ``nas`` is also a fragment of ``nasm``: an exact match never
-        # widens to it
+    def test_a_box_value_filters_by_exact_match_then_by_fragment(self):
+        # a value equal to a stored value of its box filters exactly --
+        # ``nas`` is also a fragment of ``nasm`` and never widens to it
+        # -- and any other value searches by substring
         cases = (
             ("task", "wnpp", ["r4", "r1"]),
             ("package", "nas", ["r2", "r1"]),
             ("package", "NAS", ["r2", "r1"]),
             ("status", "completed", ["r4", "r1"]),
-        )
-        for box, value, expected in cases:
-            with self.subTest(box=box, value=value):
-                self.assertEqual(run_ids(self.get(f"/?{box}={value}")),
-                                 expected)
-
-    def test_fragment_searches_by_substring(self):
-        cases = (
             ("package", "as", ["r3", "r2", "r1"]),
             ("task", "np", ["r4", "r1"]),
             ("status", "error", ["r3", "r2"]),
@@ -559,17 +543,17 @@ class RunsPageTest(PanelCase):
                 self.assertEqual(code, 200)
                 self.assert_page(body, "runs", "Runs")
 
-    def test_repeated_key_takes_the_last_value(self):
-        self.assertEqual(run_ids(self.get("/?package=ncdu&package=nas")),
-                         ["r2", "r1"])
-        self.assertEqual(run_ids(self.get("/?package=nas&package=")),
-                         ["r3", "r2", "r4", "r1"])
-
-    def test_unknown_and_blank_parameters_are_no_condition(self):
-        for query in ("sort=started&zzz=1", "task=&status=&q=&period="):
+    def test_repeated_key_takes_last_value_and_blank_or_unknown_keys_are_none(
+            self):
+        cases = (
+            ("package=ncdu&package=nas", ["r2", "r1"]),
+            ("package=nas&package=", ["r3", "r2", "r4", "r1"]),
+            ("sort=started&zzz=1", ["r3", "r2", "r4", "r1"]),
+            ("task=&status=&q=&period=", ["r3", "r2", "r4", "r1"]),
+        )
+        for query, expected in cases:
             with self.subTest(query=query):
-                self.assertEqual(run_ids(self.get(f"/?{query}")),
-                                 ["r3", "r2", "r4", "r1"])
+                self.assertEqual(run_ids(self.get(f"/?{query}")), expected)
 
     def test_malformed_period_answers_the_400_page(self):
         code, headers, body, _ = self.fetch("/?period=0h")
@@ -857,36 +841,29 @@ class FileViewTest(PanelCase):
                 self.assertEqual(code, 400)
                 self.assert_page(body, "error", "400")
 
-    def test_missing_file_404(self):
-        code, _, body, _ = self.fetch(
-            self.path_qs("rounds/missing.json"))
-        self.assertEqual(code, 404)
-        self.assert_page(body, "error", "404")
-
-    def test_jail_escape_sibling_run(self):
-        # ../ from r1 resolves to the sibling r2's REAL path: the
-        # prefix check must refuse even though the file exists.
-        code, _, body, _ = self.fetch(self.path_qs("../r2/rounds/0002.json"))
-        self.assertEqual(code, 404)
-        self.assert_page(body, "error", "404")
-
-    def test_jail_absolute_path(self):
-        code, _, _, _ = self.fetch(self.path_qs("/etc/passwd"))
-        self.assertEqual(code, 404)
-
-    def test_jail_symlink_escape(self):
-        outside = os.path.join(self.store, "outside-secret.txt")
-        with open(outside, "w", encoding="utf-8") as fh:
-            fh.write("secret")
-        link = os.path.join(self.store, "r1", "rounds", "link.txt")
-        os.symlink(outside, link)
-        code, _, _, _ = self.fetch(self.path_qs("rounds/link.txt"))
-        self.assertEqual(code, 404)
-
-    def test_jail_missing_run_404(self):
-        code, _, _, _ = self.fetch(self.path_qs("../nonexistent/x"))
-        # path resolves outside the (missing) run -> 404 via run check
-        self.assertEqual(code, 404)
+    def test_a_missing_or_escaping_path_answers_404(self):
+        cases = (
+            ("rounds/missing.json", False),
+            # ../ from r1 resolves to the sibling r2's REAL path: the
+            # prefix check must refuse even though the file exists.
+            ("../r2/rounds/0002.json", False),
+            ("/etc/passwd", False),
+            ("rounds/link.txt", True),
+            # resolves outside the (missing) run -> 404 via run check
+            ("../nonexistent/x", False),
+        )
+        for rel, linked in cases:
+            with self.subTest(path=rel):
+                if linked:
+                    outside = os.path.join(self.store, "outside-secret.txt")
+                    with open(outside, "w", encoding="utf-8") as fh:
+                        fh.write("secret")
+                    os.symlink(outside,
+                               os.path.join(self.store, "r1", "rounds",
+                                            "link.txt"))
+                code, _, body, _ = self.fetch(self.path_qs(rel))
+                self.assertEqual(code, 404)
+                self.assert_page(body, "error", "404")
 
 
 class MethodAndProtocolTest(PanelCase):
@@ -1203,12 +1180,7 @@ class SSEStreamTest(PanelCase):
         self.assert_opens(raw, read_bytes(run_dir, "rounds/0001.json"))
         self.finish_stream(response)
 
-    def test_stream_ends_cleanly_when_the_server_stops(self):
-        response = self.open_stream()
-        self.frames_until(response, "hello")
-        self.finish_stream(response)
-
-    def test_each_stream_is_one_counted_request(self):
+    def test_a_stream_is_one_counted_request_and_ends_on_server_stop(self):
         before = self.panel.http_requests
         response = self.open_stream()
         self.frames_until(response, "hello")
