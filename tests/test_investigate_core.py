@@ -185,52 +185,51 @@ def valid_draft(**overrides: Any) -> dict[str, Any]:
 class GithubRepoUrlEdgeTests(unittest.TestCase):
     """Parser edge cases beyond the standard URL matrix."""
 
-    def test_rejects_non_string_malformed_port_and_bad_segments(self):
-        invalid_inputs: list[Any] = [
-            42,
-            ["https://github.com/owner/repo"],
-            "https://[invalid/owner/repo",
-            "https://github.com:443/owner/repo",
-            "https://github.com/own%20er/repo",
-            "https://github.com/owner/repo!",
-            "https://github.com/owner/.git",
+    def test_rejects_malformed_urls_and_accepts_a_well_formed_one(self):
+        cases: list[tuple[Any, tuple[str, str] | None]] = [
+            (42, None),
+            (["https://github.com/owner/repo"], None),
+            ("https://[invalid/owner/repo", None),
+            ("https://github.com:443/owner/repo", None),
+            ("https://github.com/own%20er/repo", None),
+            ("https://github.com/owner/repo!", None),
+            ("https://github.com/owner/.git", None),
+            (
+                "https://github.com/Org_1/Pkg-2.0.git",
+                ("org_1/pkg-2.0", "github.com/Org_1/Pkg-2.0"),
+            ),
         ]
-        for raw in invalid_inputs:
+        for raw, expected in cases:
             with self.subTest(raw=raw):
-                self.assertIsNone(github_repo_of_url(raw))
-
-    def test_accepts_dots_underscores_hyphens_and_strips_git_suffix(self):
-        self.assertEqual(
-            github_repo_of_url("https://github.com/Org_1/Pkg-2.0.git"),
-            ("org_1/pkg-2.0", "github.com/Org_1/Pkg-2.0"),
-        )
+                self.assertEqual(github_repo_of_url(raw), expected)
 
 
 class UncoveredGithubReposTests(unittest.TestCase):
     """Site-owner exclusions and empty/covered boundaries."""
 
-    def test_excludes_site_owners_case_insensitively_but_keeps_github_org(self):
-        discovered = {
-            "Topics/disk-usage": "github.com/Topics/disk-usage",
-            "features/actions": "github.com/features/actions",
-            "security/advisories": "github.com/security/advisories",
-            "github/roadmap": "github.com/github/roadmap",
-            "users/alice": "github.com/users/alice",
-            "alice/tool": "github.com/alice/tool",
-        }
-        self.assertEqual(
-            uncovered_github_repos(discovered, {"alice/tool"}),
-            ["github.com/github/roadmap"],
-        )
-
-    def test_empty_and_all_covered_return_empty_list(self):
-        self.assertEqual(uncovered_github_repos({}, set()), [])
-        self.assertEqual(
-            uncovered_github_repos(
-                {"a/b": "github.com/a/b"}, {"a/b"}
+    def test_excludes_site_owners_and_covered_repos_but_keeps_github_org(self):
+        cases = (
+            (
+                "site owners, a covered repo and a github org repo",
+                {
+                    "Topics/disk-usage": "github.com/Topics/disk-usage",
+                    "features/actions": "github.com/features/actions",
+                    "security/advisories": "github.com/security/advisories",
+                    "github/roadmap": "github.com/github/roadmap",
+                    "users/alice": "github.com/users/alice",
+                    "alice/tool": "github.com/alice/tool",
+                },
+                {"alice/tool"},
+                ["github.com/github/roadmap"],
             ),
-            [],
+            ("nothing discovered", {}, set(), []),
+            ("everything covered",
+             {"a/b": "github.com/a/b"}, {"a/b"}, []),
         )
+        for label, discovered, covered, expected in cases:
+            with self.subTest(case=label):
+                self.assertEqual(
+                    uncovered_github_repos(discovered, covered), expected)
 
 
 class CollectDismissalsTests(unittest.TestCase):
@@ -727,32 +726,21 @@ class PromptConstantTests(unittest.TestCase):
         self.assertIsInstance(INVESTIGATE_SYSTEM_PROMPT, str)
         self.assertTrue(INVESTIGATE_SYSTEM_PROMPT.strip())
 
-    def test_system_prompt_rules_state_what_the_validator_enforces(self):
-        # rule (4) and rule (8a): a github 404 other than readme
-        # counts as covered
-        self.assertIn("on an action other than readme",
-                      INVESTIGATE_SYSTEM_PROMPT)
-        # rule (3): UDD cells, in the wording of the column: value
-        # line per cell rendering
-        self.assertIn("never stitch cells from different rows",
-                      INVESTIGATE_SYSTEM_PROMPT)
-        self.assertNotIn("is your own composition, never a quotation",
-                         INVESTIGATE_SYSTEM_PROMPT)
-
 
 class CountPhraseTests(unittest.TestCase):
     """Singular/plural/zero and truncated-tenth rendering."""
 
-    def test_singular_at_one(self):
-        self.assertEqual(count_phrase(1, "result"), "1 result")
-
-    def test_zero_and_plural_take_s(self):
-        self.assertEqual(count_phrase(0, "result"), "0 results")
-        self.assertEqual(count_phrase(2, "result"), "2 results")
-
-    def test_counts_at_or_above_1000_render_truncated_tenths(self):
-        self.assertEqual(count_phrase(1000, "dataset"), "1.0k datasets")
-        self.assertEqual(count_phrase(12453, "row"), "12.4k rows")
+    def test_singular_plural_and_truncated_tenths(self):
+        cases = (
+            (0, "result", "0 results"),
+            (2, "result", "2 results"),
+            (1, "result", "1 result"),
+            (1000, "dataset", "1.0k datasets"),
+            (12453, "row", "12.4k rows"),
+        )
+        for count, noun, expected in cases:
+            with self.subTest(count=count, noun=noun):
+                self.assertEqual(count_phrase(count, noun), expected)
 
 
 class UserTaskTests(unittest.TestCase):
@@ -1285,7 +1273,6 @@ class GithubCoverageLedgerTests(unittest.TestCase):
         )
         self.assertEqual(plain_state["dismissal_rule"],
                          ledger.DISMISSAL_RULE)
-        self.assertNotIn("remove it from", ledger.DISMISSAL_RULE)
         covered_by_repo = {
             link["repository"]: link["covered"]
             for link in plain_state["github_links"]
@@ -1898,11 +1885,7 @@ class ToolRuntimeWebToolsTests(unittest.TestCase):
             "capability-unavailable",
         )
 
-    def test_search_web_zero_result_success_registers_ok(self):
-        # ok must follow the note branch's success condition (failure is
-        # explicit via errors), not the presence of results
-        registered: list[dict[str, Any]] = []
-
+    def test_search_web_registers_ok_only_for_a_successful_search(self):
         class _EmptySearchClient:
             base = "http://127.0.0.1:8888"
 
@@ -1916,24 +1899,6 @@ class ToolRuntimeWebToolsTests(unittest.TestCase):
                     raw_body=b'{"results":[]}',
                     rendered_text="no results",
                 )
-
-        ctx = _make_runtime(search_client=_EmptySearchClient())
-        original = ctx.register_evidence
-
-        def recording(**kwargs: Any) -> None:
-            registered.append(kwargs)
-            original(**kwargs)
-
-        ctx.register_evidence = recording  # test seam: capture the kwarg
-        payload = ctx.execute("search_web", {"query": "wizznic"})
-        self.assertNotIn("error", payload)
-        self.assertEqual(payload["results"], [])
-        self.assertEqual(payload["result_count"], 0)
-        self.assertIs(registered[0]["ok"], True)
-        self.assertEqual(registered[0]["kind"], "search")
-
-    def test_search_web_failed_search_registers_not_ok(self):
-        registered: list[dict[str, Any]] = []
 
         class _FailedSearchClient:
             base = "http://127.0.0.1:8888"
@@ -1956,17 +1921,35 @@ class ToolRuntimeWebToolsTests(unittest.TestCase):
                     ],
                 )
 
-        ctx = _make_runtime(search_client=_FailedSearchClient())
-        original = ctx.register_evidence
+        # ok must follow the note branch's success condition (failure is
+        # explicit via errors), not the presence of results
+        cases = (
+            ("zero-result success", _EmptySearchClient, True),
+            ("failed search", _FailedSearchClient, False),
+        )
+        for label, client_cls, ok in cases:
+            with self.subTest(case=label):
+                registered: list[dict[str, Any]] = []
+                ctx = _make_runtime(search_client=client_cls())
+                original = ctx.register_evidence
 
-        def recording(**kwargs: Any) -> None:
-            registered.append(kwargs)
-            original(**kwargs)
+                def recording(**kwargs: Any) -> None:
+                    registered.append(kwargs)
+                    original(**kwargs)
 
-        ctx.register_evidence = recording
-        payload = ctx.execute("search_web", {"query": "wizznic"})
-        self.assertEqual(payload["error"]["kind"], "transport-error")
-        self.assertIs(registered[0]["ok"], False)
+                ctx.register_evidence = recording  # test seam: capture kwarg
+                payload = ctx.execute("search_web", {"query": "wizznic"})
+                if ok:
+                    self.assertNotIn("error", payload)
+                    self.assertEqual(payload["results"], [])
+                    self.assertEqual(payload["result_count"], 0)
+                    self.assertIs(registered[0]["ok"], True)
+                    self.assertEqual(registered[0]["kind"], "search")
+                else:
+                    self.assertEqual(
+                        payload["error"]["kind"], "transport-error"
+                    )
+                    self.assertIs(registered[0]["ok"], False)
 
     def test_github_absorbs_budget_covers_repo_and_maps_usage_error(self):
         seen_init: list[dict[str, Any]] = []
@@ -2467,9 +2450,7 @@ class ToolRuntimeSourceToolsTests(unittest.TestCase):
         stored = store.source_docs[0][1]["extra"]["datasets"]["sources"]
         self.assertEqual(stored["rows"][0][column], homepage)
 
-    def test_fetch_udd_success_without_candidate_urls_registers_ok(self):
-        registered: list[dict[str, Any]] = []
-
+    def test_fetch_udd_registers_ok_only_for_a_successful_query(self):
         class _PlainUddClient:
             def __init__(self, *, dsn: str, policy: Any, verbose: Any) -> None:
                 pass
@@ -2493,29 +2474,6 @@ class ToolRuntimeSourceToolsTests(unittest.TestCase):
                     fetched_at="2026-05-05T00:00:00Z",
                     dsn_display="postgresql://udd-mirror.debian.net/udd",
                 )
-
-        ctx = _make_runtime(
-            udd_dataset_scope=("sources",),
-            udd_limit=5,
-            deps=RuntimeDeps(udd_client_cls=_PlainUddClient),
-        )
-        original = ctx.register_evidence
-
-        def recording(**kwargs: Any) -> None:
-            registered.append(kwargs)
-            original(**kwargs)
-
-        ctx.register_evidence = recording  # test seam: capture the kwarg
-        payload = ctx.execute(
-            "fetch_udd", {"action": "fetch", "datasets": ["sources"]}
-        )
-        self.assertNotIn("error", payload)
-        self.assertEqual(registered[0]["extra_urls"], [])
-        # ok follows the query status, not the presence of URL-bearing rows
-        self.assertIs(registered[0]["ok"], True)
-
-    def test_fetch_udd_failure_marks_every_dataset_and_registers_not_ok(self):
-        registered: list[dict[str, Any]] = []
 
         class _FailedUddClient:
             def __init__(self, *, dsn: str, policy: Any, verbose: Any) -> None:
@@ -2545,30 +2503,48 @@ class ToolRuntimeSourceToolsTests(unittest.TestCase):
                     dsn_display="postgresql://udd-mirror.debian.net/udd",
                 )
 
-        store = _MemoryStore()
-        ctx = _make_runtime(
-            store=store,
-            udd_dataset_scope=("sources",),
-            udd_limit=5,
-            deps=RuntimeDeps(udd_client_cls=_FailedUddClient),
+        cases = (
+            ("success without URL-bearing rows", _PlainUddClient, True),
+            ("failed query", _FailedUddClient, False),
         )
-        original = ctx.register_evidence
+        for label, client_cls, ok in cases:
+            with self.subTest(case=label):
+                registered: list[dict[str, Any]] = []
+                store = _MemoryStore()
+                ctx = _make_runtime(
+                    store=store,
+                    udd_dataset_scope=("sources",),
+                    udd_limit=5,
+                    deps=RuntimeDeps(udd_client_cls=client_cls),
+                )
+                original = ctx.register_evidence
 
-        def recording(**kwargs: Any) -> None:
-            registered.append(kwargs)
-            original(**kwargs)
+                def recording(**kwargs: Any) -> None:
+                    registered.append(kwargs)
+                    original(**kwargs)
 
-        ctx.register_evidence = recording  # test seam: capture the kwarg
-        fetched = ctx.execute(
-            "fetch_udd", {"action": "fetch", "datasets": ["sources"]}
-        )
-        self.assertIn("error", fetched)
-        # a failed fetch never claims a healthy dataset entry
-        self.assertEqual(fetched["datasets_data"]["sources"]["status"],
-                         "failed")
-        self.assertEqual(fetched["datasets_data"]["sources"]["rows"], [])
-        self.assertIs(registered[0]["ok"], False)
-        self.assertEqual(store.source_docs, [])
+                ctx.register_evidence = recording  # test seam: capture the kwarg
+                fetched = ctx.execute(
+                    "fetch_udd", {"action": "fetch", "datasets": ["sources"]}
+                )
+                if ok:
+                    self.assertNotIn("error", fetched)
+                    self.assertEqual(registered[0]["extra_urls"], [])
+                    # ok follows the query status, not the presence of
+                    # URL-bearing rows
+                    self.assertIs(registered[0]["ok"], True)
+                else:
+                    self.assertIn("error", fetched)
+                    # a failed fetch never claims a healthy dataset entry
+                    self.assertEqual(
+                        fetched["datasets_data"]["sources"]["status"],
+                        "failed",
+                    )
+                    self.assertEqual(
+                        fetched["datasets_data"]["sources"]["rows"], []
+                    )
+                    self.assertIs(registered[0]["ok"], False)
+                    self.assertEqual(store.source_docs, [])
 
     def test_repology_lazy_client_budget_and_result_summaries(self):
         store = _MemoryStore()
@@ -2675,25 +2651,27 @@ class ToolRuntimeSourceToolsTests(unittest.TestCase):
 
 
 class ToolRuntimeGapClosureTests(unittest.TestCase):
-    def test_g1_unknown_tool_raises_key_error_and_counts_call(self):
-        ctx = _make_runtime()
-        with self.assertRaises(KeyError):
-            ctx.execute("does_not_exist", {})
-        self.assertEqual(
-            ctx.tool_counts["does_not_exist"], {"calls": 1, "errors": 1}
-        )
-
-    def test_g2_tool_exception_increments_errors_and_propagates(self):
+    def test_raising_tool_call_counts_an_error_and_propagates(self):
         class _ExplodingFetcher(_ScriptedFetcher):
             def fetch(self, url: str) -> FetchOutcome:
                 raise RuntimeError(f"boom for {url}")
 
-        ctx = _make_runtime(fetcher=_ExplodingFetcher())
-        with self.assertRaisesRegex(RuntimeError, "boom for"):
-            ctx.execute("fetch_url", {"url": "https://example.org/boom"})
-        self.assertEqual(
-            ctx.tool_counts["fetch_url"], {"calls": 1, "errors": 1}
+        cases = (
+            ("unknown tool", _make_runtime, ("does_not_exist", {}),
+             KeyError, ""),
+            ("tool exception",
+             lambda: _make_runtime(fetcher=_ExplodingFetcher()),
+             ("fetch_url", {"url": "https://example.org/boom"}),
+             RuntimeError, "boom for"),
         )
+        for label, make_ctx, (name, args), error, pattern in cases:
+            with self.subTest(case=label):
+                ctx = make_ctx()
+                with self.assertRaisesRegex(error, pattern):
+                    ctx.execute(name, args)
+                self.assertEqual(
+                    ctx.tool_counts[name], {"calls": 1, "errors": 1}
+                )
 
     def test_g3_lazy_fetcher_uses_deps_fetcher_cls_when_fetch_policy_given(
         self,

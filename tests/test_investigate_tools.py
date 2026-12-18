@@ -737,19 +737,36 @@ class RefusalNoteAndHintTests(unittest.TestCase):
             "the github tool is disabled in this run; rely on search "
             "snippets and state the uncertainty")
 
-    def test_salsa_raw_disallow_gets_blob_hint(self):
-        fetcher = RefusingFetcher(
-            "robots-disallow",
-            "robots.txt at https://salsa.debian.org/robots.txt disallows "
-            "/-/raw/main/README",
-            robots_url="https://salsa.debian.org/robots.txt",
-            path="/-/raw/main/README")
-        payload = self._fetch(
-            fetcher, "https://salsa.debian.org/-/raw/main/README")
-        self.assertEqual(
-            payload["hint"],
-            "fetch the same file as a blob page instead: replace "
-            "/-/raw/ with /-/blob/ in the path")
+    def test_refusal_note_and_hint_cases(self):
+        cases = (
+            ("robots.txt at https://salsa.debian.org/robots.txt disallows "
+             "/-/raw/main/README", "https://salsa.debian.org/robots.txt",
+             "/-/raw/main/README",
+             "https://salsa.debian.org/-/raw/main/README",
+             "fetch the same file as a blob page instead: replace "
+             "/-/raw/ with /-/blob/ in the path"),
+            ("robots.txt at https://sourceforge.net/robots.txt disallows /p",
+             "https://sourceforge.net/robots.txt", "/p/foo/code/",
+             "https://sourceforge.net/p/foo/code/",
+             "fetch the browser view instead: insert /HEAD/tree after "
+             "/code in the path"),
+        )
+        for arg1, robots_url, path, url, expected in cases:
+            with self.subTest(arg1=arg1,
+                              robots_url=robots_url,
+                              path=path,
+                              url=url,
+                              expected=expected):
+                fetcher = RefusingFetcher(
+                    "robots-disallow",
+                    arg1,
+                    robots_url=robots_url,
+                    path=path)
+                payload = self._fetch(
+                    fetcher, url)
+                self.assertEqual(
+                    payload["hint"],
+                    expected)
 
     def test_salsa_raw_unknown_gets_no_path_hint(self):
         fetcher = RefusingFetcher(
@@ -777,18 +794,6 @@ class RefusalNoteAndHintTests(unittest.TestCase):
         self.assertIn("; it is re-judged in the next round.",
                       payload["note"])
         self.assertNotIn("hint", payload)
-
-    def test_sourceforge_code_gets_head_tree_hint(self):
-        fetcher = RefusingFetcher(
-            "robots-disallow",
-            "robots.txt at https://sourceforge.net/robots.txt disallows /p",
-            robots_url="https://sourceforge.net/robots.txt",
-            path="/p/foo/code/")
-        payload = self._fetch(fetcher, "https://sourceforge.net/p/foo/code/")
-        self.assertEqual(
-            payload["hint"],
-            "fetch the browser view instead: insert /HEAD/tree after "
-            "/code in the path")
 
     def test_unlisted_and_lookalike_hosts_get_no_hint(self):
         for url, path in (("https://example.invalid/x", "/x"),

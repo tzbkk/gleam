@@ -221,15 +221,30 @@ class DismissedLinksGate(unittest.TestCase):
         self.assertTrue(any(p.startswith("uncovered GitHub repository")
                             for p in problems))
 
-    def test_dismissal_of_unobserved_link_rejected(self):
+    def test_dismissal_cases(self):
+        cases = (
+            ([
+                 { "url": "https://github.com/ghost/repo",
+                     "reason": "not a real project",
+                 },
+             ],
+             "was not observed in tool results of this "
+             "run"),
+            ([{"url": "https://github.com/topics", "reason": "index page"}],
+             "is not a GitHub repository URL"),
+            (self.TOPIC, "dismissed_links must be an array"),
+        )
+        for dismissed, value in cases:
+            with self.subTest(dismissed=dismissed, value=value):
+                self.check_dismissal(dismissed, value)
+
+    def check_dismissal(self, dismissed, value):
         search = FakeSearchClient(search_result_with_github(self.TOPIC))
         with gate_ctx(search_client=search) as ctx:
             payload = ctx.tool_search_web({"query": "ncdu fork"})
             problems = inv.validate_report(self._report(
-                payload, [{"url": "https://github.com/ghost/repo",
-                           "reason": "not a real project"}]), ctx)
-        self.assertTrue(any("was not observed in tool results of this "
-                            "run" in p for p in problems))
+                payload, dismissed), ctx)
+        self.assertTrue(any(value in p for p in problems))
 
     def test_dismissal_of_covered_link_is_ignored(self):
         search = FakeSearchClient(search_result_with_github(self.TOPIC))
@@ -260,16 +275,6 @@ class DismissedLinksGate(unittest.TestCase):
         self.assertEqual(preview["problems"], [])
         self.assertIn("ledger", preview)
 
-    def test_dismissal_url_must_be_repository_url(self):
-        search = FakeSearchClient(search_result_with_github(self.TOPIC))
-        with gate_ctx(search_client=search) as ctx:
-            payload = ctx.tool_search_web({"query": "ncdu fork"})
-            problems = inv.validate_report(self._report(
-                payload, [{"url": "https://github.com/topics",
-                           "reason": "index page"}]), ctx)
-        self.assertTrue(any("is not a GitHub repository URL" in p
-                            for p in problems))
-
     def test_dismissal_unknown_key_rejected(self):
         search = FakeSearchClient(search_result_with_github(self.TOPIC))
         with gate_ctx(search_client=search) as ctx:
@@ -280,14 +285,6 @@ class DismissedLinksGate(unittest.TestCase):
         self.assertTrue(any("dismissed_links[0] has unknown keys"
                             in p for p in problems))
 
-    def test_dismissal_not_an_array_rejected(self):
-        search = FakeSearchClient(search_result_with_github(self.TOPIC))
-        with gate_ctx(search_client=search) as ctx:
-            payload = ctx.tool_search_web({"query": "ncdu fork"})
-            problems = inv.validate_report(self._report(
-                payload, self.TOPIC), ctx)
-        self.assertTrue(any("dismissed_links must be an array" in p
-                            for p in problems))
 
 
 class UrlGateNormalization(unittest.TestCase):
