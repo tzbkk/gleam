@@ -177,11 +177,18 @@ class FlagValidationTests(SearxngEntryTestCase):
     """Exit-2 paths from the real binder: port range/int, URL rules
     on the shared search-base spec, unknown flags, positionals."""
 
-    def test_port_garbage_exits_two(self):
-        code, out, err = run_main(["--validate", "--port", "garbage"])
-        self.assertEqual(code, 2)
-        self.assertEqual(out, "")
-        self.assertIn("--port", err)
+    def test_flag_validation_cases(self):
+        cases = (
+            (["--validate", "--port", "garbage"], "--port"),
+            (["--validate", "--search-base", "ftp://127.0.0.1:8888"],
+             "--search-base"),
+        )
+        for argv, value in cases:
+            with self.subTest(argv=argv, value=value):
+                code, out, err = run_main(argv)
+                self.assertEqual(code, 2)
+                self.assertEqual(out, "")
+                self.assertIn(value, err)
 
     def test_port_out_of_range_exits_two(self):
         for port in ("0", "-1", "65536", "99999"):
@@ -189,13 +196,6 @@ class FlagValidationTests(SearxngEntryTestCase):
                 code, _, err = run_main(["--validate", "--port", port])
                 self.assertEqual(code, 2)
                 self.assertIn("--port", err)
-
-    def test_search_base_invalid_scheme_exits_two(self):
-        code, out, err = run_main(
-            ["--validate", "--search-base", "ftp://127.0.0.1:8888"])
-        self.assertEqual(code, 2)
-        self.assertEqual(out, "")
-        self.assertIn("--search-base", err)
 
     def test_search_base_malformed_exits_two(self):
         for value in ("oops", "http://user:pass@127.0.0.1:8888"):
@@ -205,20 +205,22 @@ class FlagValidationTests(SearxngEntryTestCase):
                 self.assertEqual(code, 2)
                 self.assertIn("--search-base", err)
 
-    def test_unknown_flag_exits_two(self):
-        code, out, err = run_main(["--validate", "--bogus"])
-        self.assertEqual(code, 2)
-        self.assertIn("--bogus", err)
+    def test_flag_validation_cases_2(self):
+        cases = (
+            (["--validate", "--bogus"], "--bogus"),
+            (["--start=x"], "--start"),
+        )
+        for argv, value in cases:
+            with self.subTest(argv=argv, value=value):
+                code, out, err = run_main(argv)
+                self.assertEqual(code, 2)
+                self.assertIn(value, err)
 
     def test_stray_positional_exits_two(self):
         code, out, err = run_main(["searxng", "--validate"])
         self.assertEqual(code, 2)
         self.assertEqual(out, "")
 
-    def test_action_switch_takes_no_value(self):
-        code, _, err = run_main(["--start=x"])
-        self.assertEqual(code, 2)
-        self.assertIn("--start", err)
 
 
 class DefaultsAndSearchBaseReuseTests(SearxngEntryTestCase):
@@ -234,18 +236,18 @@ class DefaultsAndSearchBaseReuseTests(SearxngEntryTestCase):
         self.assertFalse(config.pull)
         self.assertEqual(config.search_base, "http://127.0.0.1:8888")
 
-    def test_search_base_reads_the_env_file(self):
-        with open(".env", "w", encoding="utf-8") as handle:
-            handle.write("GLEAM_SEARCH_BASE=http://127.0.0.1:9999\n")
-        config = searxng_entry.parser(argv=["--validate"])
-        self.assertEqual(config.search_base, "http://127.0.0.1:9999")
-
-    def test_search_base_flag_wins_over_env_file(self):
-        with open(".env", "w", encoding="utf-8") as handle:
-            handle.write("GLEAM_SEARCH_BASE=http://127.0.0.1:9999\n")
-        config = searxng_entry.parser(
-            argv=["--validate", "--search-base", "http://10.0.0.1:80"])
-        self.assertEqual(config.search_base, "http://10.0.0.1:80")
+    def test_search_base_cases(self):
+        cases = (
+            (["--validate"], "http://127.0.0.1:9999"),
+            (["--validate", "--search-base", "http://10.0.0.1:80"],
+             "http://10.0.0.1:80"),
+        )
+        for argv, expected in cases:
+            with self.subTest(argv=argv, expected=expected):
+                with open(".env", "w", encoding="utf-8") as handle:
+                    handle.write("GLEAM_SEARCH_BASE=http://127.0.0.1:9999\n")
+                config = searxng_entry.parser(argv=argv)
+                self.assertEqual(config.search_base, expected)
 
     def test_search_base_param_is_shared_with_investigate(self):
         from gleam.core.config.spec import MODULE_SPECS

@@ -284,41 +284,22 @@ class QueryPath(unittest.TestCase):
 class UsageErrors(unittest.TestCase):
     """Usage/config failures: exit 2, stderr message, stdout untouched."""
 
-    def test_unknown_dataset_name_no_result_on_stdout(self):
-        # Real adapter (no patch): validate_datasets raises before any
-        # subprocess could spawn, so this stays offline by construction.
-        code, out, err = run_main(
-            ["--source", "wizznic", "--dataset", "BAD!", "--json"]
+    def test_usage_errors_cases(self):
+        cases = (
+            ["--source", "wizznic", "--dataset", "BAD!", "--json"],
+            ["--source", "WIZZNIC", "--dataset", "sources", "--json"],
+            ["--dataset", "sources", "--json"],
+            ["--source", "wizznic", "--json"],
+            ["--bogus"],
         )
-        self.assertEqual(code, 2)
-        self.assertEqual(out, "")
-        self.assertTrue(err.strip())
-
-    def test_invalid_package_name_from_the_binder(self):
-        code, out, err = run_main(
-            ["--source", "WIZZNIC", "--dataset", "sources", "--json"]
-        )
-        self.assertEqual(code, 2)
-        self.assertEqual(out, "")
-        self.assertTrue(err.strip())
-
-    def test_query_mode_requires_package(self):
-        code, out, err = run_main(["--dataset", "sources", "--json"])
-        self.assertEqual(code, 2)
-        self.assertEqual(out, "")
-        self.assertTrue(err.strip())
-
-    def test_query_mode_requires_a_dataset(self):
-        code, out, err = run_main(["--source", "wizznic", "--json"])
-        self.assertEqual(code, 2)
-        self.assertEqual(out, "")
-        self.assertTrue(err.strip())
-
-    def test_unknown_flag(self):
-        code, out, err = run_main(["--bogus"])
-        self.assertEqual(code, 2)
-        self.assertEqual(out, "")
-        self.assertTrue(err.strip())
+        for argv in cases:
+            with self.subTest(argv=argv):
+                code, out, err = run_main(
+                    argv
+                )
+                self.assertEqual(code, 2)
+                self.assertEqual(out, "")
+                self.assertTrue(err.strip())
 
     def test_psql_flag_is_gone(self):
         # The psql subprocess flag left the surface with the pg8000

@@ -452,25 +452,19 @@ class UsageErrors(unittest.TestCase):
                 self.assertEqual(out, "")
                 self.assertTrue(err.strip())
 
-    def test_missing_bug_id(self):
-        code, out, err = run_main(["--json"])
-        self.assertEqual(code, 2)
-        self.assertEqual(out, "")
-        self.assertTrue(err.strip())
-
-    def test_invalid_source_choice(self):
-        code, out, err = run_main(
-            ["--bug-id", "999999", "--source", "web", "--json"]
+    def test_usage_errors_cases(self):
+        cases = (
+            ["--json"],
+            ["--bug-id", "999999", "--source", "web", "--json"],
+            ["--bug", "999999", "--json"],
         )
-        self.assertEqual(code, 2)
-        self.assertEqual(out, "")
-        self.assertTrue(err.strip())
+        for argv in cases:
+            with self.subTest(argv=argv):
+                code, out, err = run_main(argv)
+                self.assertEqual(code, 2)
+                self.assertEqual(out, "")
+                self.assertTrue(err.strip())
 
-    def test_unknown_flag(self):
-        code, out, err = run_main(["--bug", "999999", "--json"])
-        self.assertEqual(code, 2)
-        self.assertEqual(out, "")
-        self.assertTrue(err.strip())
 
 
 class ZeroStorage(unittest.TestCase):

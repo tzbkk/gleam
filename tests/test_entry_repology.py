@@ -250,15 +250,21 @@ class RepologyEntryUsageErrors(unittest.TestCase):
         self.assertEqual(out, "")
         self.assertIn("exactly one of --project/--search", err)
 
-    def test_both_mode_flags_exit_two(self):
-        code, out, err = run_main(["--project", "a", "--search", "b"])
-        self.assertEqual(code, 2)
-        self.assertIn("exactly one of --project/--search", err)
-
-    def test_unknown_flag_exits_two(self):
-        code, out, err = run_main(["--project", "ncdu", "--bogus"])
-        self.assertEqual(code, 2)
-        self.assertIn("--bogus", err)
+    def test_repology_entry_usage_errors_cases(self):
+        cases = (
+            (["--project", "a", "--search", "b"],
+             "exactly one of --project/--search"),
+            (["--project", "ncdu", "--bogus"], "--bogus"),
+            (["--project", "ncdu", "--repology-max-requests", "0"],
+             "--repology-max-requests"),
+            (["--project", "ncdu", "--repology-base", "ftp://x"],
+             "--repology-base"),
+        )
+        for argv, value in cases:
+            with self.subTest(argv=argv, value=value):
+                code, out, err = run_main(argv)
+                self.assertEqual(code, 2)
+                self.assertIn(value, err)
 
     def test_stray_positional_exits_two(self):
         code, out, err = run_main(["ncdu", "--project", "ncdu"])
@@ -271,18 +277,6 @@ class RepologyEntryUsageErrors(unittest.TestCase):
             with self.assertRaises(UsageError):
                 repology_entry.run(argv=["--project", "x" * 201])
             mocked.Fetcher.return_value.fetch.assert_not_called()
-
-    def test_out_of_range_policy_flag_exits_two(self):
-        code, out, err = run_main(
-            ["--project", "ncdu", "--repology-max-requests", "0"])
-        self.assertEqual(code, 2)
-        self.assertIn("--repology-max-requests", err)
-
-    def test_bad_base_exits_two(self):
-        code, out, err = run_main(
-            ["--project", "ncdu", "--repology-base", "ftp://x"])
-        self.assertEqual(code, 2)
-        self.assertIn("--repology-base", err)
 
     def test_help_doc_is_self_contained(self):
         from gleam.entries.help import module_help
