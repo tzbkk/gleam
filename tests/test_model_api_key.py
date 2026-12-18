@@ -61,13 +61,15 @@ class AuthorizationHeaderTests(unittest.TestCase):
         headers, _ = _sent_headers()
         self.assertEqual(headers, _PLAIN_HEADERS)
 
-    def test_empty_string_key_treated_as_unset(self):
-        headers, _ = _sent_headers(api_key="")
-        self.assertEqual(headers, _PLAIN_HEADERS)
-
-    def test_whitespace_only_key_treated_as_unset(self):
-        headers, _ = _sent_headers(api_key="   \t ")
-        self.assertEqual(headers, _PLAIN_HEADERS)
+    def test_authorization_header_cases(self):
+        cases = (
+            "",
+            "   \t ",
+        )
+        for api_key in cases:
+            with self.subTest(api_key=api_key):
+                headers, _ = _sent_headers(api_key=api_key)
+                self.assertEqual(headers, _PLAIN_HEADERS)
 
     def test_key_surrounding_whitespace_stripped_on_wire(self):
         headers, _ = _sent_headers(api_key=f"  {SECRET}\n")
