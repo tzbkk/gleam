@@ -421,11 +421,23 @@ class ValidateChainTests(unittest.TestCase):
         self.assertIn("explicit ambiguity: all engines failed or empty",
                       self._problems(outcome))
 
-    def test_fail_zero_results_clean_empty(self):
-        outcome = self._shape_failure(search_result(results=[]))
-        self.assertEqual(outcome.verdict, VERDICT_FAIL)
-        self.assertIn("zero results: conservative engine subset unusable",
-                      self._problems(outcome))
+    def test_fail_cases(self):
+        cases = (
+            ([], "zero results: conservative engine subset unusable"),
+            ([
+                 { "title": "Debian",
+                     "url": "https://packages.debian.org/",
+                     "snippet": "",
+                     "engines": [],
+                 },
+             ], "result 0: missing engine attribution"),
+        )
+        for results, value in cases:
+            with self.subTest(results=results, value=value):
+                outcome = self._shape_failure(search_result(results=results))
+                self.assertEqual(outcome.verdict, VERDICT_FAIL)
+                self.assertIn(value,
+                              self._problems(outcome))
 
     def test_fail_non_absolute_result_url(self):
         outcome = self._shape_failure(search_result(results=[
@@ -436,15 +448,6 @@ class ValidateChainTests(unittest.TestCase):
         self.assertEqual(outcome.verdict, VERDICT_FAIL)
         self.assertIn("result 1: not an absolute http(s) URL: "
                       "'about:blank'", self._problems(outcome))
-
-    def test_fail_missing_engine_attribution(self):
-        outcome = self._shape_failure(search_result(results=[
-            {"title": "Debian", "url": "https://packages.debian.org/",
-             "snippet": "", "engines": []},
-        ]))
-        self.assertEqual(outcome.verdict, VERDICT_FAIL)
-        self.assertIn("result 0: missing engine attribution",
-                      self._problems(outcome))
 
     def test_fail_collects_every_violation(self):
         outcome = self._shape_failure(search_result(results=[

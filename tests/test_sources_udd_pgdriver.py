@@ -364,19 +364,30 @@ class ResultCapHookTests(unittest.TestCase):
         }, statements=STATEMENTS[:1], caps=caps)
         return outcome
 
-    def test_cell_cap_trips(self):
-        outcome = self._request(ResultCaps(max_cell_chars=5,
-                                           max_total_row_chars=4096))
-        self.assertIsInstance(outcome, DriverFailure)
-        self.assertEqual(outcome.code, "udd-result-too-large")
-        self.assertIn("max_cell_chars=5", outcome.message)
+    def test_result_cap_hook_cases(self):
+        cases = (
+            (5, 4096, "max_cell_chars=5"),
+            (4096, 5, "max_total_row_chars=5"),
+        )
+        for max_cell_chars, max_total_row_chars, value in cases:
+            with self.subTest(max_cell_chars=max_cell_chars,
+                              max_total_row_chars=max_total_row_chars,
+                              value=value):
+                self.check_result_cap_hook(
+                    max_cell_chars,
+                    max_total_row_chars,
+                    value)
 
-    def test_total_cap_trips(self):
-        outcome = self._request(ResultCaps(max_cell_chars=4096,
-                                           max_total_row_chars=5))
+    def check_result_cap_hook(
+            self,
+            max_cell_chars,
+            max_total_row_chars,
+            value):
+        outcome = self._request(ResultCaps(max_cell_chars=max_cell_chars,
+                max_total_row_chars=max_total_row_chars))
         self.assertIsInstance(outcome, DriverFailure)
         self.assertEqual(outcome.code, "udd-result-too-large")
-        self.assertIn("max_total_row_chars=5", outcome.message)
+        self.assertIn(value, outcome.message)
 
     def test_no_caps_means_passthrough(self):
         outcome = self._request(None)

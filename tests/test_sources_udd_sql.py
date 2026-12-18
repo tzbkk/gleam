@@ -125,16 +125,19 @@ class StatementPairTest(unittest.TestCase):
 
 
 class RowDecodingTest(unittest.TestCase):
-    def test_payload_is_ordered_by_columns(self):
-        self.assertEqual(
-            decode_row('{"b": 1, "a": [1, 2]}', ("a", "b")),
-            {"a": [1, 2], "b": 1})
-
-    def test_null_values_survive(self):
-        self.assertEqual(decode_row('{"a": null}', ("a",)), {"a": None})
-
-    def test_bytes_payload_is_decoded(self):
-        self.assertEqual(decode_row(b'{"a": "x"}', ("a",)), {"a": "x"})
+    def test_row_decoding_cases(self):
+        cases = (
+            ('{"b": 1, "a": [1, 2]}', ("a", "b"), {"a": [1, 2], "b": 1}),
+            ('{"a": null}', ("a",), {"a": None}),
+            (b'{"a": "x"}', ("a",), {"a": "x"}),
+        )
+        for value, expected, expected_2 in cases:
+            with self.subTest(value=value,
+                              expected=expected,
+                              expected_2=expected_2):
+                self.assertEqual(
+                    decode_row(value, expected),
+                    expected_2)
 
     def test_non_object_payload_is_an_error(self):
         with self.assertRaises(ValueError):
