@@ -296,17 +296,17 @@ class BtsMatrix(MatrixTestCase):
 
 
 class CheckMatrix(MatrixTestCase):
-    def test_check_ok_store_valid(self):
-        code, payload = _check_main_json("complete")
-        self.assertCombo(code, payload, "ok", KIND_STORE_VALID)
+    def test_check_cases(self):
+        cases = (
+            ("complete", "ok", KIND_STORE_VALID),
+            ("missing", "partial", KIND_STORE_INCOMPLETE),
+            ("recorded", "storage-error", KIND_STORE_ERROR),
+        )
+        for state, value, value_2 in cases:
+            with self.subTest(state=state, value=value, value_2=value_2):
+                code, payload = _check_main_json(state)
+                self.assertCombo(code, payload, value, value_2)
 
-    def test_check_partial_store_incomplete(self):
-        code, payload = _check_main_json("missing")
-        self.assertCombo(code, payload, "partial", KIND_STORE_INCOMPLETE)
-
-    def test_check_storage_error_store_error(self):
-        code, payload = _check_main_json("recorded")
-        self.assertCombo(code, payload, "storage-error", KIND_STORE_ERROR)
 
 
 def _repology_main_json(adapter):
@@ -345,11 +345,17 @@ class SearxngMatrix(MatrixTestCase):
         assert err.getvalue() == "", err.getvalue()
         return code, json.loads(out.getvalue())
 
-    def test_searxng_ok_started(self):
-        with patch("gleam.entries.searxng.run_validate",
-                   return_value=pass_outcome()):
-            code, payload = self._searxng_main_json(["--start"])
-        self.assertCombo(code, payload, "ok", KIND_SEARXNG_STARTED)
+    def test_searxng_ok_cases(self):
+        cases = (
+            (["--start"], KIND_SEARXNG_STARTED),
+            (["--validate"], KIND_SEARXNG_VALIDATED),
+        )
+        for argv, value in cases:
+            with self.subTest(argv=argv, value=value):
+                with patch("gleam.entries.searxng.run_validate",
+                           return_value=pass_outcome()):
+                    code, payload = self._searxng_main_json(argv)
+                self.assertCombo(code, payload, "ok", value)
 
     def test_searxng_failed_started(self):
         guard = GuardFailure(CODE_PORT_IN_USE, "port in use", {})
@@ -376,12 +382,6 @@ class SearxngMatrix(MatrixTestCase):
                    return_value=guard):
             code, payload = self._searxng_main_json(["--stop"])
         self.assertCombo(code, payload, "failed", KIND_SEARXNG_STOPPED)
-
-    def test_searxng_ok_validated(self):
-        with patch("gleam.entries.searxng.run_validate",
-                   return_value=pass_outcome()):
-            code, payload = self._searxng_main_json(["--validate"])
-        self.assertCombo(code, payload, "ok", KIND_SEARXNG_VALIDATED)
 
     def test_searxng_failed_validated(self):
         with patch("gleam.entries.searxng.run_validate",

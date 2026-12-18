@@ -19,53 +19,32 @@ class TokenPathTolerances(unittest.TestCase):
     """Differences that must not reject a quote: the raw fast path fails
     on each of these spellings, so the token path decides."""
 
-    def test_two_word_quote_matched_case_insensitively(self):
-        # No separate sub-3-word branch exists: the same token rule
-        # matches a 2-word quote regardless of case.
-        self.assertTrue(quote_verbatim(
-            "DISK USAGE", "ncdu is a Disk usage analyzer with a "
-                          "text-mode interface"))
+    def test_token_path_tolerances_cases(self):
+        cases = (
+            ("DISK USAGE",
+             "ncdu is a Disk usage analyzer with a "
+             "text-mode interface"),
+            ("go back here.", "you can go back here . any time you like"),
+            ("find space hogs on a remote server",
+             "designed to find space hogs\n\t  on a remote server "
+             "where you don't have a graphical setup"),
+            ("This is a bold claim about ncdu",
+             "## Header\n\nThis is a **bold** claim about ncdu."),
+            ("keep your ~/.config intact",
+             "the defaults keep your \\~/.config intact after the "
+             "upgrade"),
+            ("where you don't have an entire setup",
+             "a remote server where you don\u2019t have an entire "
+             "setup available"),
+            ("caf\u00e9 du matin", "near the cafe\u0301 du matin station"),
+            ("alpha beta gamma delta epsilon",
+             "alpha beta gamma. delta epsilon zeta"),
+        )
+        for value, arg1 in cases:
+            with self.subTest(value=value, arg1=arg1):
+                self.assertTrue(quote_verbatim(
+                    value, arg1))
 
-    def test_punctuation_and_spacing_difference_passes(self):
-        self.assertTrue(quote_verbatim(
-            "go back here.",
-            "you can go back here . any time you like"))
-
-    def test_whitespace_and_line_break_difference_passes(self):
-        self.assertTrue(quote_verbatim(
-            "find space hogs on a remote server",
-            "designed to find space hogs\n\t  on a remote server "
-            "where you don't have a graphical setup"))
-
-    def test_markdown_bold_markup_passes(self):
-        self.assertTrue(quote_verbatim(
-            "This is a bold claim about ncdu",
-            "## Header\n\nThis is a **bold** claim about ncdu."))
-
-    def test_escaped_tilde_in_source_passes(self):
-        self.assertTrue(quote_verbatim(
-            "keep your ~/.config intact",
-            "the defaults keep your \\~/.config intact after the "
-            "upgrade"))
-
-    def test_curly_apostrophe_passes(self):
-        self.assertTrue(quote_verbatim(
-            "where you don't have an entire setup",
-            "a remote server where you don\u2019t have an entire "
-            "setup available"))
-
-    def test_nfc_vs_nfd_spelling_passes(self):
-        self.assertTrue(quote_verbatim(
-            "caf\u00e9 du matin",
-            "near the cafe\u0301 du matin station"))
-
-    def test_adjacent_sentences_are_one_contiguous_passage(self):
-        # A sentence boundary is punctuation, not a break: text that is
-        # genuinely adjacent in the source stays quotable (contrast with
-        # the stitched-passage rejection below).
-        self.assertTrue(quote_verbatim(
-            "alpha beta gamma delta epsilon",
-            "alpha beta gamma. delta epsilon zeta"))
 
 
 class TokenPathRejections(unittest.TestCase):
@@ -124,15 +103,16 @@ class JsonEscapedEvidence(unittest.TestCase):
         self.assertTrue(quote_verbatim(
             "check out\\nthe tags", self.ESCAPED_BREAK))
 
-    def test_unicode_escapes_pass(self):
-        evidence = json.dumps({"t": "café — naïve"}, ensure_ascii=True)
-        self.assertIn("caf\\u00e9", evidence)
-        self.assertTrue(quote_verbatim("café — naïve", evidence))
-
-    def test_surrogate_pair_combines_into_one_character(self):
-        emoji = json.dumps({"t": "smile 😀 here"}, ensure_ascii=True)
-        self.assertIn("\\ud83d\\ude00", emoji)
-        self.assertTrue(quote_verbatim("smile 😀 here", emoji))
+    def test_json_escaped_evidence_cases(self):
+        cases = (
+            ({"t": "café — naïve"}, "caf\\u00e9", "café — naïve"),
+            ({"t": "smile 😀 here"}, "\\ud83d\\ude00", "smile 😀 here"),
+        )
+        for value, value_2, value_3 in cases:
+            with self.subTest(value=value, value_2=value_2, value_3=value_3):
+                evidence = json.dumps(value, ensure_ascii=True)
+                self.assertIn(value_2, evidence)
+                self.assertTrue(quote_verbatim(value_3, evidence))
 
     def test_altered_or_added_word_still_rejected_across_an_escape(self):
         self.assertFalse(quote_verbatim(

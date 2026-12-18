@@ -65,10 +65,19 @@ class QuoteVerbatimValidation(unittest.TestCase):
             return inv.validate_report(report_citing_search(
                 payload, url="https://example.org/x", quote=quote), ctx)
 
-    def test_curly_apostrophe_in_page_accepted(self):
-        self.assertEqual(self._problems(
-            "find space hogs on a remote server where you don't have an "
-            "entire graphical setup available"), [])
+    def test_quote_verbatim_validation_cases(self):
+        cases = (
+            (
+                "find space hogs on a remote server where you don't have an "
+                        "entire graphical setup available"
+            ),
+            "disk usage !!!",
+            "disk usage",
+        )
+        for quote in cases:
+            with self.subTest(quote=quote):
+                self.assertEqual(self._problems(
+                    quote), [])
 
     def test_paraphrase_rejected(self):
         problems = self._problems(
@@ -103,9 +112,6 @@ class QuoteVerbatimValidation(unittest.TestCase):
             self.assertEqual(problems(
                 "the quick brown fox jumps over the lazy dog"), [])
 
-    def test_punctuation_only_suffix_uses_word_floor(self):
-        self.assertEqual(self._problems("disk usage !!!"), [])
-
     def test_markdown_readme_quote_accepted(self):
         readme = ("## Project status\n\n> [!IMPORTANT]\n"
                   "> **This is a Maintenance Fork!**\n>\n"
@@ -135,8 +141,6 @@ class QuoteVerbatimValidation(unittest.TestCase):
                               "project alive.")}]}, ctx)
             self.assertEqual(problems, [])
 
-    def test_short_two_word_quote_uses_exact_containment(self):
-        self.assertEqual(self._problems("disk usage"), [])
 
 
 class QuoteRejectionNamesHolder(unittest.TestCase):
