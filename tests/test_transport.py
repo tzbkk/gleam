@@ -167,22 +167,20 @@ def make_fetcher(**policy):
 class CheckHostTest(unittest.TestCase):
     """Offline SSRF verdicts on IP literals (no resolver involved)."""
 
-    def test_rejects_loopback_internal_linklocal(self):
-        for host in ("127.0.0.1", "::1", "169.254.1.1", "10.0.0.1"):
-            r = safety.check_host(host)
-            self.assertFalse(r.allowed, host)
-            self.assertEqual(r.error_kind, "unsafe-destination", host)
-            self.assertTrue(r.reason, host)
-
-    def test_rejects_private_reserved_v4(self):
-        for host in ("192.168.1.1", "172.16.9.9", "0.0.0.1", "100.64.0.1"):
-            self.assertFalse(safety.check_host(host).allowed, host)
-
-    def test_rejects_private_v6_and_ipv4_mapped(self):
-        for host in ("fc00::1", "fe80::1", "::ffff:10.0.0.1",
-                     "::ffff:127.0.0.1", "64:ff9b::7f00:1", "2002:a00:1::1"):
-            r = safety.check_host(host)
-            self.assertFalse(r.allowed, host)
+    def test_rejects_non_public_literals(self):
+        # Loopback, link-local, private, reserved and CGNAT IPv4; unique
+        # local, link-local and IPv4-mapped IPv6; NAT64 and 6to4 wrappers
+        # of non-public IPv4: one refusal kind for all of them.
+        for host in ("127.0.0.1", "::1", "169.254.1.1", "10.0.0.1",
+                     "192.168.1.1", "172.16.9.9", "0.0.0.1", "100.64.0.1",
+                     "fc00::1", "fe80::1", "::ffff:10.0.0.1",
+                     "::ffff:127.0.0.1", "64:ff9b::7f00:1",
+                     "2002:a00:1::1"):
+            with self.subTest(host):
+                r = safety.check_host(host)
+                self.assertFalse(r.allowed, host)
+                self.assertEqual(r.error_kind, "unsafe-destination", host)
+                self.assertTrue(r.reason, host)
 
     def test_accepts_public_literal_with_pinned_address(self):
         r = safety.check_host(PUBLIC_IP)
@@ -265,25 +263,20 @@ class URLValidationTest(unittest.TestCase):
     def setUp(self):
         self.fetcher = make_fetcher()
 
-    def test_rejects_non_http_schemes(self):
+    def test_rejects_unsafe_urls(self):
+        # Non-http schemes, embedded credentials, malformed IPv6 literals
+        # and bad ports: every malformation is refused as one FetchError
+        # kind, never an uncaught exception.
         for url in ("ftp://example.com/file", "file:///etc/passwd",
-                    "gopher://example.com/1"):
-            out = self.fetcher.fetch(url)
-            self.assertFalse(out.ok, url)
-            self.assertEqual(out.error["kind"], "unsafe-destination", url)
-
-    def test_rejects_credentials_in_url(self):
-        out = self.fetcher.fetch("https://user:secret@example.com/")
-        self.assertFalse(out.ok)
-        self.assertEqual(out.error["kind"], "unsafe-destination")
-
-    def test_malformed_ipv6_and_bad_ports_are_fetch_errors(self):
-        for bad in ("https://[::1/x/", "http://[fe80::1]/", "https://[/",
+                    "gopher://example.com/1",
+                    "https://user:secret@example.com/",
+                    "https://[::1/x/", "http://[fe80::1]/", "https://[/",
                     "https://example.com:70000/", "https://example.com:abc/",
                     "https://example.com:0/", "https://example.com:-1/"):
-            out = self.fetcher.fetch(bad)
-            self.assertFalse(out.ok, bad)
-            self.assertEqual(out.error["kind"], "unsafe-destination", bad)
+            with self.subTest(url):
+                out = self.fetcher.fetch(url)
+                self.assertFalse(out.ok, url)
+                self.assertEqual(out.error["kind"], "unsafe-destination", url)
 
     def test_one_bad_endpoint_does_not_break_the_round(self):
         patch_env(self, {"ok.example": PUBLIC_IP},
@@ -315,11 +308,25 @@ class SSRFFetchTest(unittest.TestCase):
         return make_fetcher().fetch("https://internal.example/")
 
     def test_resolved_private_addresses_rejected(self):
+        # The refusal comes before any connection is opened, whatever the
+        # resolver answer looked like: one record per host, or a
+        # multi-record answer whose only record is non-public.
         for ip in ("127.0.0.1", "::1", "169.254.1.1", "10.0.0.1",
                    "192.168.1.1", "fc00::1", "fe80::1", "::ffff:10.0.0.5"):
-            out = self.fetch_with_ip(ip)
-            self.assertFalse(out.ok, ip)
-            self.assertEqual(out.error["kind"], "unsafe-destination", ip)
+            with self.subTest(ip):
+                out = self.fetch_with_ip(ip)
+                self.assertFalse(out.ok, ip)
+                self.assertEqual(out.error["kind"], "unsafe-destination", ip)
+                self.assertEqual(FakeConnection.instances, [], ip)
+        # Case (2a) of the address-fallback plan: no validated address
+        # means nothing is ever dialled.
+        with self.subTest("multi-record answer"):
+            patch_env_flaky(self, {"internal.example": ["127.0.0.1"]},
+                            allowed_route)
+            out = make_fetcher().fetch("https://internal.example/page")
+            self.assertFalse(out.ok)
+            self.assertEqual(out.error["kind"], "unsafe-destination")
+            self.assertEqual(FakeConnection.instances, [])
 
     def test_transition_wrapped_public_v4_unwrapped_and_pinned(self):
         for ip in ("64:ff9b::5db8:d822",   # NAT64 wrapping 93.184.216.34
@@ -361,125 +368,97 @@ class AddressFallbackTest(unittest.TestCase):
     def test_connect_timeout_falls_back_to_second_address(self):
         # Case (1): the first dialled address times out inside request(),
         # the second answers, and the hop records the address really used.
-        patch_env_flaky(self, self.RECORDS, allowed_route,
-                        fail_path="/page")
-        out = make_fetcher().fetch("https://site.example/page")
-        self.assertTrue(out.ok, out.error)
-        self.assertEqual(out.hops[-1].pinned_ip, PUBLIC_IP_2)
-        self.assertEqual(self._page_connections(), [PUBLIC_IP, PUBLIC_IP_2])
-
-    def test_robots_hop_connect_timeout_also_falls_back(self):
         # The fallback is per request, so the silent robots pre-fetch
         # benefits too: it is the first request of any non-exempt fetch.
-        patch_env_flaky(self, self.RECORDS, allowed_route,
-                        fail_path="/robots.txt")
-        out = make_fetcher().fetch("https://site.example/page")
-        self.assertTrue(out.ok, out.error)
-        self.assertEqual([c.pinned_ip for c in FakeConnection.instances],
-                         [PUBLIC_IP, PUBLIC_IP_2, PUBLIC_IP])
-        self.assertEqual(self._page_connections(), [PUBLIC_IP])
+        for label, fail_path, dialled, page, served in (
+                ("page hop", "/page",
+                 [PUBLIC_IP, PUBLIC_IP, PUBLIC_IP_2],
+                 [PUBLIC_IP, PUBLIC_IP_2], PUBLIC_IP_2),
+                ("robots hop", "/robots.txt",
+                 [PUBLIC_IP, PUBLIC_IP_2, PUBLIC_IP],
+                 [PUBLIC_IP], PUBLIC_IP)):
+            with self.subTest(label):
+                patch_env_flaky(self, self.RECORDS, allowed_route,
+                                fail_path=fail_path)
+                out = make_fetcher().fetch("https://site.example/page")
+                self.assertTrue(out.ok, out.error)
+                self.assertEqual(out.hops[-1].pinned_ip, served)
+                self.assertEqual(
+                    [c.pinned_ip for c in FakeConnection.instances], dialled)
+                self.assertEqual(self._page_connections(), page)
 
-    def test_only_non_public_candidate_opens_no_connection(self):
-        # Case (2a): no validated address means nothing is ever dialled.
-        patch_env_flaky(self, {"internal.example": ["127.0.0.1"]},
-                        allowed_route)
-        out = make_fetcher().fetch("https://internal.example/page")
-        self.assertFalse(out.ok)
-        self.assertEqual(out.error["kind"], "unsafe-destination")
-        self.assertEqual(FakeConnection.instances, [])
-
-    def test_private_second_address_is_never_dialled(self):
-        # Case (2b): the public candidate times out, the only other record
-        # is non-public, so exactly ONE page connection opens and the
-        # timeout reports how many addresses were really tried.
-        patch_env_flaky(self, {"site.example": [PUBLIC_IP, "127.0.0.1"]},
-                        allowed_route, fail_path="/page", always=True)
-        out = make_fetcher(timeout_s=5.0).fetch("https://site.example/page")
-        self.assertFalse(out.ok)
-        self.assertEqual(out.error["kind"], "timeout")
-        self.assertEqual(
-            out.error["message"],
-            "no answer from site.example:443 within 5s "
-            "(connect/TLS handshake; tried 1 address(es))")
-        self.assertEqual(self._page_connections(), [PUBLIC_IP])
-        self.assertEqual([c.pinned_ip for c in FakeConnection.instances],
-                         [PUBLIC_IP, PUBLIC_IP])
-        self.assertNotIn("127.0.0.1",
-                         [c.pinned_ip for c in FakeConnection.instances])
-
-    def test_both_candidates_time_out_tries_two(self):
-        # Both validated addresses time out for the page: two connections,
-        # and the timeout reports two addresses tried.
-        patch_env_flaky(self, self.RECORDS, allowed_route,
-                        fail_path="/page", always=True)
-        out = make_fetcher(timeout_s=5.0).fetch("https://site.example/page")
-        self.assertFalse(out.ok)
-        self.assertEqual(out.error["kind"], "timeout")
-        self.assertEqual(
-            out.error["message"],
-            "no answer from site.example:443 within 5s "
-            "(connect/TLS handshake; tried 2 address(es))")
-        self.assertEqual(self._page_connections(), [PUBLIC_IP, PUBLIC_IP_2])
-
-    def test_at_most_two_addresses_are_tried(self):
-        # A third validated record exists but is never dialled: the cap
-        # is two candidates per request.
-        records = {"site.example": [PUBLIC_IP, PUBLIC_IP_2, "93.184.216.36"]}
-        patch_env_flaky(self, records, allowed_route,
-                        fail_path="/page", always=True)
-        out = make_fetcher(timeout_s=5.0).fetch("https://site.example/page")
-        self.assertFalse(out.ok)
-        self.assertEqual(
-            out.error["message"],
-            "no answer from site.example:443 within 5s "
-            "(connect/TLS handshake; tried 2 address(es))")
-        self.assertEqual(self._page_connections(), [PUBLIC_IP, PUBLIC_IP_2])
+    def test_page_connect_timeout_tries_each_public_candidate_up_to_two(self):
+        # Case (2b): every public candidate times out for the page, so the
+        # timeout reports how many addresses were really tried: a
+        # non-public record is never dialled, and a third public one
+        # never is either (the cap is two candidates per request).
+        for label, records, tried, page, dialled in (
+                ("private second address",
+                 {"site.example": [PUBLIC_IP, "127.0.0.1"]}, 1,
+                 [PUBLIC_IP], [PUBLIC_IP, PUBLIC_IP]),
+                ("both candidates time out", self.RECORDS, 2,
+                 [PUBLIC_IP, PUBLIC_IP_2],
+                 [PUBLIC_IP, PUBLIC_IP, PUBLIC_IP_2]),
+                ("third public record",
+                 {"site.example": [PUBLIC_IP, PUBLIC_IP_2, "93.184.216.36"]},
+                 2, [PUBLIC_IP, PUBLIC_IP_2],
+                 [PUBLIC_IP, PUBLIC_IP, PUBLIC_IP_2])):
+            with self.subTest(label):
+                patch_env_flaky(self, records, allowed_route,
+                                fail_path="/page", always=True)
+                out = make_fetcher(timeout_s=5.0).fetch(
+                    "https://site.example/page")
+                self.assertFalse(out.ok)
+                self.assertEqual(out.error["kind"], "timeout")
+                self.assertEqual(
+                    out.error["message"],
+                    f"no answer from site.example:443 within 5s "
+                    f"(connect/TLS handshake; tried {tried} address(es))")
+                self.assertEqual(self._page_connections(), page)
+                addresses = [c.pinned_ip for c in FakeConnection.instances]
+                self.assertEqual(addresses, dialled)
+                self.assertNotIn("127.0.0.1", addresses)
 
     def test_non_timeout_failure_does_not_switch_address(self):
-        exc = ConnectionRefusedError("[Errno 111] Connection refused")
-        patch_env_flaky(self, self.RECORDS, allowed_route,
-                        fail_path="/robots.txt", exc=exc)
-        out = make_fetcher().fetch("https://site.example/page")
-        self.assertFalse(out.ok)
-        self.assertEqual(out.error["kind"], "connection-error")
-        self.assertEqual(len(FakeConnection.instances), 1)
-        self.assertIn("connection to site.example:443 (pinned 93.184.216.34)"
-                      " failed: ConnectionRefusedError", out.error["message"])
-
-    def test_tls_certificate_failure_is_connection_error_no_switch(self):
-        # Case (3): a TLS failure is not a timeout, so no fallback: the
-        # page connection is the only page connection, kind
-        # connection-error, the handshake named.
-        exc = ssl.SSLCertVerificationError(
+        # Case (3): a refused connection or a failed TLS handshake is not
+        # a timeout, so the address is never switched: one connection per
+        # request, kind connection-error, the failed phase named. On the
+        # robots hop the failure is host-level and names the check.
+        refused = ConnectionRefusedError("[Errno 111] Connection refused")
+        untrusted = ssl.SSLCertVerificationError(
             "certificate verify failed: unable to get local issuer "
             "certificate")
-        patch_env_flaky(self, self.RECORDS, allowed_route,
-                        fail_path="/page", exc=exc)
-        out = make_fetcher().fetch("https://site.example/page")
-        self.assertFalse(out.ok)
-        self.assertEqual(out.error["kind"], "connection-error")
-        self.assertEqual(
-            out.error["message"],
-            "TLS handshake with site.example:443 (pinned 93.184.216.34) "
-            "failed: SSLCertVerificationError: " + str(exc))
-        self.assertEqual(len(FakeConnection.instances), 2)
-        self.assertEqual(self._page_connections(), [PUBLIC_IP])
-
-    def test_tls_failure_on_robots_hop_names_the_check(self):
-        exc = ssl.SSLCertVerificationError("self-signed certificate")
-        patch_env_flaky(self, self.RECORDS, allowed_route,
-                        fail_path="/robots.txt", exc=exc)
-        out = make_fetcher().fetch("https://site.example/page")
-        self.assertFalse(out.ok)
-        self.assertEqual(out.error["kind"], "connection-error")
-        self.assertEqual(
-            out.error["message"],
-            "robots.txt check failed: https://site.example:443/robots.txt "
-            "could not be fetched (TLS handshake with site.example:443 "
-            "(pinned 93.184.216.34) failed: SSLCertVerificationError: "
-            + str(exc) + "); host-level failure, it applies to every URL "
-            "on https://site.example:443")
-        self.assertEqual(len(FakeConnection.instances), 1)
+        self_signed = ssl.SSLCertVerificationError("self-signed certificate")
+        for label, fail_path, exc, expected, instances, page in (
+                ("refused on the robots hop", "/robots.txt", refused,
+                 "robots.txt check failed: "
+                 "https://site.example:443/robots.txt could not be fetched "
+                 "(connection to site.example:443 (pinned 93.184.216.34) "
+                 "failed: ConnectionRefusedError: " + str(refused)
+                 + "); host-level failure, it applies to every URL "
+                 "on https://site.example:443",
+                 1, []),
+                ("TLS certificate failure on the page", "/page", untrusted,
+                 "TLS handshake with site.example:443 (pinned 93.184.216.34) "
+                 "failed: SSLCertVerificationError: " + str(untrusted),
+                 2, [PUBLIC_IP]),
+                ("TLS failure on the robots hop", "/robots.txt", self_signed,
+                 "robots.txt check failed: "
+                 "https://site.example:443/robots.txt could not be fetched "
+                 "(TLS handshake with site.example:443 (pinned 93.184.216.34) "
+                 "failed: SSLCertVerificationError: " + str(self_signed)
+                 + "); host-level failure, it applies to every URL "
+                 "on https://site.example:443",
+                 1, [])):
+            with self.subTest(label):
+                patch_env_flaky(self, self.RECORDS, allowed_route,
+                                fail_path=fail_path, exc=exc)
+                out = make_fetcher().fetch("https://site.example/page")
+                self.assertFalse(out.ok)
+                self.assertEqual(out.error["kind"], "connection-error")
+                self.assertEqual(out.error["message"], expected)
+                self.assertEqual(len(FakeConnection.instances), instances)
+                self.assertEqual(self._page_connections(), page)
 
     def test_header_timeout_never_switches_address(self):
         # Case (4): the request was sent, only the headers are late: the
@@ -524,20 +503,26 @@ class AddressFallbackTest(unittest.TestCase):
 
     def test_body_read_errors_carry_the_limit(self):
         # Once headers arrived the address is never switched and a read
-        # failure keeps the status and the partial body on the hop; all
-        # three body-read texts name the limit and an ssl.SSLError there
-        # is not called a handshake.
+        # failure keeps the status, the headers and the partial body on
+        # the hop; all three body-read texts name the limit and an
+        # ssl.SSLError there is not called a handshake.
         url = "https://site.example/page"
-        for exc, kind, prefix in (
-                (TimeoutError("read timed out"), "timeout", "TimeoutError"),
-                (OSError("reset"), "connection-error", "OSError"),
+        for exc, kind, prefix, partial in (
+                (TimeoutError("read timed out"), "timeout", "TimeoutError",
+                 b"partial"),
+                (OSError("reset"), "connection-error", "OSError",
+                 b"partial"),
                 (ssl.SSLError("unexpected eof"), "connection-error",
-                 "SSLError")):
-            with self.subTest(exc=type(exc).__name__):
+                 "SSLError", b"partial"),
+                (OSError("connection reset mid-body"), "connection-error",
+                 "OSError", b"partial-content")):
+            with self.subTest(exc=str(exc)):
                 patch_env(self, {"site.example": PUBLIC_IP},
                           lambda host, path: FakeResponse(
                               404) if path == "/robots.txt" else
-                          FakeResponse(200, body=b"partial", exc=exc))
+                          FakeResponse(200,
+                                       headers={"Content-Type": "text/html"},
+                                       body=partial, exc=exc))
                 out = make_fetcher(timeout_s=5.0).fetch(url)
                 self.assertFalse(out.ok)
                 self.assertEqual(out.error["kind"], kind)
@@ -546,7 +531,10 @@ class AddressFallbackTest(unittest.TestCase):
                     f"{prefix} during the body read of {url} (5s limit): "
                     f"{exc}")
                 self.assertEqual(out.status, 200)
-                self.assertEqual(out.hops[-1].body, b"partial")
+                self.assertEqual(out.hops[-1].body, partial)
+                self.assertEqual(out.hops[-1].status, 200)
+                self.assertEqual(out.hops[-1].headers.get("content-type"),
+                                 ["text/html"])
 
 
 class FaultKnobIsolationTest(unittest.TestCase):
@@ -574,14 +562,10 @@ class FaultKnobIsolationTest(unittest.TestCase):
         self.assertEqual(str(FlakyConnection.exc), "timed out")
         self.assertEqual(FakeConnection.instances, [])
 
-    def test_knobs_are_restored_after_the_test(self):
+    def test_knobs_restored_and_next_plain_fetch_unaffected(self):
         self._inject_every_knob()
         self.doCleanups()  # what unittest runs when the test ends
         self._assert_defaults()
-
-    def test_a_plain_fetch_after_a_faulty_one_is_unaffected(self):
-        self._inject_every_knob()
-        self.doCleanups()
         patch_env(self, {"site.example": PUBLIC_IP}, allowed_route)
         out = make_fetcher().fetch("https://site.example/page")
         self.assertTrue(out.ok, out.error)
@@ -643,7 +627,7 @@ class RobotsDecisionDetailTest(unittest.TestCase):
             "allows this URL")
         self.assertEqual(decision["query"], "")
 
-    def test_reject_truncated_flag_fails_a_cut_body(self):
+    def test_cut_body_is_an_error_only_with_reject_truncated(self):
         # Case (9): the flag turns a body cut at the byte cap into a
         # transport error; unset, the same body is a truncated success.
         big = b"x" * 5000
@@ -651,24 +635,25 @@ class RobotsDecisionDetailTest(unittest.TestCase):
         def route(host, path):
             return FakeResponse(404) if path == "/robots.txt" \
                 else FakeResponse(200, body=big)
-        patch_env(self, {"site.example": PUBLIC_IP}, route)
-        strict = make_fetcher(max_bytes=100, reject_truncated=True)
-        out = strict.fetch("https://site.example/big")
-        self.assertFalse(out.ok)
-        self.assertIs(out.body_truncated, True)
-        self.assertEqual(out.error["kind"], "response-too-large")
-        self.assertEqual(
-            out.error["message"],
-            "body exceeded the byte cap (100 bytes) and was cut; not "
-            "usable as a complete document")
-        self.assertEqual(out.status, 200)
-        self.assertEqual(outcome_for(out), TRANSPORT_ERROR)
-
-        lenient = make_fetcher(max_bytes=100)
-        out = lenient.fetch("https://site.example/big")
-        self.assertTrue(out.ok, out.error)
-        self.assertIs(out.body_truncated, True)
-        self.assertEqual(len(out.body), 100)
+        for label, reject_truncated, ok, error, outcome, content_bytes in (
+                ("flag set", True, False,
+                 {"kind": "response-too-large",
+                  "message": "body exceeded the byte cap (100 bytes) and was "
+                             "cut; not usable as a complete document"},
+                 TRANSPORT_ERROR, 0),
+                ("flag unset", False, True, None, OK, 100)):
+            with self.subTest(label):
+                patch_env(self, {"site.example": PUBLIC_IP}, route)
+                out = make_fetcher(max_bytes=100,
+                                   reject_truncated=reject_truncated).fetch(
+                                       "https://site.example/big")
+                self.assertEqual(out.ok, ok, out.error)
+                self.assertIs(out.body_truncated, True)
+                self.assertEqual(out.status, 200)
+                self.assertEqual(len(out.body), 100)
+                self.assertEqual(out.content_bytes, content_bytes)
+                self.assertEqual(out.error, error)
+                self.assertEqual(outcome_for(out), outcome)
 
 
 class CrawlDelayTest(unittest.TestCase):
@@ -695,24 +680,27 @@ class CrawlDelayTest(unittest.TestCase):
         pages = [t for path, t in seen if path != "/robots.txt"]
         return pages[1] - pages[0], fetcher
 
-    def test_crawl_delay_four_spaces_requests_four_seconds(self):
-        gap, fetcher = self._gap(b"User-agent: *\nAllow: /\nCrawl-delay: 4\n")
-        self.assertEqual(gap, 4.0)
-        self.assertEqual(fetcher._crawl_delay, {"site.example": 4.0})
-
-    def test_crawl_delay_is_capped_at_thirty_seconds(self):
-        gap, _ = self._gap(b"User-agent: *\nAllow: /\nCrawl-delay: 90\n")
-        self.assertEqual(gap, 30.0)
-
-    def test_policy_minimum_wins_over_a_smaller_crawl_delay(self):
-        gap, _ = self._gap(b"User-agent: *\nAllow: /\nCrawl-delay: 2\n",
-                           policy={"min_interval_s": 5})
-        self.assertEqual(gap, 5)
-
-    def test_absent_crawl_delay_changes_nothing(self):
-        gap, fetcher = self._gap(b"User-agent: *\nAllow: /\n")
-        self.assertEqual(gap, 0)
-        self.assertEqual(fetcher._crawl_delay, {})
+    def test_crawl_delay_decides_the_same_host_interval(self):
+        for label, robots_body, policy, expected_gap, stored in (
+                ("4 s", b"User-agent: *\nAllow: /\nCrawl-delay: 4\n",
+                 None, 4.0, {"site.example": 4.0}),
+                ("90 s is capped at 30 s",
+                 b"User-agent: *\nAllow: /\nCrawl-delay: 90\n",
+                 None, 30.0, {"site.example": 30.0}),
+                ("a huge value is capped to a float",
+                 b"User-agent: *\nCrawl-delay: 99999999999\n",
+                 None, 30.0, {"site.example": 30.0}),
+                ("the policy minimum beats a smaller delay",
+                 b"User-agent: *\nAllow: /\nCrawl-delay: 2\n",
+                 {"min_interval_s": 5}, 5, {"site.example": 2.0}),
+                ("no Crawl-delay", b"User-agent: *\nAllow: /\n",
+                 None, 0, {})):
+            with self.subTest(label):
+                gap, fetcher = self._gap(robots_body, policy)
+                self.assertEqual(gap, expected_gap)
+                self.assertEqual(fetcher._crawl_delay, stored)
+                for delay in fetcher._crawl_delay.values():
+                    self.assertIsInstance(delay, float)
 
     def test_crawl_delay_is_keyed_by_netloc_including_a_port(self):
         # The judged URL's netloc is the key _throttle looks up (the
@@ -746,12 +734,6 @@ class CrawlDelayTest(unittest.TestCase):
                 gap, fetcher = self._gap(body)
                 self.assertEqual(gap, 0)
                 self.assertEqual(fetcher._crawl_delay, {})
-
-    def test_huge_crawl_delay_is_capped_to_a_float(self):
-        _, fetcher = self._gap(
-            b"User-agent: *\nCrawl-delay: 99999999999\n")
-        self.assertEqual(fetcher._crawl_delay, {"site.example": 30.0})
-        self.assertIsInstance(fetcher._crawl_delay["site.example"], float)
 
     def test_exempt_host_gets_no_crawl_delay(self):
         # An exempt host fetches no robots.txt, so nothing sets a delay.
@@ -966,31 +948,24 @@ class RedirectTest(unittest.TestCase):
         self.assertEqual(out.final_url, "https://site.example/new")
         self.assertEqual(out.redirect_chain[0]["status"], 301)
 
-    def test_redirect_to_private_blocked(self):
-        route_map = {
-            "/robots.txt": FakeResponse(404),
-            "/start": FakeResponse(302,
-                                   headers={"Location": "http://10.0.0.9/x"}),
-        }
-        patch_env(self, {"site.example": PUBLIC_IP},
-                  lambda host, path: route_map.get(
-                      path, FakeResponse(200, body=b"page")))
-        out = make_fetcher().fetch("https://site.example/start")
-        self.assertFalse(out.ok)
-        self.assertEqual(out.error["kind"], "unsafe-destination")
-        self.assertTrue(out.error["message"], "rejection must carry a reason")
-
-    def test_redirect_to_bad_scheme_blocked(self):
-        route_map = {
-            "/robots.txt": FakeResponse(404),
-            "/start": FakeResponse(301, headers={"Location": "gopher://x/1"}),
-        }
-        patch_env(self, {"site.example": PUBLIC_IP},
-                  lambda host, path: route_map.get(
-                      path, FakeResponse(200, body=b"page")))
-        out = make_fetcher().fetch("https://site.example/start")
-        self.assertFalse(out.ok)
-        self.assertEqual(out.error["kind"], "unsafe-destination")
+    def test_redirect_to_unsafe_destination_blocked(self):
+        for label, status, location in (
+                ("private address", 302, "http://10.0.0.9/x"),
+                ("non-web scheme", 301, "gopher://x/1")):
+            with self.subTest(label):
+                route_map = {
+                    "/robots.txt": FakeResponse(404),
+                    "/start": FakeResponse(status,
+                                           headers={"Location": location}),
+                }
+                patch_env(self, {"site.example": PUBLIC_IP},
+                          lambda host, path: route_map.get(
+                              path, FakeResponse(200, body=b"page")))
+                out = make_fetcher().fetch("https://site.example/start")
+                self.assertFalse(out.ok)
+                self.assertEqual(out.error["kind"], "unsafe-destination")
+                self.assertTrue(out.error["message"],
+                                "rejection must carry a reason")
 
     def test_redirect_cap(self):
         def always_redirect(host, path):
@@ -1063,18 +1038,6 @@ class RedirectTest(unittest.TestCase):
 
 
 class LimitsAndRetentionTest(unittest.TestCase):
-    def test_body_limit_enforced(self):
-        big = b"x" * 5000
-        patch_env(self, {"site.example": PUBLIC_IP},
-                  lambda host, path: FakeResponse(
-                      404) if path == "/robots.txt"
-                  else FakeResponse(200, body=big))
-        out = make_fetcher(max_bytes=100).fetch("https://site.example/big")
-        self.assertTrue(out.ok)
-        self.assertTrue(out.body_truncated)
-        self.assertEqual(out.content_bytes, 100)
-        self.assertEqual(len(out.body), 100)
-
     def test_request_budget_exhausted_abstains(self):
         patch_env(self, {"site.example": PUBLIC_IP},
                   lambda host, path: FakeResponse(
@@ -1107,24 +1070,6 @@ class LimitsAndRetentionTest(unittest.TestCase):
         out = make_fetcher().fetch("https://site.example/")
         self.assertFalse(out.ok)
         self.assertEqual(out.error["kind"], "http-5xx")
-
-    def test_mid_body_failure_retains_partial_response(self):
-        page = FakeResponse(
-            200, headers={"Content-Type": "text/html"},
-            body=b"partial-content", exc=OSError("connection reset mid-body"))
-        route_map = {
-            "/robots.txt": FakeResponse(404),
-            "/page": page,
-        }
-        patch_env(self, {"site.example": PUBLIC_IP},
-                  lambda host, path: route_map[path])
-        out = make_fetcher().fetch("https://site.example/page")
-        self.assertFalse(out.ok)
-        self.assertEqual(out.error["kind"], "connection-error")
-        hop = out.hops[-1]
-        self.assertEqual(hop.status, 200)
-        self.assertEqual(hop.body, b"partial-content")
-        self.assertEqual(hop.headers.get("content-type"), ["text/html"])
 
 
 # ------------------------------------------------------------- outcomes
@@ -1225,27 +1170,26 @@ class ProvenanceCaptureTest(unittest.TestCase):
             ["https://up.example.org/downloads.html",
              "https://mirror.example.org/librcd"])
 
-    def test_relative_anchor_resolved_against_base(self):
-        rich = extract_text(
-            b"<html><body><a href='../deep/x.html'>x</a></body></html>",
-            "text/html", "https://a.example/p/q/")
-        self.assertEqual(rich.anchors[0]["url"],
-                         "https://a.example/p/deep/x.html")
-
-    def test_credential_and_nonweb_anchors_dropped(self):
-        rich = extract_text(
-            b"<html><body><a href='http://u:p@evil.example/'>e</a>"
-            b"<a href='ftp://files.example/x'>f</a></body></html>",
-            "text/html", "https://a.example/")
-        self.assertEqual(rich.links, [])
-        self.assertEqual([a["url"] for a in rich.anchors if a["url"]], [])
-
-    def test_base_url_optional_only_absolute_anchors_survive(self):
-        rich = extract_text(
-            b"<html><body><a href='/rel'>r</a>"
-            b"<a href='https://abs.example/x'>a</a></body></html>",
-            "text/html")
-        self.assertEqual(rich.links, ["https://abs.example/x"])
+    def test_anchor_hrefs_resolved_or_dropped(self):
+        for label, body, base_url, first_url, urls in (
+                ("relative href resolved against the base URL",
+                 b"<html><body><a href='../deep/x.html'>x</a></body></html>",
+                 "https://a.example/p/q/", "https://a.example/p/deep/x.html",
+                 ["https://a.example/p/deep/x.html"]),
+                ("no base URL: only an absolute href survives",
+                 b"<html><body><a href='/rel'>r</a>"
+                 b"<a href='https://abs.example/x'>a</a></body></html>",
+                 None, None, ["https://abs.example/x"]),
+                ("credentials and a non-web scheme are dropped",
+                 b"<html><body><a href='http://u:p@evil.example/'>e</a>"
+                 b"<a href='ftp://files.example/x'>f</a></body></html>",
+                 "https://a.example/", None, [])):
+            with self.subTest(label):
+                rich = extract_text(body, "text/html", base_url)
+                self.assertEqual(rich.anchors[0]["url"], first_url)
+                self.assertEqual([a["url"] for a in rich.anchors if a["url"]],
+                                 urls)
+                self.assertEqual(rich.links, urls)
 
     def test_anchor_cap_disclosed_through_anchors_total(self):
         # 70 anchors: the provenance list stays capped at 60 while
@@ -1306,8 +1250,7 @@ class ExtractorLabelingTest(unittest.TestCase):
             rich = extract_text(
                 b"<html><body><p>Hello upstream</p></body></html>",
                 "text/html")
-        self.assertIn(rich.extractor,
-                      ("fallback-stdlib", "fallback-empty-stdlib"))
+        self.assertEqual(rich.extractor, "fallback-stdlib")
         self.assertIn("Hello upstream", rich.text)
 
     def test_import_time_probe_without_trafilatura(self):
@@ -1333,19 +1276,18 @@ class ExtractorLabelingTest(unittest.TestCase):
 
 
 class PassthroughTest(unittest.TestCase):
-    def test_json_untouched(self):
-        payload = b'{"results": [{"n": 1.5, "s": "caf\\u00e9"}]}'
-        rich = extract_text(payload, "application/json", "https://a.example/x")
-        self.assertEqual(rich.kind, "json")
-        self.assertEqual(rich.text, payload.decode())
-        self.assertEqual(rich.extractor, "passthrough")
-
-    def test_plain_text_untouched(self):
-        payload = b"plain text line\nsecond line\n"
-        rich = extract_text(payload, "text/plain; charset=utf-8",
-                            "https://a.example/x")
-        self.assertEqual(rich.kind, "text")
-        self.assertEqual(rich.text, payload.decode())
+    def test_json_and_plain_text_untouched(self):
+        for label, payload, content_type, kind in (
+                ("json", b'{"results": [{"n": 1.5, "s": "caf\\u00e9"}]}',
+                 "application/json", "json"),
+                ("plain text", b"plain text line\nsecond line\n",
+                 "text/plain; charset=utf-8", "text")):
+            with self.subTest(label):
+                rich = extract_text(payload, content_type,
+                                    "https://a.example/x")
+                self.assertEqual(rich.kind, kind)
+                self.assertEqual(rich.text, payload.decode())
+                self.assertEqual(rich.extractor, "passthrough")
 
     def test_empty_body(self):
         rich = extract_text(b"", None, "https://a.example/")

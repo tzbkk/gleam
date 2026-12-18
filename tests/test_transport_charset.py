@@ -62,14 +62,17 @@ class ResolveCharsetUnitTest(unittest.TestCase):
         self.assertIsNotNone(resolved)
         self.assertEqual(ISO2_WORD.decode(resolved), "Stańczyk")
 
-    def test_header_charset_only_when_codec_known(self):
-        self.assertIsNone(extract_mod._resolve_charset(
-            b"<html><body></body></html>",
-            "text/html; charset=no-such-codec"))
-
-    def test_comment_swallows_meta_even_unterminated(self):
-        self.assertIsNone(extract_mod._resolve_charset(
-            b'<!-- <meta charset="iso-8859-2">', None))
+    def test_resolve_charset_unit_cases(self):
+        cases = (
+            (b"<html><body></body></html>",
+             "text/html; charset=no-such-codec"),
+            (b'<!-- <meta charset="iso-8859-2">', None),
+        )
+        for value, arg1 in cases:
+            with self.subTest(value=value, arg1=arg1):
+                self.assertIsNone(extract_mod._resolve_charset(
+                    value,
+                    arg1))
 
     def test_scan_capped_at_1024_bytes(self):
         self.assertIsNone(extract_mod._resolve_charset(
@@ -145,18 +148,14 @@ class PrecedenceTest(unittest.TestCase):
             "text/html; charset=x-not-a-codec", "https://a.example/")
         self.assertEqual(text, "Stańczyk")
 
-    def test_bom_beats_header(self):
-        page = UTF8_BOM + UTF8_WORD
-        text, _, _ = extract_page(page, "text/html; charset=iso-8859-2",
-                                  "https://a.example/")
-        self.assertEqual(text, "Stańczyk")
-        self.assertNotIn("\ufeff", text)
-
-    def test_utf8_bom_stripped(self):
-        text, _, _ = extract_page(UTF8_BOM + UTF8_WORD, "text/html",
-                                  "https://a.example/")
-        self.assertEqual(text, "Stańczyk")
-        self.assertNotIn("\ufeff", text)
+    def test_utf8_bom_selects_codec_with_or_without_header(self):
+        for content_type in ("text/html; charset=iso-8859-2",
+                             "text/html"):
+            with self.subTest(content_type=content_type):
+                text, _, _ = extract_page(UTF8_BOM + UTF8_WORD,
+                                          content_type, "https://a.example/")
+                self.assertEqual(text, "Stańczyk")
+                self.assertNotIn("\ufeff", text)
 
     def test_utf16le_bom_page_decoded(self):
         page = UTF16LE_BOM + "Stańczyk".encode("utf-16-le")
@@ -168,11 +167,21 @@ class PrecedenceTest(unittest.TestCase):
 # ----------------------------------------------- in-document scan scope
 
 class InDocumentScanTest(unittest.TestCase):
-    def test_commented_out_meta_ignored(self):
-        page = (b"<html><head><!-- <meta charset='iso-8859-2'> --></head>"
-                b"<body><p>" + UTF8_WORD + b"</p></body></html>")
-        text, _, _ = extract_page(page, "text/html", "https://a.example/")
-        self.assertEqual(text, "Stańczyk")
+    def test_ignored_declarations_keep_utf8_path(self):
+        pages = (
+            ("commented-out meta",
+             b"<html><head><!-- <meta charset='iso-8859-2'> --></head>"
+             b"<body><p>" + UTF8_WORD + b"</p></body></html>"),
+            ("xml declaration outside the document start",
+             b"<html><?xml version=\"1.0\" encoding=\"iso-8859-2\"?>"
+             b"<head></head><body><p>" + UTF8_WORD
+             + b"</p></body></html>"),
+        )
+        for declaration, page in pages:
+            with self.subTest(declaration=declaration):
+                text, _, _ = extract_page(page, "text/html",
+                                          "https://a.example/")
+                self.assertEqual(text, "Stańczyk")
 
     def test_meta_after_1024_bytes_ignored(self):
         page = (b"<html><body><p>" + UTF8_WORD + b"</p>" + b"x" * 1100
@@ -184,13 +193,6 @@ class InDocumentScanTest(unittest.TestCase):
     def test_xml_declaration_at_start_honoured(self):
         page = (b'<?xml version="1.0" encoding="iso-8859-2"?>'
                 b"<html><body><p>" + ISO2_WORD + b"</p></body></html>")
-        text, _, _ = extract_page(page, "text/html", "https://a.example/")
-        self.assertEqual(text, "Stańczyk")
-
-    def test_xml_declaration_elsewhere_ignored(self):
-        page = (b"<html><?xml version=\"1.0\" encoding=\"iso-8859-2\"?>"
-                b"<head></head><body><p>" + UTF8_WORD
-                + b"</p></body></html>")
         text, _, _ = extract_page(page, "text/html", "https://a.example/")
         self.assertEqual(text, "Stańczyk")
 
