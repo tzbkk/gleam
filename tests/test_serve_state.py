@@ -483,11 +483,16 @@ class VariablesTest(StateHarness):
                     "deleting the file resets scheduler history")
                 self.assertEqual(caught.exception.exit_code, 2)
 
-    def test_orphan_with_broken_variables_is_ignored(self):
-        self.write_state({"version": 2, "tasks": {
-            "ghost": {"variables": "nope", "cycles": []}}})
-        state = self.loaded(("daily",))
-        self.assertEqual(state.snapshot()["tasks"], {})
+    def test_an_orphan_with_a_broken_value_is_ignored(self):
+        """A task outside the task list is dropped before any of its
+        values is checked, ``variables`` or a leaf."""
+        for broken, entry in (
+                ("variables", {"variables": "nope", "cycles": []}),
+                ("leaf", {"last_completion": "yesterday", "cycles": [7]})):
+            with self.subTest(broken=broken):
+                self.write_state({"version": 2, "tasks": {"ghost": entry}})
+                state = self.loaded(("daily",))
+                self.assertEqual(state.snapshot()["tasks"], {})
 
 
 class AtomicWriteTest(StateHarness):
@@ -536,11 +541,25 @@ class CycleCapTest(StateHarness):
 
 
 class RefuseStartTest(StateHarness):
-    def test_corrupt_json_refused_with_reset_hint(self):
-        self.write_state("{corrupt")
-        with self.assertRaisesRegex(
-                UsageError, "state\\.json: .*deleting the file resets"):
-            self.loaded()
+    def test_an_unparseable_file_is_refused_with_the_reset_hint(self):
+        """Corrupt text and a file nested too deep for the writer's
+        copy are both refused as invalid JSON, never fatal."""
+        depth = 2000
+        nested = '{"a": ' * depth + "1" + "}" * depth
+        for kind, text, names in (
+                ("corrupt", "{corrupt", ("daily", "hourly")),
+                ("over-deep",
+                 '{"version": 2, "tasks": {"daily": {"variables": '
+                 + nested + ', "cycles": []}}}', ("daily",))):
+            with self.subTest(file=kind):
+                self.write_state(text)
+                with self.assertRaisesRegex(
+                        UsageError,
+                        "state\\.json: .*deleting the file resets") as caught:
+                    self.loaded(names)
+                message = str(caught.exception)
+                self.assertIn("not valid JSON", message)
+                self.assertTrue(message.endswith(RESET_HINT), message)
 
     def test_non_finite_number_tokens_are_not_valid_json(self):
         for token, shown in (("NaN", "nan"), ("Infinity", "inf"),
@@ -571,51 +590,35 @@ class RefuseStartTest(StateHarness):
                     self.loaded(("daily",))
                 self.assertEqual(os.listdir(self.store), [STATE_FILENAME])
 
-    def test_an_over_deep_file_is_refused_not_fatal(self):
-        depth = 2000
-        nested = '{"a": ' * depth + "1" + "}" * depth
-        self.write_state(
-            '{"version": 2, "tasks": {"daily": {"variables": '
-            + nested + ', "cycles": []}}}')
-        with self.assertRaises(UsageError) as caught:
-            self.loaded(("daily",))
-        message = str(caught.exception)
-        self.assertIn("not valid JSON", message)
-        self.assertTrue(message.endswith(RESET_HINT), message)
-
     def test_wrong_version_refused_with_the_expected_version(self):
-        self.write_state({"version": 1, "tasks": {}})
-        with self.assertRaises(UsageError) as caught:
-            self.loaded()
-        self.assertEqual(
-            str(caught.exception),
-            "state.json: unsupported version 1 (expected 2); "
-            "deleting the file resets scheduler history")
+        """An older or a newer file is refused the same way."""
+        for version in (1, 3):
+            with self.subTest(version=version):
+                self.write_state({"version": version, "tasks": {}})
+                with self.assertRaisesRegex(
+                        UsageError,
+                        rf"unsupported version {version} \(expected 2\); "
+                        "deleting the file") as caught:
+                    self.loaded()
+                self.assertEqual(
+                    str(caught.exception),
+                    f"state.json: unsupported version {version} (expected 2); "
+                    "deleting the file resets scheduler history")
 
-    def test_newer_version_refused_the_same_way(self):
-        self.write_state({"version": 3, "tasks": {}})
-        with self.assertRaisesRegex(
-                UsageError,
-                r"unsupported version 3 \(expected 2\); deleting the file"):
-            self.loaded()
-
-    def test_top_level_must_be_object(self):
-        self.write_state([])
-        with self.assertRaisesRegex(UsageError, "state\\.json: "):
-            self.loaded()
-
-    def test_tasks_must_be_object(self):
-        self.write_state({"version": 2, "tasks": []})
-        with self.assertRaisesRegex(UsageError, "state\\.json: "):
-            self.loaded()
-
-    def test_task_entry_with_non_list_cycles_refused(self):
-        self.write_state({"version": 2, "tasks": {
-            "daily": {"last_completion": None, "last_status": None,
-                      "consecutive_failures": 0, "variables": {},
-                      "cycles": "nope"}}})
-        with self.assertRaisesRegex(UsageError, "state\\.json: "):
-            self.loaded()
+    def test_a_broken_envelope_is_refused(self):
+        """The top level, ``tasks`` and a task's ``cycles`` must be the
+        object, the object and the list they are."""
+        for part, payload in (
+                ("top level", []),
+                ("tasks", {"version": 2, "tasks": []}),
+                ("cycles", {"version": 2, "tasks": {
+                    "daily": {"last_completion": None, "last_status": None,
+                              "consecutive_failures": 0, "variables": {},
+                              "cycles": "nope"}}})):
+            with self.subTest(part=part):
+                self.write_state(payload)
+                with self.assertRaisesRegex(UsageError, "state\\.json: "):
+                    self.loaded()
 
 
 def field_name(path: tuple) -> str:
@@ -816,12 +819,6 @@ class LeafValidationTest(StateHarness):
                           task.consecutive_failures, task.variables),
                          ("2026-11-20T11:01:00Z", "completed", 0,
                           {"seen": ["wizznic"]}))
-
-    def test_orphan_with_a_broken_leaf_is_ignored(self):
-        self.write_state({"version": 2, "tasks": {
-            "ghost": {"last_completion": "yesterday", "cycles": [7]}}})
-        state = self.loaded(("daily",))
-        self.assertEqual(state.snapshot()["tasks"], {})
 
 
 class OrphanTest(StateHarness):

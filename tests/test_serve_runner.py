@@ -106,34 +106,23 @@ class BindFailureTests(unittest.TestCase):
 
 
 class ChildTrackerTests(unittest.TestCase):
-    def test_kill_with_no_active_child_is_noop(self):
-        killed: list[int] = []
-        tracker = ChildTracker(kill_group=killed.append)
-        tracker.kill()
-        self.assertEqual(killed, [])
-
-    def test_note_then_kill_signals_active_group(self):
-        killed: list[int] = []
-        tracker = ChildTracker(kill_group=killed.append)
-        tracker.note(4242)
-        tracker.kill()
-        self.assertEqual(killed, [4242])
-
-    def test_clear_disarms_subsequent_kill(self):
-        killed: list[int] = []
-        tracker = ChildTracker(kill_group=killed.append)
-        tracker.note(4242)
-        tracker.clear()
-        tracker.kill()
-        self.assertEqual(killed, [])
-
-    def test_note_overwrites_previous_pid(self):
-        killed: list[int] = []
-        tracker = ChildTracker(kill_group=killed.append)
-        tracker.note(1001)
-        tracker.note(2002)
-        tracker.kill()
-        self.assertEqual(killed, [2002])
+    def test_kill_signals_the_last_group_noted_and_nothing_else(self):
+        """``kill`` signals the group noted last, and nothing when
+        none was noted or the note was cleared."""
+        for case, pids, clear, expected in (
+                ("no note", (), False, []),
+                ("a note", (4242,), False, [4242]),
+                ("overwritten", (1001, 2002), False, [2002]),
+                ("cleared", (4242,), True, [])):
+            with self.subTest(case=case):
+                killed: list[int] = []
+                tracker = ChildTracker(kill_group=killed.append)
+                for pid in pids:
+                    tracker.note(pid)
+                if clear:
+                    tracker.clear()
+                tracker.kill()
+                self.assertEqual(killed, expected)
 
 
 class CountersTests(unittest.TestCase):
