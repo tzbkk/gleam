@@ -239,21 +239,19 @@ class RouterTests(unittest.TestCase):
                     else:
                         mock.assert_not_called()
 
-    def test_empty_argv_routes_to_help(self):
-        mocks = self.patch_all_mains()
-        self.assertEqual(dispatch([]), 7)
-        mocks["help"].assert_called_once_with([])
-        for name, mock in mocks.items():
-            if name != "help":
-                mock.assert_not_called()
-
-    def test_unknown_token_routes_to_help_diagnostic(self):
-        mocks = self.patch_all_mains()
-        self.assertEqual(dispatch(["nosuch"]), 7)
-        mocks["help"].assert_called_once_with(["nosuch"])
-        for name, mock in mocks.items():
-            if name != "help":
-                mock.assert_not_called()
+    def test_router_cases(self):
+        cases = (
+            ([], []),
+            (["nosuch"], ["nosuch"]),
+        )
+        for value, value_2 in cases:
+            with self.subTest(value=value, value_2=value_2):
+                mocks = self.patch_all_mains()
+                self.assertEqual(dispatch(value), 7)
+                mocks["help"].assert_called_once_with(value_2)
+                for name, mock in mocks.items():
+                    if name != "help":
+                        mock.assert_not_called()
 
     def test_router_banned_flag_forms_route_to_exit2(self):
         for argv in (["-h"], ["--help"], ["--version"]):

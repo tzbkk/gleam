@@ -377,11 +377,10 @@ class UsageRowTests(unittest.TestCase):
             self.assertIn(needle, err)
         return err
 
-    def test_bad_port_zero(self):
-        self.assert_usage_2(["--port", "0"], "port")
-
-    def test_bad_port_above_range(self):
-        self.assert_usage_2(["--port", "70000"], "port")
+    def test_bad_port_values_are_usage_errors(self):
+        for port in ("0", "70000"):
+            with self.subTest(port=port):
+                self.assert_usage_2(["--port", port], "port")
 
     def test_verbose_and_json_are_mutually_exclusive(self):
         store = make_store()
@@ -394,49 +393,34 @@ class UsageRowTests(unittest.TestCase):
         self.assertEqual(
             err.strip(), "serve: at least one --task FILE is required")
 
-    def test_missing_task_file(self):
-        store = make_store()
-        missing = os.path.join(store, "nope.yml")
-        self.assert_usage_2(
-            ["--store", store, "--task", missing],
-            f"{missing}: not a task file: expected an existing "
-            ".yml or .yaml file")
-
-    def test_malformed_task_file(self):
-        store = make_store()
-        task = make_tasks({"broken.yml": "run: [unclosed\n"})[0]
-        self.assert_usage_2(
-            ["--store", store, "--task", task],
-            f"{task}:2:1: not valid YAML: expected ',' or ']'")
-
-    def test_task_every_below_the_floor(self):
-        store = make_store()
-        task = make_tasks({"short.yml": "every: 30s\nrun:\n  - check: {}\n"})[0]
-        self.assert_usage_2(
-            ["--store", store, "--task", task],
-            f"{task}: every: expected a number followed by one of s, m, "
-            "h, d, w (at least 60s), got '30s'")
-
-    def test_serve_owned_parameter_is_refused_at_load(self):
-        store = make_store()
-        task = make_tasks({"daily.yml": {
-            "every": "1h",
-            "run": [{"investigate": {
-                "package": "ncdu", "model": "m",
-                "model_base": "http://x/v1", "model_api_key": "k"}}],
-        }})[0]
-        self.assert_usage_2(
-            ["--store", store, "--task", task],
-            f"{task}: run[1]: parameter 'model_api_key' is serve-owned "
-            "and may not be set in a task file")
-
-    def test_snippet_syntax_error_names_file_and_line(self):
-        store = make_store()
-        task = make_tasks({"broken.yml": "every: 1h\npre-run: \"x = (\"\n"
-                                          "run:\n  - check: {}\n"})[0]
-        self.assert_usage_2(
-            ["--store", store, "--task", task],
-            f"{task}: pre-run: line 1, column 6: syntax error")
+    def test_invalid_task_files_are_usage_errors(self):
+        rows = [
+            ("nope.yml", None,
+             ": not a task file: expected an existing .yml or .yaml file"),
+            ("broken.yml", "run: [unclosed\n",
+             ":2:1: not valid YAML: expected ',' or ']'"),
+            ("short.yml", "every: 30s\nrun:\n  - check: {}\n",
+             ": every: expected a number followed by one of s, m, h, d, w "
+             "(at least 60s), got '30s'"),
+            ("daily.yml", {
+                "every": "1h",
+                "run": [{"investigate": {
+                    "package": "ncdu", "model": "m",
+                    "model_base": "http://x/v1", "model_api_key": "k"}}],
+            },
+             ": run[1]: parameter 'model_api_key' is serve-owned "
+             "and may not be set in a task file"),
+            ("broken.yml", "every: 1h\npre-run: \"x = (\"\n"
+                           "run:\n  - check: {}\n",
+             ": pre-run: line 1, column 6: syntax error"),
+        ]
+        for filename, document, suffix in rows:
+            with self.subTest(task=filename):
+                store = make_store()
+                task = (os.path.join(store, filename) if document is None
+                        else make_tasks({filename: document})[0])
+                self.assert_usage_2(["--store", store, "--task", task],
+                                    f"{task}{suffix}")
 
     def test_bad_kill_after(self):
         store = make_store()
@@ -694,11 +678,14 @@ class ProcScanTests(unittest.TestCase):
                              [(4242, "0.0.0.0", 8090,
                                os.path.join(project, "runs"))])
 
-    def test_status_without_store_needs_a_process_table(self):
-        with patch("gleam.entries.serve._PROC", "/nonexistent-proc"):
-            code, out, err = run_main(main, ["--status"])
-        self.assertEqual((out, code), ("", 2))
-        self.assertIn("pass --store", err)
+    def test_actions_without_store_need_a_process_table(self):
+        for action in ("--status", "--stop"):
+            with self.subTest(action=action):
+                with patch("gleam.entries.serve._PROC",
+                           "/nonexistent-proc"):
+                    code, out, err = run_main(main, [action])
+                self.assertEqual((out, code), ("", 2))
+                self.assertIn("pass --store", err)
 
     def test_stop_without_store_nothing_running_exit0(self):
         with self.fake_proc({}) as root, patch(
@@ -734,12 +721,6 @@ class ProcScanTests(unittest.TestCase):
                       err)
         self.assertIn("running pid 4243 on 127.0.0.1:1235 (store: /srv/b)",
                       err)
-
-    def test_stop_without_store_needs_a_process_table(self):
-        with patch("gleam.entries.serve._PROC", "/nonexistent-proc"):
-            code, out, err = run_main(main, ["--stop"])
-        self.assertEqual((out, code), ("", 2))
-        self.assertIn("pass --store", err)
 
 
 # ---------------------------------------------------------------------------

@@ -57,27 +57,27 @@ def _ok_result() -> Result:
 class EmitResultTests(unittest.TestCase):
     """The render/exit contract of the shared shell."""
 
-    def test_human_render_without_json_flag(self):
-        human = Mock(return_value="human view")
-        json_render = Mock(return_value="json view")
-        code, out, err = run_main(
-            lambda argv: emit_result("test", _ok_result(), argv,
-                                     human, json_render),
-            [])
-        self.assertEqual((code, out, err), (0, "human view\n", ""))
-        human.assert_called_once_with(_ok_result())
-        json_render.assert_not_called()
-
-    def test_json_flag_switches_to_the_machine_envelope(self):
-        human = Mock(return_value="human view")
-        json_render = Mock(return_value="json view")
-        code, out, err = run_main(
-            lambda argv: emit_result("test", _ok_result(), argv,
-                                     human, json_render),
-            ["--json"])
-        self.assertEqual((code, out, err), (0, "json view\n", ""))
-        json_render.assert_called_once_with(_ok_result())
-        human.assert_not_called()
+    def test_json_flag_selects_the_renderer(self):
+        rows = [
+            ([], "human view", "human"),
+            (["--json"], "json view", "json"),
+        ]
+        for argv, expected, called in rows:
+            with self.subTest(argv=argv):
+                human = Mock(return_value="human view")
+                json_render = Mock(return_value="json view")
+                code, out, err = run_main(
+                    lambda argv: emit_result("test", _ok_result(), argv,
+                                             human, json_render),
+                    argv)
+                self.assertEqual((code, out, err),
+                                 (0, expected + "\n", ""))
+                if called == "human":
+                    human.assert_called_once_with(_ok_result())
+                    json_render.assert_not_called()
+                else:
+                    json_render.assert_called_once_with(_ok_result())
+                    human.assert_not_called()
 
     def test_verbose_dumps_structured_items_before_rendering(self):
         result = Result(
@@ -114,8 +114,15 @@ class EmitResultTests(unittest.TestCase):
 
     def test_verbose_plus_json_skips_the_dump(self):
         # Belt-and-suspenders: run() already rejects both flags; the
-        # shell never dumps on a --json run.
-        result = _ok_result()
+        # shell never dumps on a --json run. The Result carries one
+        # error, so a dump would show on stderr.
+        result = Result(
+            status="failed",
+            kind="shell-test",
+            data={},
+            errors=[DiagnosticItem(code="boom", message="boom",
+                                   where="gleam.core.test")],
+        )
         with patch("gleam.core.verbose.time.gmtime",
                    return_value=FIXED_TIME):
             code, out, err = run_main(
@@ -123,7 +130,7 @@ class EmitResultTests(unittest.TestCase):
                                          lambda r: "human view",
                                          lambda r: "json view"),
                 ["--verbose", "--json"])
-        self.assertEqual((code, out, err), (0, "json view\n", ""))
+        self.assertEqual((code, out, err), (1, "json view\n", ""))
 
     def test_exit_code_mapping(self):
         for status, expected in (("ok", 0), ("partial", 1),
