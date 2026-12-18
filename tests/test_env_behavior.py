@@ -63,21 +63,21 @@ class EnvFileSandbox(unittest.TestCase):
 class PrecedenceTest(EnvFileSandbox):
     """Explicit args > CLI > ``.env`` > defaults."""
 
-    def test_cli_beats_env(self):
-        env_path = self.write_env("GLEAM_UDD_DSN=postgresql://env-host/udd\n")
-        config = bind("udd", argv=["--dsn", "postgresql://cli-host/udd"],
-                      env_file=env_path)
-        self.assertEqual(config.dsn, "postgresql://cli-host/udd")
-
-    def test_env_beats_default_when_no_cli(self):
-        env_path = self.write_env("GLEAM_UDD_DSN=postgresql://env-host/udd\n")
-        config = bind("udd", argv=[], env_file=env_path)
-        self.assertEqual(config.dsn, "postgresql://env-host/udd")
-
-    def test_default_applies_when_nothing_explicit(self):
-        env_path = self.write_env("GLEAM_MODEL_TEMPERATURE=0.5\n")
-        config = bind("udd", argv=[], env_file=env_path)
-        self.assertEqual(config.dsn, DEFAULT_DSN)
+    def test_precedence_cases(self):
+        cases = (
+            ("GLEAM_UDD_DSN=postgresql://env-host/udd\n",
+             ["--dsn", "postgresql://cli-host/udd"],
+             "postgresql://cli-host/udd"),
+            ("GLEAM_UDD_DSN=postgresql://env-host/udd\n", [],
+             "postgresql://env-host/udd"),
+            ("GLEAM_MODEL_TEMPERATURE=0.5\n", [], DEFAULT_DSN),
+        )
+        for value, argv, expected in cases:
+            with self.subTest(value=value, argv=argv, expected=expected):
+                env_path = self.write_env(value)
+                config = bind("udd", argv=argv,
+                              env_file=env_path)
+                self.assertEqual(config.dsn, expected)
 
     def test_default_dsn_carries_the_mirrors_published_account(self):
         # A DSN without a user makes the driver connect as the OS login,
@@ -148,31 +148,22 @@ class PrecedenceTest(EnvFileSandbox):
 class EnvSyntaxMatrixTest(EnvFileSandbox):
     """Syntax rules and empty-value semantics."""
 
-    def test_duplicate_key_is_an_error_even_with_equal_values(self):
-        env_path = self.write_env(
-            "GLEAM_MODEL=a\nGLEAM_MODEL=a\n")
-        with self.assertRaises(EnvSyntaxError):
-            parse_env_file(env_path)
-
-    def test_unknown_gleam_key_is_an_error(self):
-        env_path = self.write_env("GLEAM_NOT_A_REAL_KEY=1\n")
-        with self.assertRaises(EnvSyntaxError):
-            parse_env_file(env_path)
-
-    def test_request_budget_key_is_unknown(self):
-        # ``GLEAM_MAX_REQUESTS`` is not in the closed key table; it
-        # must error, not silently apply.
-        env_path = self.write_env("GLEAM_MAX_REQUESTS=9\n")
-        with self.assertRaises(EnvSyntaxError):
-            parse_env_file(env_path)
-
-    def test_retired_udd_output_bytes_key_is_unknown(self):
-        # ``GLEAM_UDD_MAX_OUTPUT_BYTES`` left the closed table with
-        # the psql subprocess; an operator ``.env`` still carrying it
-        # must error, not silently apply.
-        env_path = self.write_env("GLEAM_UDD_MAX_OUTPUT_BYTES=1024\n")
-        with self.assertRaises(EnvSyntaxError):
-            parse_env_file(env_path)
+    def test_env_syntax_matrix_cases(self):
+        cases = (
+            "GLEAM_MODEL=a\nGLEAM_MODEL=a\n",
+            "GLEAM_NOT_A_REAL_KEY=1\n",
+            "GLEAM_MAX_REQUESTS=9\n",
+            "GLEAM_UDD_MAX_OUTPUT_BYTES=1024\n",
+            b"\xef\xbb\xbfGLEAM_UDD_DSN=x\n",
+            "GLEAM_UDD_DSN oops\n",
+            "export GLEAM_MODEL=a\n",
+        )
+        for value in cases:
+            with self.subTest(value=value):
+                env_path = self.write_env(
+                    value)
+                with self.assertRaises(EnvSyntaxError):
+                    parse_env_file(env_path)
 
     def test_non_gleam_keys_are_ignored(self):
         env_path = self.write_env(
@@ -181,9 +172,15 @@ class EnvSyntaxMatrixTest(EnvFileSandbox):
         values = parse_env_file(env_path)
         self.assertEqual(values, {"GLEAM_UDD_DSN": "postgresql://env-host/udd"})
 
-    def test_non_gleam_duplicates_are_ignored(self):
-        env_path = self.write_env("FOO=1\nFOO=2\n")
-        self.assertEqual(parse_env_file(env_path), {})
+    def test_env_syntax_matrix_cases_2(self):
+        cases = (
+            ("FOO=1\nFOO=2\n", {}),
+            ("  GLEAM_MODEL =  qwen  \n", {"GLEAM_MODEL": "qwen"}),
+        )
+        for value, expected in cases:
+            with self.subTest(value=value, expected=expected):
+                env_path = self.write_env(value)
+                self.assertEqual(parse_env_file(env_path), expected)
 
     def test_empty_value_is_equivalent_to_unset(self):
         env_path = self.write_env(
@@ -195,11 +192,6 @@ class EnvSyntaxMatrixTest(EnvFileSandbox):
         investigate = bind("investigate", env_file=env_path)
         self.assertIsNone(investigate.model)
 
-    def test_utf8_bom_is_a_syntax_error(self):
-        env_path = self.write_env(b"\xef\xbb\xbfGLEAM_UDD_DSN=x\n")
-        with self.assertRaises(EnvSyntaxError):
-            parse_env_file(env_path)
-
     def test_crlf_line_endings_are_stripped(self):
         env_path = self.write_env(
             "GLEAM_UDD_DSN=postgresql://crlf/udd\r\n"
@@ -208,24 +200,10 @@ class EnvSyntaxMatrixTest(EnvFileSandbox):
         self.assertEqual(values["GLEAM_UDD_DSN"], "postgresql://crlf/udd")
         self.assertEqual(values["GLEAM_MODEL"], "q")
 
-    def test_line_without_equals_is_a_syntax_error(self):
-        env_path = self.write_env("GLEAM_UDD_DSN oops\n")
-        with self.assertRaises(EnvSyntaxError):
-            parse_env_file(env_path)
-
-    def test_export_prefix_is_unsupported_and_rejected(self):
-        env_path = self.write_env("export GLEAM_MODEL=a\n")
-        with self.assertRaises(EnvSyntaxError):
-            parse_env_file(env_path)
-
     def test_hash_belongs_to_the_value(self):
         env_path = self.write_env("GLEAM_MODEL=name # not a comment\n")
         values = parse_env_file(env_path)
         self.assertEqual(values["GLEAM_MODEL"], "name # not a comment")
-
-    def test_whitespace_around_key_and_value_is_stripped(self):
-        env_path = self.write_env("  GLEAM_MODEL =  qwen  \n")
-        self.assertEqual(parse_env_file(env_path), {"GLEAM_MODEL": "qwen"})
 
     def test_empty_or_comment_only_file_is_an_empty_config(self):
         env_path = self.write_env("\n   \n# only comments\n\n")
@@ -301,10 +279,21 @@ class EnvFileFailureTest(EnvFileSandbox):
 class BinderValidationTest(EnvFileSandbox):
     """Type/range/choice/URL/input-contract validation (exit-2)."""
 
-    def test_budget_upper_bounds_rejected(self):
-        env_path = self.write_env("GLEAM_MAX_ROUNDS=65\n")
-        with self.assertRaises(UsageError):
-            bind("investigate", env_file=env_path)
+    def test_binder_validation_cases(self):
+        cases = (
+            "GLEAM_MAX_ROUNDS=65\n",
+            "GLEAM_MAX_BODY_CHARS=199\n",
+            "GLEAM_MAX_TOOL_CALLS=1_000\n",
+            "GLEAM_TIMEOUT=nan\n",
+            "GLEAM_SEARCH_BASE=ftp://127.0.0.1:8888\n",
+            "GLEAM_SEARCH_BASE=http://user:secret@127.0.0.1:8888\n",
+            "GLEAM_GITHUB_API_BASE=http:///path\n",
+        )
+        for value in cases:
+            with self.subTest(value=value):
+                env_path = self.write_env(value)
+                with self.assertRaises(UsageError):
+                    bind("investigate", env_file=env_path)
 
     def test_budget_boundaries_accepted(self):
         env_path = self.write_env(
@@ -318,11 +307,6 @@ class BinderValidationTest(EnvFileSandbox):
         self.assertEqual(config.max_links, 200)
         self.assertEqual(config.max_context_chars, 4000)
 
-    def test_budget_lower_bounds_rejected(self):
-        env_path = self.write_env("GLEAM_MAX_BODY_CHARS=199\n")
-        with self.assertRaises(UsageError):
-            bind("investigate", env_file=env_path)
-
     def test_non_integer_integer_key_rejected(self):
         env_path = self.write_env("GLEAM_MAX_ROUNDS=many\n")
         with self.assertRaises(UsageError):
@@ -330,11 +314,6 @@ class BinderValidationTest(EnvFileSandbox):
         float_path = self.write_env("GLEAM_MAX_ROUNDS=1.5\n")
         with self.assertRaises(UsageError):
             bind("investigate", env_file=float_path)
-
-    def test_underscored_number_literal_rejected(self):
-        env_path = self.write_env("GLEAM_MAX_TOOL_CALLS=1_000\n")
-        with self.assertRaises(UsageError):
-            bind("investigate", env_file=env_path)
 
     def test_udd_row_cap_keys_validate_and_flow(self):
         # The two result-honesty caps bind through bind_keys (no CLI
@@ -362,11 +341,6 @@ class BinderValidationTest(EnvFileSandbox):
         config = bind("investigate", env_file=env_path)
         self.assertEqual(config.fetch_timeout, 2.5)
 
-    def test_non_finite_float_rejected(self):
-        env_path = self.write_env("GLEAM_TIMEOUT=nan\n")
-        with self.assertRaises(UsageError):
-            bind("investigate", env_file=env_path)
-
     def test_zero_timeout_rejected_but_zero_min_interval_accepted(self):
         env_path = self.write_env("GLEAM_MIN_INTERVAL=0\n")
         config = bind("investigate", env_file=env_path)
@@ -390,22 +364,6 @@ class BinderValidationTest(EnvFileSandbox):
                 env_path = self.write_env(f"GLEAM_MODEL_RETRIES={bad}\n")
                 with self.assertRaises(UsageError):
                     bind("investigate", env_file=env_path)
-
-    def test_url_key_rejects_non_http_scheme(self):
-        env_path = self.write_env("GLEAM_SEARCH_BASE=ftp://127.0.0.1:8888\n")
-        with self.assertRaises(UsageError):
-            bind("investigate", env_file=env_path)
-
-    def test_url_key_rejects_embedded_credentials(self):
-        env_path = self.write_env(
-            "GLEAM_SEARCH_BASE=http://user:secret@127.0.0.1:8888\n")
-        with self.assertRaises(UsageError):
-            bind("investigate", env_file=env_path)
-
-    def test_url_key_rejects_missing_host(self):
-        env_path = self.write_env("GLEAM_GITHUB_API_BASE=http:///path\n")
-        with self.assertRaises(UsageError):
-            bind("investigate", env_file=env_path)
 
     def test_url_key_accepts_plain_http_urls(self):
         env_path = self.write_env(
@@ -467,9 +425,16 @@ class ArgvParsingTest(EnvFileSandbox):
         config = bind("udd", argv=["--dsn=postgresql://inline/udd"])
         self.assertEqual(config.dsn, "postgresql://inline/udd")
 
-    def test_boolean_flag_takes_no_value(self):
-        with self.assertRaises(UsageError):
-            bind("udd", argv=["--json=1"])
+    def test_argv_parsing_cases(self):
+        cases = (
+            ["--json=1"],
+            ["--dsn"],
+            ["stray"],
+        )
+        for argv in cases:
+            with self.subTest(argv=argv):
+                with self.assertRaises(UsageError):
+                    bind("udd", argv=argv)
 
     def test_boolean_flags_set_true(self):
         config = bind("udd", argv=["--json", "--list-datasets"])
@@ -481,14 +446,6 @@ class ArgvParsingTest(EnvFileSandbox):
             bind("udd", argv=["--frobnicate", "1"])
         with self.assertRaises(UsageError):
             bind("version", argv=["--json"])
-
-    def test_value_flag_requires_a_value(self):
-        with self.assertRaises(UsageError):
-            bind("udd", argv=["--dsn"])
-
-    def test_stray_positional_rejected_for_flag_only_modules(self):
-        with self.assertRaises(UsageError):
-            bind("udd", argv=["stray"])
 
     def test_repeatable_flag_accumulates_in_order(self):
         config = bind("udd", argv=["--dataset", "sources",
