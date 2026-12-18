@@ -134,19 +134,20 @@ class ParseTest(unittest.TestCase):
     def test_repeated_key_last_value_wins(self):
         self.assertEqual(RunQuery.parse({"task": ["a", "b"]}).task, "b")
 
-    def test_unknown_names_are_ignored(self):
-        self.assertEqual(RunQuery.parse({"zzz": ["x"], "page": ["2"]}),
-                         RunQuery())
-
-    def test_no_parameters_read_as_the_default_instance(self):
-        self.assertEqual(RunQuery.parse({}), RunQuery())
-
-    def test_blank_values_read_as_no_condition(self):
-        self.assertEqual(
-            RunQuery.parse({"task": ["  "], "package": [""],
-                            "status": ["\t"], "q": ["\n"],
-                            "period": [""]}),
-            RunQuery())
+    def test_parse_cases(self):
+        cases = (
+            {"zzz": ["x"], "page": ["2"]},
+            {},
+            (
+                {"task": ["  "], "package": [""],
+                        "status": ["\t"], "q": ["\n"],
+                        "period": [""]}
+            ),
+        )
+        for value in cases:
+            with self.subTest(value=value):
+                self.assertEqual(RunQuery.parse(value),
+                                 RunQuery())
 
     def test_values_are_stripped_at_parse_time(self):
         # The stored query is canonical (D16): a re-rendered box value
@@ -246,41 +247,36 @@ class TextConditionTest(unittest.TestCase):
         self.assertEqual(selected(self.rows, task="ghost"), [])
         self.assertEqual(selected(self.rows, package="zzz"), [])
 
-    def test_q_searches_the_summary_ignoring_case(self):
-        self.assertEqual(selected(self.rows, q="ORPHAN"),
-                         [NAS_HOUR, NC_7D])
-
-    def test_q_reads_the_summary_only(self):
-        # NC_7D has task ""; its summary alone says "wnpp".
-        self.assertEqual(selected(self.rows, q="wnpp"), [NC_7D])
-
-    def test_empty_summary_never_matches_q(self):
-        # NAS_NOW and NAS_24H are nas runs without a summary.
-        self.assertEqual(selected(self.rows, q="nas"),
-                         [NAS_HOUR, NASM_14H, NAS_TIE])
+    def test_q_is_a_case_blind_substring_of_the_summary_only(self):
+        for q, expected in (
+                ("ORPHAN", [NAS_HOUR, NC_7D]),
+                # NC_7D has task ""; its summary alone says "wnpp".
+                ("wnpp", [NC_7D]),
+                # NAS_NOW and NAS_24H are nas runs without a summary.
+                ("nas", [NAS_HOUR, NASM_14H, NAS_TIE]),
+        ):
+            with self.subTest(q=q):
+                self.assertEqual(selected(self.rows, q=q), expected)
 
 
 class PeriodTest(unittest.TestCase):
     def setUp(self):
         self.rows = make_rows()
 
-    def test_period_hours_keeps_rows_exactly_n_old(self):
-        self.assertEqual(selected(self.rows, period="24h"),
-                         [NAS_NOW, PUR_1530, NAS_HOUR, NASM_14H, NAS_TIE,
-                          NAS_24H])
-        self.assertEqual(selected(self.rows, period="14h"),
-                         [NAS_NOW, PUR_1530, NAS_HOUR, NASM_14H])
-        self.assertEqual(selected(self.rows, period="13h"),
-                         [NAS_NOW, PUR_1530, NAS_HOUR])
-        self.assertEqual(selected(self.rows, period="1h"),
-                         [NAS_NOW, PUR_1530, NAS_HOUR])
-
-    def test_period_days_keeps_rows_exactly_n_old(self):
-        self.assertEqual(selected(self.rows, period="7d"),
-                         NEWEST_FIRST[:-2])
-        self.assertEqual(selected(self.rows, period="6d"),
-                         [NAS_NOW, PUR_1530, NAS_HOUR, NASM_14H, NAS_TIE,
-                          NAS_24H, NCDU_55H])
+    def test_period_hours_and_days_keep_rows_exactly_n_old(self):
+        for period, expected in (
+                ("24h", [NAS_NOW, PUR_1530, NAS_HOUR, NASM_14H, NAS_TIE,
+                         NAS_24H]),
+                ("14h", [NAS_NOW, PUR_1530, NAS_HOUR, NASM_14H]),
+                ("13h", [NAS_NOW, PUR_1530, NAS_HOUR]),
+                ("1h", [NAS_NOW, PUR_1530, NAS_HOUR]),
+                ("7d", NEWEST_FIRST[:-2]),
+                ("6d", [NAS_NOW, PUR_1530, NAS_HOUR, NASM_14H, NAS_TIE,
+                        NAS_24H, NCDU_55H]),
+        ):
+            with self.subTest(period=period):
+                self.assertEqual(selected(self.rows, period=period),
+                                 expected)
 
     def test_period_range_is_inclusive_on_both_days(self):
         self.assertEqual(

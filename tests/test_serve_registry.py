@@ -243,18 +243,20 @@ class PathTest(Harness):
             "serve: at least one --task FILE is required",
         )
 
-    def test_missing_file_refused(self) -> None:
-        self.assert_not_a_task_file("missing.yml")
-
-    def test_directory_refused(self) -> None:
-        os.mkdir(self.path("dir.yml"))
-        self.assert_not_a_task_file("dir.yml")
-
-    def test_other_extension_refused(self) -> None:
-        names = ("task.txt", "Task.YML", "task.yml.bak")
-        for name in names:
-            self.write(name, MINIMAL)
-        self.assert_not_a_task_file(*names)
+    def test_not_a_task_file_path_refused(self) -> None:
+        for filename, kind in (
+                ("missing.yml", "absent"),
+                ("dir.yml", "dir"),
+                ("task.txt", "file"),
+                ("Task.YML", "file"),
+                ("task.yml.bak", "file"),
+        ):
+            with self.subTest(filename=filename):
+                if kind == "dir":
+                    os.mkdir(self.path(filename))
+                elif kind == "file":
+                    self.write(filename, MINIMAL)
+                self.assert_not_a_task_file(filename)
 
     def test_bad_task_name_refused(self) -> None:
         pattern = "^[a-z0-9][a-z0-9-]{0,63}$ (the file name is the task name)"
@@ -373,31 +375,29 @@ class TaskFieldTest(Harness):
             "unknown field(s): 'alpha', 'zed'",
         )
 
-    def test_missing_period_refused(self) -> None:
-        self.refuse(RUN, "give exactly one of every and interval, got neither")
-
-    def test_both_periods_refused(self) -> None:
-        self.refuse(
-            f"every: 1h\ninterval: 90m\n{RUN}",
-            "give exactly one of every and interval, got both",
-        )
-
-    def test_bad_every_refused_by_the_duration_parser(self) -> None:
-        for value, shown in (("3600", "3600"), ("30s", "'30s'"),
-                             ("1 hour", "'1 hour'")):
-            with self.subTest(value=value):
+    def test_exactly_one_period_field_required(self) -> None:
+        for text, got in (
+                (RUN, "neither"),
+                (f"every: 1h\ninterval: 90m\n{RUN}", "both"),
+        ):
+            with self.subTest(got=got):
                 self.refuse(
-                    f"every: {value}\n{RUN}",
-                    f"every: {DURATION_HINT}, got {shown}",
+                    text, f"give exactly one of every and interval, got {got}"
                 )
 
-    def test_bad_interval_refused_by_the_duration_parser(self) -> None:
-        for value, shown in (("3600", "3600"), ("30s", "'30s'"),
-                             ("1 hr", "'1 hr'")):
-            with self.subTest(value=value):
+    def test_bad_period_value_refused_by_the_duration_parser(self) -> None:
+        for field, value, shown in (
+                ("every", "3600", "3600"),
+                ("every", "30s", "'30s'"),
+                ("every", "1 hour", "'1 hour'"),
+                ("interval", "3600", "3600"),
+                ("interval", "30s", "'30s'"),
+                ("interval", "1 hr", "'1 hr'"),
+        ):
+            with self.subTest(field=field, value=value):
                 self.refuse(
-                    f"interval: {value}\n{RUN}",
-                    f"interval: {DURATION_HINT}, got {shown}",
+                    f"{field}: {value}\n{RUN}",
+                    f"{field}: {DURATION_HINT}, got {shown}",
                 )
 
     def test_non_bool_enabled_refused(self) -> None:
@@ -425,14 +425,12 @@ class TaskFieldTest(Harness):
             "expected expression",
         )
 
-    def test_missing_run_refused(self) -> None:
-        self.refuse("every: 1d\n", "run must be a non-empty list of steps")
-
-    def test_empty_or_non_list_run_refused(self) -> None:
-        for value in ("[]", "{}", "", "{check: {}}"):
+    def test_run_missing_or_not_a_non_empty_list_refused(self) -> None:
+        for value in (None, "[]", "{}", "", "{check: {}}"):
             with self.subTest(value=value):
                 self.refuse(
-                    f"every: 1d\nrun: {value}\n",
+                    "every: 1d\n" if value is None
+                    else f"every: 1d\nrun: {value}\n",
                     "run must be a non-empty list of steps",
                 )
 
@@ -449,34 +447,46 @@ class StepTest(Harness):
                     f"run[1]: step must be a mapping, got {kind}",
                 )
 
-    def test_step_without_module_refused(self) -> None:
+    def test_step_needs_exactly_one_module_key(self) -> None:
         cases = (
-            ("{}", "[]"),
-            ('post-run: "x = 1"', "['post-run']"),
-            ("scan: {}", "['scan']"),
+            (self.step("{}"), "run[1]", "[]"),
+            (self.step('post-run: "x = 1"'), "run[1]", "['post-run']"),
+            (self.step("scan: {}"), "run[1]", "['scan']"),
+            ("every: 1d\nrun:\n  - check: {}\n  - udd: {source: ncdu}\n"
+             "    bts: {bug_id: 1}\n", "run[2]", "['bts', 'udd']"),
         )
-        for body, keys in cases:
-            with self.subTest(body=body):
+        for text, where, keys in cases:
+            with self.subTest(text=text):
                 self.refuse(
-                    self.step(body),
-                    f"run[1]: expected exactly one step module among "
+                    text,
+                    f"{where}: expected exactly one step module among "
                     f"{MODULES_TEXT} as the key, got {keys}",
                 )
 
-    def test_step_with_two_modules_refused(self) -> None:
-        self.refuse(
-            "every: 1d\nrun:\n  - check: {}\n  - udd: {source: ncdu}\n"
-            "    bts: {bug_id: 1}\n",
-            f"run[2]: expected exactly one step module among "
-            f"{MODULES_TEXT} as the key, got ['bts', 'udd']",
+    def test_step_cases(self):
+        cases = (
+            ('every: 1d\nrun:\n  - check: {}\n    bogus: 1\n'
+             '    post-run: "x = 1"\n', "run[1]: unknown field(s): 'bogus'"),
+            ('every: 1d\nrun:\n  - check: {}\n    post-run: |\n      if ok\n',
+             "run[1] post-run: line 1, column 6: syntax error at 'newline': "
+             "expected :"),
+            ('every: 1d\nrun:\n  - investigate:\n'
+             '      package: !starlark "todo +"\n',
+             "run[1] parameter 'package': line 1, column 7: syntax error at "
+             "'newline': expected expression"),
+            ("every: 1d\nrun:\n  - investigate:\n      package: !starlark\n",
+             "run[1] parameter 'package': expected a Starlark snippet, "
+             "got ''"),
+            ("every: 1d\nrun:\n  - udd:\n      datasets: [!starlark a, b]\n",
+             "run[1]: parameter 'datasets'[0]: expected a plain value "
+             "(string, number or boolean), got !starlark 'a'"),
         )
-
-    def test_step_unknown_field_refused(self) -> None:
-        self.refuse(
-            'every: 1d\nrun:\n  - check: {}\n    bogus: 1\n'
-            '    post-run: "x = 1"\n',
-            "run[1]: unknown field(s): 'bogus'",
-        )
+        for value, arg1 in cases:
+            with self.subTest(value=value, arg1=arg1):
+                self.refuse(
+                    value,
+                    arg1,
+                )
 
     def test_step_parameters_not_a_mapping_refused(self) -> None:
         for value, kind in (("", "NoneType"), ("x", "str"), ("[]", "list"),
@@ -497,28 +507,6 @@ class StepTest(Harness):
                     f"got {shown}",
                 )
 
-    def test_post_run_syntax_error_carries_where(self) -> None:
-        self.refuse(
-            'every: 1d\nrun:\n  - check: {}\n    post-run: |\n      if ok\n',
-            "run[1] post-run: line 1, column 6: syntax error at 'newline': "
-            "expected :",
-        )
-
-    def test_starlark_syntax_error_carries_where(self) -> None:
-        self.refuse(
-            'every: 1d\nrun:\n  - investigate:\n'
-            '      package: !starlark "todo +"\n',
-            "run[1] parameter 'package': line 1, column 7: syntax error at "
-            "'newline': expected expression",
-        )
-
-    def test_empty_starlark_expression_refused(self) -> None:
-        self.refuse(
-            "every: 1d\nrun:\n  - investigate:\n      package: !starlark\n",
-            "run[1] parameter 'package': expected a Starlark snippet, "
-            "got ''",
-        )
-
     def test_plain_values_go_through_the_model(self) -> None:
         cases = (
             ("udd: {limit: 0}",
@@ -538,13 +526,6 @@ class StepTest(Harness):
         for body, reason in cases:
             with self.subTest(body=body):
                 self.refuse(self.step(body), f"run[1]: {reason}")
-
-    def test_nested_starlark_inside_a_list_is_refused(self) -> None:
-        self.refuse(
-            "every: 1d\nrun:\n  - udd:\n      datasets: [!starlark a, b]\n",
-            "run[1]: parameter 'datasets'[0]: expected a plain value "
-            "(string, number or boolean), got !starlark 'a'",
-        )
 
     def test_non_string_keys_are_refused_not_a_crash(self) -> None:
         self.refuse(f"every: 1d\n1: x\n{RUN}", "unknown field(s): 1")

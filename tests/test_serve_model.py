@@ -130,15 +130,23 @@ class CheckPlainValueTest(unittest.TestCase):
         self.assertIs(type(value), int)
         self.assertEqual(value, 50)
 
-    def test_rejects_a_value_below_the_binder_minimum(self):
-        self.assertEqual(
-            self.refusal("investigate", "limit", 0),
-            f"{WHERE}: parameter 'limit': must be at least 1, got 0")
-
-    def test_rejects_non_numeric_text(self):
-        self.assertEqual(
-            self.refusal("investigate", "limit", "abc"),
-            f"{WHERE}: parameter 'limit': expected an integer, got 'abc'")
+    def test_rejects_cases(self):
+        cases = (
+            ("limit", 0, ": parameter 'limit': must be at least 1, got 0"),
+            ("limit", "abc",
+             ": parameter 'limit': expected an integer, got 'abc'"),
+            ("package", ["a", "b"],
+             ": parameter 'package': expected a single value, got a list"),
+            ("nope", 1, ": unknown parameter 'nope' for investigate"),
+            ("temperature", 0.2,
+             ": parameter 'temperature' has no CLI flag and may not be set "
+                 "in a task file"),
+        )
+        for name, value, expected in cases:
+            with self.subTest(name=name, value=value, expected=expected):
+                self.assertEqual(
+                    self.refusal("investigate", name, value),
+                    f"{WHERE}{expected}")
 
     def test_yaml_scalars_follow_the_cli_text_rules(self):
         rejected = {
@@ -182,12 +190,6 @@ class CheckPlainValueTest(unittest.TestCase):
                               "http://127.0.0.1:8000/v1", WHERE),
             "http://127.0.0.1:8000/v1")
 
-    def test_rejects_a_list_on_a_single_value_parameter(self):
-        self.assertEqual(
-            self.refusal("investigate", "package", ["a", "b"]),
-            f"{WHERE}: parameter 'package': expected a single value, "
-            f"got a list")
-
     def test_accepts_a_list_on_a_repeatable_parameter(self):
         self.assertEqual(
             check_plain_value("investigate", "datasets",
@@ -221,10 +223,6 @@ class CheckPlainValueTest(unittest.TestCase):
         self.assertIs(check_plain_value("investigate", "no_bts", False, WHERE),
                       False)
 
-    def test_rejects_an_unknown_name(self):
-        self.assertEqual(self.refusal("investigate", "nope", 1),
-                         f"{WHERE}: unknown parameter 'nope' for investigate")
-
     def test_rejects_a_refused_name(self):
         for module, name in (("investigate", "store"),
                              ("investigate", "origin"),
@@ -247,11 +245,6 @@ class CheckPlainValueTest(unittest.TestCase):
             f"{WHERE}: parameter 'package': expected a plain value "
             f"(string, number or boolean), got {{'a': 1}}")
 
-    def test_rejects_a_parameter_without_a_cli_flag(self):
-        self.assertEqual(
-            self.refusal("investigate", "temperature", 0.2),
-            f"{WHERE}: parameter 'temperature' has no CLI flag and may "
-            f"not be set in a task file")
 
 
 class RenderArgvTest(unittest.TestCase):
@@ -318,20 +311,23 @@ class RenderArgvTest(unittest.TestCase):
             argv, PREFIX + ["investigate", "--json", "--store", "runs",
                             "--origin", "serve/orphans/2", "--package", "b"])
 
-    def test_scalar_on_a_repeatable_parameter_renders_once(self):
-        argv = render(step("udd", {"datasets": "sources"}),
-                      {"datasets": "sources"})
-        self.assertEqual(argv[-2:], ["--dataset", "sources"])
+    def test_render_argv_cases(self):
+        cases = (
+            ({"datasets": "sources"}, {"datasets": "sources"},
+             ["--dataset", "sources"]),
+            ({"timeout": 30.0}, {"timeout": 30.0}, ["--timeout", "30.0"]),
+        )
+        for params, values, expected in cases:
+            with self.subTest(params=params, values=values, expected=expected):
+                argv = render(step("udd", params),
+                              values)
+                self.assertEqual(argv[-2:], expected)
 
     def test_parameters_keep_file_order(self):
         params = {"limit": 50, "source": "b", "release": "sid"}
         argv = render(step("udd", params), dict(params))
         self.assertEqual(argv, PREFIX + ["udd", "--json", "--limit", "50",
                                          "--source", "b", "--release", "sid"])
-
-    def test_float_parameter_is_rendered_as_text(self):
-        argv = render(step("udd", {"timeout": 30.0}), {"timeout": 30.0})
-        self.assertEqual(argv[-2:], ["--timeout", "30.0"])
 
     def test_flagless_parameter_is_refused_at_render_time(self):
         with self.assertRaises(UsageError) as caught:
