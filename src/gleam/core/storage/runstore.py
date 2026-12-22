@@ -55,6 +55,8 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Callable, NoReturn
 
+from gleam.core.package_version import package_version
+
 __all__ = [
     "SAFE_ID",
     "LABELS_FILE",
@@ -518,8 +520,10 @@ class RunStore:
         """Finalize the run by atomically writing ``run.json``.
 
         The summary carries ``run_id``, ``package``, ``started_at``,
-        ``finished_at``, ``status``, ``observation_ids``, plus any extra
-        ``fields`` (the investigate loop, ``execute_investigation`` in
+        ``finished_at``, ``status``, ``gleam_version`` (the dynamic
+        version of the writer, e.g. ``0.2.4+git87.gf3e5b1d``),
+        ``observation_ids``, plus any extra ``fields`` (the investigate
+        loop, ``execute_investigation`` in
         ``gleam.core.investigate.loop``, owns the full field set). If
         the write fails, the directory is kept, one minimal
         ``storage-error`` close-out is attempted, and the failure always
@@ -544,6 +548,7 @@ class RunStore:
             "started_at": self.started_at,
             "finished_at": utc_now(),
             "status": status,
+            "gleam_version": package_version(),
             "observation_ids": sorted(self._observation_ids),
         }
         payload.update(fields)
@@ -587,6 +592,7 @@ class RunStore:
             "started_at": self.started_at,
             "finished_at": utc_now(),
             "status": STORAGE_ERROR_STATUS,
+            "gleam_version": package_version(),
             "storage_error": {"operation": operation, "error": str(error)},
             "observation_ids": sorted(self._observation_ids),
         }

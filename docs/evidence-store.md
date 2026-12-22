@@ -27,7 +27,7 @@ Each `investigate` run gets its own directory, created only after all budget and
 
 ## Close-out and `labels.json`
 
-`run.json` is the close-out: identity, status, the round summaries, observation ids, and the final report when one was accepted.
+`run.json` is the close-out: identity, status, the gleam version that wrote it (`gleam_version`, a source checkout's dynamic version such as `0.2.4+git87.gf3e5b1d`), the round summaries, observation ids, and the final report when one was accepted.
 
 After an accepted report, the review step asks fourteen yes/no questions about the report's own summary (`final_report.summary`) and writes `labels.json` at the run root, before `run.json`:
 

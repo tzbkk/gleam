@@ -21,6 +21,7 @@ import unittest
 from datetime import datetime, timezone
 from unittest.mock import patch
 
+from gleam.core.package_version import package_version
 from gleam.core.storage import (
     LABELS_FILE,
     LAYOUT_DIRS,
@@ -234,6 +235,7 @@ class WriteTest(unittest.TestCase):
         self.assertEqual(doc["package"], "wizznic")
         self.assertEqual(doc["status"], "completed")
         self.assertEqual(doc["observation_ids"], [obs_id])
+        self.assertEqual(doc["gleam_version"], package_version())
         self.assertEqual(doc["counts"], {"rounds": 3})
         self.assertRegex(doc["started_at"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
         self.assertRegex(doc["finished_at"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
