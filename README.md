@@ -89,7 +89,7 @@ Print the overview or one module's self-contained documentation. There are no `-
 
 ### version
 
-Print the version from the single source of truth in `pyproject.toml`.
+Print the version from the single source of truth in `pyproject.toml`; a source git checkout appends its local segment (e.g. `0.2.4+git87.gf3e5b1d`).
 
 ## Documentation
 

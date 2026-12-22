@@ -69,3 +69,9 @@ A failed ci, a version mismatch, or no tag means nothing is published.
   branches only.
 - Distributions are built once (in the `build` job) and published from the
   uploaded artifact, so what is checked is exactly what is uploaded.
+- A source git checkout reports the dynamic version: the pyproject base
+  plus `+git<N>.g<hash>` (`.dirty` while tracked files differ), e.g.
+  `0.2.4+git87.gf3e5b1d`; on the exact clean tag it prints the plain base,
+  which is what the publish check compares. The provenance User-Agent
+  keeps the release base alone (`gleam/X.Y.Z`), so observation ids and the
+  pinned goldens move only when the pyproject version does.

@@ -41,7 +41,7 @@ PRIMARY_FLAGS = {
     "searxng": "--start",
     "serve": "--stop",
 }
-VERSION_SHAPE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+\Z")
+VERSION_SHAPE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:\+[0-9A-Za-z.]+)?\Z")
 PYPROJECT = Path(__file__).resolve().parents[1] / "pyproject.toml"
 
 
@@ -165,13 +165,16 @@ class HelpEntryTests(unittest.TestCase):
 class VersionEntryTests(unittest.TestCase):
     """Single-source version, both paths, and usage errors."""
 
-    def test_source_tree_prints_pyproject_version(self):
+    def test_source_tree_prints_the_pyproject_base_and_local_segment(self):
+        from gleam.core.package_version import package_version
         code, out, err = run_main(version_entry.main, [])
         self.assertEqual(code, 0)
         self.assertEqual(err, "")
         line = out.rstrip("\n")
         self.assertRegex(line, VERSION_SHAPE)
-        self.assertEqual(line, pyproject_version())
+        self.assertEqual(line, package_version())
+        base = pyproject_version()
+        self.assertTrue(line == base or line.startswith(base + "+"), line)
 
     def test_installed_metadata_path_when_the_source_tree_is_absent(self):
         with patch("gleam.core.package_version._PYPROJECT_PATH",
@@ -184,12 +187,15 @@ class VersionEntryTests(unittest.TestCase):
         metadata_version.assert_called_once_with("debian-gleam")
 
     def test_source_tree_ignores_stale_installed_metadata(self):
+        from gleam.core.package_version import package_version
         with patch(
             "gleam.core.package_version.importlib.metadata.version",
             return_value="9.9.9",
         ):
-            self.assertEqual(version_entry.version_string(),
-                             pyproject_version())
+            version = version_entry.version_string()
+        self.assertEqual(version, package_version())
+        self.assertTrue(version.startswith(pyproject_version()), version)
+        self.assertNotIn("9.9.9", version)
 
     def test_no_flag_forms_are_usage_errors(self):
         for flag in ("-h", "--help", "--version"):

@@ -1,9 +1,13 @@
 """version - print the gleam version
 
-Print exactly one line: the gleam version. The single source of truth
-is pyproject.toml, so the installed package and a source-tree checkout
-always report the same value. Any argument at all is a usage error
-(exit 2) -- there is no --version flag; run gleam version itself.
+Print exactly one line: the gleam version. Its base is the single
+source of truth in pyproject.toml (an installed package reads the
+debian-gleam distribution metadata instead). A source git checkout
+appends the checkout's own identity as a local segment, e.g.
+0.2.4+git87.gf3e5b1d, with .dirty while tracked files differ; an
+exact clean release tag prints the plain version. Any argument at all
+is a usage error (exit 2) -- there is no --version flag; run gleam
+version itself.
 
 Usage: gleam version
 
@@ -21,8 +25,10 @@ Examples:
 # to stdout on success, no Result, no storage, no network. The version
 # comes from the shared package-version helper: a source-tree checkout
 # reads pyproject.toml, an installed package reads the ``debian-gleam``
-# distribution metadata; no secondary version constant exists. The
-# flag surface is empty, so every argument is a usage error.
+# distribution metadata, and a git work tree appends ``+git<N>.g<hash>``
+# (``.dirty`` when modified) to that base; no secondary version
+# constant exists. The flag surface is empty, so every argument is a
+# usage error.
 # Structure: parser / version_string / main.
 
 from __future__ import annotations

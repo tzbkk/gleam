@@ -1052,14 +1052,15 @@ class LimitsAndRetentionTest(unittest.TestCase):
         # unified request-budget default
         self.assertEqual(DEFAULT_POLICY["max_requests"], 52)
 
-    def test_default_user_agent_carries_package_version(self):
-        # the UA identifies the tool and carries the version
-        # segment from the single source (installed metadata,
-        # pyproject fallback).
-        from gleam.entries.version import version_string
+    def test_default_user_agent_carries_the_release_version(self):
+        # the UA identifies the tool with the release version only,
+        # never a checkout's +git local segment: records hash their
+        # policy, so observation ids and goldens stay stable.
+        from gleam.core.package_version import release_version
         ua = DEFAULT_POLICY["user_agent"]
         self.assertTrue(ua.startswith("gleam/"), ua)
-        self.assertIn(version_string(), ua)
+        self.assertIn(f"gleam/{release_version()} ", ua)
+        self.assertNotIn("+", ua.split(" ", 1)[0])
         self.assertIn("https://github.com/tzbkk/gleam", ua)
         self.assertIn("mailto:tzbkk@outlook.com", ua)
 
