@@ -29,9 +29,12 @@ round), observations at ``observations/<sha256>.json`` (the file name IS
 the observation ID carried by the stored record and by ``run.json``),
 and per-source documents at ``<source>/<sha256>.json`` where the file
 name is the sha256 of the exact canonical compact bytes written.
+``labels.json`` is the one optional run-root file: the investigate
+review step writes it once (:meth:`RunStore.write_labels`) before the
+``run.json`` close-out, and :func:`read_labels` reads it back.
 Existing stores are never migrated, rewritten, or deleted --
 ``gleam.core.storage.inference`` classifies runs through ``run.json``
-alone, and no in-repo reader reads run leaf files.
+alone.
 
 Failure semantics: a failure
 before the run directory exists raises :class:`StorageError` and leaves
@@ -54,6 +57,7 @@ from typing import Any, Callable, NoReturn
 
 __all__ = [
     "SAFE_ID",
+    "LABELS_FILE",
     "LAYOUT_DIRS",
     "SOURCE_DIRS",
     "UTC_TIMESTAMP_FORMAT",
@@ -61,6 +65,7 @@ __all__ = [
     "StorageError",
     "epoch_seconds",
     "observation_id_for",
+    "read_labels",
     "source_dir_for_label",
     "utc_now",
 ]
@@ -80,6 +85,10 @@ LAYOUT_DIRS = ("rounds", "observations", "fetch_url", "search_web",
 #: :meth:`RunStore.write_source_document`.
 SOURCE_DIRS = ("fetch_url", "search_web", "github", "fetch_bug",
                "fetch_udd", "repology", "robots")
+
+#: The run-root file of the investigate review step; only a run that
+#: completed with an accepted report carries it.
+LABELS_FILE = "labels.json"
 
 #: The ONE label -> source-directory table.
 #: Internal evidence labels of the investigate tools map to the
@@ -247,6 +256,24 @@ def observation_id_for(record: dict) -> str:
     return hashlib.sha256(blob).hexdigest()
 
 
+def read_labels(run_dir: str) -> dict | None:
+    """The run's ``labels.json`` document, or None when it has none.
+
+    A run that did not complete with an accepted report never has one.
+    An unreadable file, or one that is not a JSON object, raises
+    :class:`OSError` or :class:`ValueError`.
+    """
+
+    path = os.path.join(run_dir, LABELS_FILE)
+    if not os.path.isfile(path):
+        return None
+    with open(path, "r", encoding="utf-8") as fh:
+        document = json.load(fh)
+    if not isinstance(document, dict):
+        raise ValueError(f"{path} is not a JSON object")
+    return document
+
+
 class RunStore:
     """One exclusively created run directory directly under ``<store>/``
     (flattened layout; the store root IS the runs root).
@@ -270,6 +297,7 @@ class RunStore:
         self._observation_ids: set[str] = set()
         self._source_documents: set[str] = set()
         self._rounds_written: set[str] = set()
+        self._labels_written = False
         self._staged_round: tuple[int, Callable[[], dict | None]] | None = None
         self._closed = False
         self._failed = False
@@ -408,6 +436,26 @@ class RunStore:
                 exc, f"round write failed for round {round_no}")
         self._rounds_written.add(rel)
         return rel
+
+    def write_labels(self, document: dict) -> str:
+        """Write the review step's ``labels.json`` at the run root.
+
+        Write-once, like a round: a second call raises
+        :class:`ValueError`. The investigate review step calls it once
+        after the report is accepted and before :meth:`close_run`, so a
+        run interrupted in between holds no ``run.json`` and classifies
+        as incomplete. Returns the run-relative path.
+        """
+        if self._labels_written:
+            raise ValueError("labels.json is already written; it is "
+                             "write-once")
+        run_dir = self._assert_writable()
+        try:
+            _write_json_atomic(os.path.join(run_dir, LABELS_FILE), document)
+        except OSError as exc:
+            self._storage_failure(exc, "labels.json write failed")
+        self._labels_written = True
+        return LABELS_FILE
 
     def stage_round(self, round_no: int,
                     document: Callable[[], dict | None]) -> None:

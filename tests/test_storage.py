@@ -6,7 +6,7 @@ preservation with best-effort run.json close-out, read-only structure
 classification (no marker files), the pre-creation failure semantics,
 and the inside-run layout (nine evidence directories,
 rounds/NNNN.json, content-addressed per-source documents, the label ->
-source-directory table).
+source-directory table, the review step's labels.json).
 """
 
 import calendar
@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 from unittest.mock import patch
 
 from gleam.core.storage import (
+    LABELS_FILE,
     LAYOUT_DIRS,
     REASON_RUN_JSON_MISSING,
     REASON_RUN_JSON_UNREADABLE,
@@ -38,6 +39,7 @@ from gleam.core.storage import (
     infer_store,
     is_run_dir,
     observation_id_for,
+    read_labels,
     source_dir_for_label,
 )
 
@@ -165,6 +167,30 @@ class WriteTest(unittest.TestCase):
         # run.json: no marker/sentinel file of any kind.
         self.assertEqual(set(os.listdir(self.store.run_dir)),
                          set(LAYOUT_DIRS) | {"run.json"})
+
+    def test_write_labels_lands_once_at_the_run_root_and_reads_back(self):
+        run_dir = self.store.run_dir
+        self.assertIsNone(read_labels(run_dir))
+        document = {"schema": "gleam.labels/1", "status": "ok"}
+        self.assertEqual(self.store.write_labels(document), LABELS_FILE)
+        self.assertEqual(read_labels(run_dir), document)
+        with self.assertRaises(ValueError):
+            self.store.write_labels(document)
+        self.store.close_run(status="completed")
+        self.assertEqual(read_labels(run_dir), document)
+        self.assertEqual(set(os.listdir(run_dir)),
+                         set(LAYOUT_DIRS) | {LABELS_FILE, "run.json"})
+        sealed = RunStore.create(self.base, package="wizznic")
+        sealed.close_run(status="completed")
+        with self.assertRaises(StorageError):
+            sealed.write_labels(document)
+
+    def test_read_labels_rejects_a_file_that_is_not_an_object(self):
+        with open(os.path.join(self.store.run_dir, LABELS_FILE), "w",
+                  encoding="utf-8") as fh:
+            fh.write("[1, 2]")
+        with self.assertRaises(ValueError):
+            read_labels(self.store.run_dir)
 
     def test_content_hash_dedup_same_content_one_file_one_id(self):
         first = self.store.write_observation(self.record())
@@ -422,6 +448,17 @@ class InferenceTest(unittest.TestCase):
         self.assertEqual(info.state, STATE_VALID)
         self.assertEqual(info.status, "completed")
         self.assertEqual(info.reasons, ())
+
+    def test_labels_file_keeps_a_completed_run_valid(self):
+        run_dir = self.make_run(
+            "20261114T021307Z-7" + "0" * 35,
+            run_json={"status": "completed"})
+        with open(os.path.join(run_dir, LABELS_FILE), "w",
+                  encoding="utf-8") as fh:
+            json.dump({"schema": "gleam.labels/1"}, fh)
+        info = infer_run(run_dir)
+        self.assertEqual((info.state, info.reasons), (STATE_VALID, ()))
+        self.assertEqual(read_labels(run_dir), {"schema": "gleam.labels/1"})
 
     def test_incomplete_missing_run_json(self):
         run_dir = self.make_run("20261114T021302Z-2" + "0" * 35)

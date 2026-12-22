@@ -13,6 +13,9 @@ and by the check entry for read-only scanning):
   in the ``storage-error`` status.
 - :func:`observation_id_for` — content-hash observation IDs; identical
   content deduplicates to one ID and one file per run.
+- :meth:`RunStore.write_labels` / :func:`read_labels` — the review
+  step's ``labels.json`` at the run root, written once before the
+  close-out and read back for display.
 - :func:`infer_run` / :func:`infer_store` / :class:`RunInfo` — pure
   directory-structure classification for check; no marker
   files are ever created.
@@ -44,6 +47,7 @@ from gleam.core.storage.inference import (
     is_run_dir,
 )
 from gleam.core.storage.runstore import (
+    LABELS_FILE,
     SAFE_ID,
     LAYOUT_DIRS,
     SOURCE_DIRS,
@@ -53,6 +57,7 @@ from gleam.core.storage.runstore import (
     StorageError,
     epoch_seconds,
     observation_id_for,
+    read_labels,
     source_dir_for_label,
     utc_now,
 )
@@ -63,6 +68,7 @@ __all__ = [
     "REASON_RUN_STATUS_MISSING",
     "REASON_STORAGE_ERROR_RECORDED",
     "REASON_TMP_RESIDUE",
+    "LABELS_FILE",
     "SAFE_ID",
     "STATE_ERROR",
     "STATE_INCOMPLETE",
@@ -80,6 +86,7 @@ __all__ = [
     "infer_store",
     "is_run_dir",
     "observation_id_for",
+    "read_labels",
     "source_dir_for_label",
     "utc_now",
 ]
