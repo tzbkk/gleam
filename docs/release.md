@@ -31,7 +31,15 @@ their names; only the distribution name differs.
 
 1. Set the new version in `pyproject.toml` (`version = "X.Y.Z"`) — it is
    the single source of truth; `gleam version` and the package metadata
-   follow it.
+   follow it. Refresh `uv.lock` so its root `debian-gleam` package records
+   the same version:
+   ```bash
+   uv lock
+   ```
+   Both workflows run `uv sync --locked`; had the lock been stale, `uv sync`
+   would rewrite it in the tagged checkout, leaving tracked `uv.lock`
+   modified and turning the dynamic version into
+   `X.Y.Z+git0.g<hash>.dirty`, which fails the publish version check.
 2. Regenerate the goldens, because the version is part of them: observation
    ids are content hashes and the provenance User-Agent carries the
    package version, so every bump changes one observation id. Expect
@@ -51,8 +59,8 @@ their names; only the distribution name differs.
    uv pip install --python /tmp/gleam-wheel/bin/python dist/debian_gleam-X.Y.Z-py3-none-any.whl
    /tmp/gleam-wheel/bin/python -m gleam version    # must print X.Y.Z
    ```
-4. Commit the bump and the regenerated golden (suite green), then tag and
-   push:
+4. Commit the bump, the refreshed `uv.lock` and the regenerated golden
+   (suite green), then tag and push:
    ```bash
    git tag vX.Y.Z && git push origin vX.Y.Z
    ```

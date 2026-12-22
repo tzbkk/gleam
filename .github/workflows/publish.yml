@@ -55,7 +55,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v10.3.3
-      - run: uv sync
+      - run: uv sync --locked
       - name: Tag must match the version single source (pyproject.toml)
         run: |
           set -eu

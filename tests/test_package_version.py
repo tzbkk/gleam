@@ -5,6 +5,7 @@ from __future__ import annotations
 import shutil
 import subprocess
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -13,6 +14,8 @@ from gleam.core import package_version as pv
 from gleam.core import user_agent
 
 PYPROJECT = '[project]\nversion = "0.2.4"\n'
+
+_LOCK = Path(__file__).resolve().parents[1] / "uv.lock"
 
 
 def describe(stdout: str = "", returncode: int = 0,
@@ -137,6 +140,18 @@ class PackageVersionTests(unittest.TestCase):
         self.assertTrue(
             ua.startswith(f"gleam/{pv.release_version()} "), ua)
         self.assertNotIn("+", ua.split(" ", 1)[0])
+
+
+class ReleaseMetadataTests(unittest.TestCase):
+    """The release version and the lock file must agree."""
+
+    def test_uv_lock_records_the_pyproject_release_version(self):
+        with _LOCK.open("rb") as handle:
+            lock = tomllib.load(handle)
+        root = [pkg for pkg in lock["package"]
+                if pkg["name"] == "debian-gleam"]
+        self.assertEqual(len(root), 1)
+        self.assertEqual(root[0]["version"], pv.release_version())
 
 
 @unittest.skipUnless(shutil.which("git"), "git is not installed")
