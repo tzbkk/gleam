@@ -41,6 +41,7 @@ from typing import Any, Literal, Mapping, Sequence
 from gleam.core.serve import client, style
 from gleam.core.serve.live import state_of
 from gleam.core.serve.query import RunQuery, file_href, path_href
+from gleam.core.storage import LABELS_FILE
 
 __all__ = ["esc", "render_runs", "render_run", "render_error",
            "RUN_LIST_CAP", "FAVICON_HREF", "STYLE", "SCRIPT"]
@@ -330,20 +331,37 @@ def _band(view: Mapping[str, Any]) -> str:
 
 def _summary(view: Mapping[str, Any]) -> str:
     """The SUMMARY facts in contract order, each by its presence rule:
-    ``Ended at`` only once the run is no longer running, ``Summary``
-    and ``Uncertainties`` only for a validated report, ``Errors`` only
-    when there are any, ``Raw report`` as a link while run.json
-    exists."""
+    ``Ended at`` only once the run is no longer running;
+    ``Duration``, ``Model`` and ``Run`` only when the document let the
+    view derive them; ``Labels`` (the display class, its
+    ``labels.json`` one ``[raw]`` link away) only when the run holds
+    that record; ``Summary`` and ``Uncertainties`` only for a
+    validated report; ``Status``, the document's status sentence, only
+    without one; ``Errors`` only when there are any; ``Raw report`` as
+    a link while run.json exists."""
+    def text(value: str | None) -> str:
+        return esc(value or "")
+
+    labels = view["labels"]
+    record = (f"{text(labels)} {_raw_link(view['run_id'], LABELS_FILE)}"
+              if labels is not None else "")
     rows = [
-        ("Package", view["package"], True),
-        ("Started at", _or_dash(view["started_at"]), True),
-        ("Ended at", _or_dash(view["finished_at"]), not view["running"]),
-        ("Summary", _or_dash(view["summary"]), view["report_valid"]),
-        ("Uncertainties", _or_dash(view["uncertainties"]),
+        ("Package", text(view["package"]), True),
+        ("Started at", text(_or_dash(view["started_at"])), True),
+        ("Ended at", text(_or_dash(view["finished_at"])),
+         not view["running"]),
+        ("Duration", text(view["duration"]), view["duration"] is not None),
+        ("Model", text(view["model"]), view["model"] is not None),
+        ("Run", text(view["run"]), view["run"] is not None),
+        ("Labels", record, labels is not None),
+        ("Summary", text(_or_dash(view["summary"])), view["report_valid"]),
+        ("Uncertainties", text(_or_dash(view["uncertainties"])),
          view["report_valid"]),
+        ("Status", text(view["detail"]),
+         not view["report_valid"] and view["detail"] is not None),
     ]
-    facts = [f"<dt>{label}</dt><dd>{esc(text)}</dd>"
-             for label, text, shown in rows if shown]
+    facts = [f"<dt>{label}</dt><dd>{cell}</dd>"
+             for label, cell, shown in rows if shown]
     if view["errors"]:
         items = "".join(f"<li>{esc(error)}</li>"
                         for error in view["errors"])
@@ -439,7 +457,7 @@ def _log_line(run_id: str, entry: Mapping[str, Any]) -> str:
 
 
 def _raw_link(run_id: str, rel: str) -> str:
-    """The ``[raw]`` link to the file view of one round file."""
+    """The ``[raw]`` link to the file view of one run file."""
     return (f'<a class="raw" href="{esc(file_href(run_id, rel))}">'
             "[raw]</a>")
 

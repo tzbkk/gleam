@@ -19,6 +19,7 @@ from unittest import mock
 
 from gleam.core.serve import live, query
 from tests._fakes import (
+    LABELS_LINE,
     age as _age_at,
     make_run,
     make_running_dir as _make_running_dir,
@@ -587,11 +588,17 @@ class StatusPayloadTest(unittest.TestCase):
                                   "changed": recent})
 
 
-#: The sixteen keys of the C4 run view.
+#: The twenty-one keys of the C4 run view.
 VIEW_KEYS = {"run_id", "package", "task", "status", "status_detail",
-             "started_at", "finished_at", "state", "running",
+             "started_at", "finished_at", "duration", "model", "run",
+             "detail", "labels", "state", "running",
              "report_valid", "summary", "uncertainties", "errors",
              "raw_report", "observations", "log"}
+
+#: The document of one ``labels.json``.
+LABELS_JSON = json.dumps(
+    {"schema": "gleam.labels/1", "display": {"rule": "display/1",
+                                             "class": LABELS_LINE}})
 
 #: Round stamps in the stored form.
 REQUESTED = "2026-01-02T03:04:06Z"
@@ -645,10 +652,11 @@ class RunViewTest(unittest.TestCase):
                          ("fetch_url/h1", "raw page"),
                          ("observations/bbb.json",
                           json.dumps(observation())),
-                         ("rounds/0001.json", json.dumps(round_doc(
-                             1, body=completion("Calling a tool.",
-                                                "Think."),
-                             received=RECEIVED)))])
+                          ("rounds/0001.json", json.dumps(round_doc(
+                              1, body=completion("Calling a tool.",
+                                                 "Think."),
+                              received=RECEIVED))),
+                          ("labels.json", LABELS_JSON)])
             view = live.run_view(os.path.join(store, run_id), run_id,
                                  read_run_json(os.path.join(store,
                                                             run_id)),
@@ -661,6 +669,9 @@ class RunViewTest(unittest.TestCase):
              "status": "completed", "status_detail": "completed",
              "started_at": STAMP_ISO,
              "finished_at": "2026-01-02T03:09:17Z",
+             "duration": "5m 12s", "model": None, "run": None,
+             "detail": None,
+             "labels": LABELS_LINE,
              "state": "completed", "running": False,
              "report_valid": True, "summary": "Upstream moved.",
              "uncertainties": "Lineage unverified.",
@@ -698,8 +709,54 @@ class RunViewTest(unittest.TestCase):
                          ("invalid-report", "failed", False, False))
         self.assertIsNone(view["summary"])
         self.assertIsNone(view["uncertainties"])
+        self.assertIsNone(view["labels"])
         self.assertEqual(view["observations"], [])
         self.assertEqual(view["errors"], ["round 3/fetch_url: timeout"])
+
+    def test_derived_facts_come_from_the_document(self):
+        with tempfile.TemporaryDirectory() as store:
+            run_dir = make_run(
+                store, "run",
+                extra={"finished_at": "2026-01-02T03:09:17Z",
+                       "mode": {"model": "qwen/qwen3.5-9b",
+                                "model_base": "http://127.0.0.1:1234/v1"},
+                       "counts": {"rounds": 27, "tool_calls": 22,
+                                  "observations": 21, "http_requests": 25,
+                                  "model_errors": 2},
+                       "parameters": {"limits": {"max_rounds": 48,
+                                                 "max_tool_calls": 48}},
+                       "context_truncations": [{"round": 3}],
+                       "detail": "finish_investigation accepted"})
+            view = live.run_view(run_dir, "run", read_run_json(run_dir),
+                                 NOW)
+        self.assertEqual(
+            (view["duration"], view["model"], view["run"], view["detail"]),
+            ("5m 12s",
+             "qwen/qwen3.5-9b · http://127.0.0.1:1234/v1",
+             "27/48 rounds · 22/48 tool calls · 21 observations · "
+             "25 HTTP requests · 2 model errors · 1 context truncation",
+             "finish_investigation accepted"))
+
+    def test_labels_need_a_labels_json_that_names_a_display_class(self):
+        for label, payload, expected in (
+                ("absent", None, None),
+                ("corrupt", "{", None),
+                ("not an object", "[]", None),
+                ("no display", json.dumps({"display": None}), None),
+                ("class is not a text",
+                 json.dumps({"display": {"class": ["external"]}}), None),
+                ("class is blank",
+                 json.dumps({"display": {"class": "  "}}), None),
+                ("a display class", LABELS_JSON, LABELS_LINE)):
+            with self.subTest(case=label), \
+                    tempfile.TemporaryDirectory() as store:
+                run_dir = make_run(
+                    store, "run",
+                    files=[] if payload is None
+                    else [("labels.json", payload)])
+                view = live.run_view(run_dir, "run",
+                                     read_run_json(run_dir), NOW)
+                self.assertEqual(view["labels"], expected)
 
     def test_in_flight_run_without_a_document(self):
         with tempfile.TemporaryDirectory() as store:
@@ -712,6 +769,9 @@ class RunViewTest(unittest.TestCase):
             {"run_id": run_id, "package": "nas", "task": "",
              "status": "running", "status_detail": None,
              "started_at": STAMP_ISO, "finished_at": None,
+             "duration": None, "model": None, "run": None,
+             "detail": None,
+             "labels": None,
              "state": "running", "running": True,
              "report_valid": False, "summary": None,
              "uncertainties": None, "errors": [], "raw_report": False,

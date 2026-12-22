@@ -40,6 +40,11 @@ DEFAULT_STARTED = "2026-01-02T03:04:05Z"
 DEFAULT_STAMP = "20260102T030405Z"
 DEFAULT_UUID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 
+#: The display class one ``labels.json`` records: the five labels in
+#: one line.
+LABELS_LINE = ("external | successor:none | parity:latest | "
+               "activity:inactive | moved:not_moved")
+
 
 class FakeResponse:
     """One HTTP response double.

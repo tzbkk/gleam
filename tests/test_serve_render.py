@@ -46,6 +46,16 @@ LIBAST = "20261202T145022Z-libast-ec1e5ad9-ee38-4fbb-8e42-4d254caff7c7"
 NCDU = "20261124T143159Z-ncdu-507992a6-c40f-40e3-9fcc-f8ca39c4d158"
 ZZPROBE = "20261202T233000Z-zzprobe-82eceb00-1564-43cd-9af1-0c0e631c834f"
 
+#: The display class of a ``labels.json``: the five labels in one line.
+LABELS_LINE = ("external | successor:none | parity:latest | "
+               "activity:inactive | moved:not_moved")
+
+#: The derived facts of one run, as :mod:`gleam.core.serve.facts` texts them.
+DURATION = "7m 19s"
+MODEL = "qwen/qwen3.5-9b · http://127.0.0.1:1234/v1"
+RUN = ("27/48 rounds · 22/48 tool calls · 21 observations · "
+       "25 HTTP requests")
+
 #: Every character :func:`esc` must neutralise, bare and inside a
 #: text; the escaped form of that text; a closing-tag payload.
 HOSTILE = "<&>\"'"
@@ -89,7 +99,8 @@ def make_rows() -> list[dict]:
 
 def view(**changes) -> dict:
     """One C4 run view -- a completed nas run with a validated report,
-    the sixteen keys of contract C4; ``changes`` override keys."""
+    no derived facts and no labels record, the twenty-one keys of
+    contract C4; ``changes`` override keys."""
     return {
         "run_id": NAS,
         "package": "nas",
@@ -98,6 +109,11 @@ def view(**changes) -> dict:
         "status_detail": None,
         "started_at": "2026-12-02T13:38:58Z",
         "finished_at": "2026-12-02T13:44:17Z",
+        "duration": None,
+        "model": None,
+        "run": None,
+        "detail": None,
+        "labels": None,
         "state": "completed",
         "running": False,
         "report_valid": True,
@@ -841,7 +857,8 @@ class RunPageTest(PageCase):
                     (["band", f"is-{state}"], word))
 
     def test_facts_follow_the_contract_order(self):
-        html, root = self.page(errors=["one", "two"])
+        html, root = self.page(errors=["one", "two"], labels=LABELS_LINE,
+                               duration=DURATION, model=MODEL, run=RUN)
         section = root.find("section", id="summary")
         self.assertIs(section.parent, root.find("main"))
         self.assertEqual((section.classes, section.find("h2").text),
@@ -849,18 +866,94 @@ class RunPageTest(PageCase):
         self.assertEqual(section.find("dl").classes, ["facts"])
         self.assertEqual(
             labels(section),
-            ["Package", "Started at", "Ended at", "Summary",
-             "Uncertainties", "Errors", "Raw report"])
+            ["Package", "Started at", "Ended at", "Duration", "Model",
+             "Run", "Labels", "Summary", "Uncertainties", "Errors",
+             "Raw report"])
         cells = dict(facts(section))
         self.assertEqual(
             [cells[label].text for label in ("Package", "Started at",
-                                             "Ended at", "Summary",
-                                             "Uncertainties")],
+                                             "Ended at", "Duration",
+                                             "Model", "Run", "Labels",
+                                             "Summary", "Uncertainties")],
             ["nas", "2026-12-02T13:38:58Z", "2026-12-02T13:44:17Z",
+             DURATION, MODEL, RUN, f"{LABELS_LINE} [raw]",
              "nas 1.9.7 is orphaned upstream.", "Few lineage checks."])
         self.assertIn(
             "<dl class=\"facts\">\n<dt>Package</dt><dd>nas</dd>\n"
             "<dt>Started at</dt><dd>2026-12-02T13:38:58Z</dd>", html)
+        # the display class as text, its record one [raw] link away
+        self.assertIn(
+            f"<dt>Labels</dt><dd>{LABELS_LINE} "
+            f'<a class="raw" href="/runs/{NAS}/file?path=labels.json">'
+            "[raw]</a></dd>", html)
+
+    def test_derived_facts_need_the_document_to_carry_them(self):
+        section = self.section("summary")
+        self.assertNotIn("Duration", labels(section))
+        self.assertNotIn("Model", labels(section))
+        self.assertNotIn("Run", labels(section))
+
+    def test_status_row_stands_in_for_the_summary_without_a_valid_report(
+            self):
+        section = self.section(
+            "summary", status="invalid-report", state="failed",
+            report_valid=False, summary="a draft", uncertainties=None,
+            detail="finish_investigation rejected 5 times")
+        self.assertEqual(labels(section),
+                         ["Package", "Started at", "Ended at", "Status",
+                          "Raw report"])
+        self.assertEqual(dict(facts(section))["Status"].text,
+                         "finish_investigation rejected 5 times")
+        self.assertNotIn("a draft", section.text)
+
+    def test_status_row_is_hidden_with_a_valid_report_or_no_detail(self):
+        validated = self.section("summary", detail="finish accepted")
+        self.assertNotIn("Status", labels(validated))
+        failed = self.section("summary", status="model-error",
+                              state="failed", report_valid=False,
+                              summary=None, uncertainties=None)
+        self.assertNotIn("Status", labels(failed))
+
+    def test_derived_facts_are_escaped(self):
+        html, root = self.page(duration=HOSTILE_TEXT, model=HOSTILE_TEXT,
+                               run=HOSTILE_TEXT, detail=HOSTILE_TEXT)
+        cells = dict(facts(root.find("section", id="summary")))
+        for label in ("Duration", "Model", "Run"):
+            self.assertEqual(cells[label].text, HOSTILE_TEXT, label)
+        self.assertEqual(html.count(f">{ESCAPED}</dd>"), 3)
+        failed, root = self.page(status="budget-exhausted", state="failed",
+                                 report_valid=False, detail=HOSTILE_TEXT)
+        self.assertEqual(
+            dict(facts(root.find("section", id="summary")))["Status"].text,
+            HOSTILE_TEXT)
+        self.assertIn(f">{ESCAPED}</dd>", failed)
+
+    def test_labels_row_needs_a_labels_record(self):
+        # No labels.json: no row, wherever the run stands.
+        for changes in ({}, {"status": "invalid-report", "state": "failed",
+                             "report_valid": False}):
+            with self.subTest(changes=changes):
+                section = self.section("summary", **changes)
+                self.assertNotIn("Labels", labels(section))
+
+    def test_labels_row_follows_started_at_while_the_run_is_running(self):
+        # The record lands just before run.json: a page rendered in
+        # that moment shows it where Ended at will be.
+        section = self.section(
+            "summary", labels=LABELS_LINE, status="running",
+            state="running", running=True, finished_at=None,
+            report_valid=False, summary=None, uncertainties=None,
+            raw_report=False)
+        self.assertEqual(labels(section),
+                         ["Package", "Started at", "Labels", "Raw report"])
+        self.assertEqual(dict(facts(section))["Labels"].text,
+                         f"{LABELS_LINE} [raw]")
+
+    def test_labels_text_is_escaped(self):
+        html, root = self.page(labels=HOSTILE_TEXT)
+        cell = dict(facts(root.find("section", id="summary")))["Labels"]
+        self.assertEqual(cell.text, f"{HOSTILE_TEXT} [raw]")
+        self.assertIn(f">{ESCAPED} <a class=\"raw\"", html)
 
     def test_ended_at_is_omitted_while_running(self):
         # An in-flight run: no report, no raw report, no finish.

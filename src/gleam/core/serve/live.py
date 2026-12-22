@@ -52,8 +52,9 @@ from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping
 
 from gleam.core.model.parse import parse_completion
+from gleam.core.serve.facts import elapsed_text, model_text, run_text
 from gleam.core.serve.query import file_href
-from gleam.core.storage.runstore import LAYOUT_DIRS
+from gleam.core.storage import LABELS_FILE, LAYOUT_DIRS
 
 __all__ = [
     "RUNNING_STATUS",
@@ -724,6 +725,16 @@ def _run_log(run_dir: str) -> list[dict]:
     return log
 
 
+def _labels_of(run_real: str) -> str | None:
+    """The display class in the run's ``labels.json`` -- the review
+    step's one line for its five labels -- or None while the run has
+    no readable record that names one."""
+    doc = _load_json(os.path.join(run_real, LABELS_FILE))
+    display = doc.get("display") if doc else None
+    text = _text(display, "class") if isinstance(display, Mapping) else ""
+    return text.strip() or None
+
+
 def run_view(run_dir: str, run_id: str, doc: Mapping[str, Any] | None,
              now: datetime, *, store: str | None = None) -> dict:
     """The run page's data for one run directory (C4).
@@ -737,6 +748,11 @@ def run_view(run_dir: str, run_id: str, doc: Mapping[str, Any] | None,
     :data:`STALE_AFTER_S` -- whatever status a synthesized document
     claims. ``raw_report`` tells whether ``run.json`` exists.
 
+    ``labels`` is the display class the run's ``labels.json`` names,
+    or None without such a record. ``duration``, ``model``, ``run``
+    (its counts against its limits) and ``detail`` (the status
+    sentence) are derived from the document by
+    :mod:`gleam.core.serve.facts`, None when it lacks them.
     ``summary`` and ``uncertainties`` exist only for a validated
     report (None otherwise), as do ``observations``; ``errors`` is
     the document's list of error strings; ``log`` is the LOG of
@@ -761,14 +777,21 @@ def run_view(run_dir: str, run_id: str, doc: Mapping[str, Any] | None,
     valid = report_is_valid(doc)
     report = doc["final_report"] if valid else {}
     errors = doc.get("errors")
+    started = _stamp(doc.get("started_at"))
+    finished = _stamp(doc.get("finished_at"))
     return {
         "run_id": run_id,
         "package": _text(doc, "package") or "-",
         "task": task,
         "status": status,
         "status_detail": _stamp(doc.get("status_detail")),
-        "started_at": _stamp(doc.get("started_at")),
-        "finished_at": _stamp(doc.get("finished_at")),
+        "started_at": started,
+        "finished_at": finished,
+        "duration": elapsed_text(started, finished),
+        "model": model_text(doc.get("mode")),
+        "run": run_text(doc),
+        "detail": _text(doc, "detail").strip() or None,
+        "labels": _labels_of(run_real),
         "state": state_of(status),
         "running": status == RUNNING_STATUS,
         "report_valid": valid,

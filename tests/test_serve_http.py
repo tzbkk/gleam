@@ -52,6 +52,7 @@ from unittest import mock
 
 from gleam.core.serve import http, live, render
 from tests._fakes import (
+    LABELS_LINE,
     age,
     make_run,
     make_running_dir,
@@ -131,6 +132,10 @@ REPORT = {
 #: The errors an invalid report fixture lists.
 ERRORS = ["quote not verbatim", "url not observed"]
 
+#: The status sentence of an accepted report.
+DETAIL = ("finish_investigation accepted; report validated against "
+          "observed evidence; proposal pending human review")
+
 
 def land(path: str, doc: JSON) -> None:
     """Write ``doc`` to ``path`` ATOMICALLY, the way the store's
@@ -159,6 +164,14 @@ def make_report_run(store: str, run_id: str, validation: str = "ok",
             "final_report_validation": validation,
             "errors": errors if errors is not None else
             ([] if validation == "ok" else ERRORS),
+            "detail": DETAIL if validation == "ok" else
+            "finish_investigation rejected 5 times",
+            "mode": {"model": "qwen/qwen3.5-9b",
+                     "model_base": "http://127.0.0.1:1234/v1"},
+            "counts": {"rounds": 27, "tool_calls": 22, "observations": 2,
+                       "http_requests": 25, "model_errors": 0},
+            "parameters": {"limits": {"max_rounds": 48,
+                                      "max_tool_calls": 48}},
         },
         files=[
             ("rounds/0001.json", json.dumps(ROUND_1)),
@@ -624,6 +637,10 @@ class RunPageTest(PanelCase):
         self.invalid = make_report_run(self.store, "bad1",
                                        validation="failed")
         make_run(self.store, "bare", package="ncdu")
+        # only the validated run went through the review step
+        write_json(os.path.join(self.valid, "labels.json"), {
+            "schema": "gleam.labels/1",
+            "display": {"rule": "display/1", "class": LABELS_LINE}})
         self.start_panel()
 
     def test_validated_report_page(self):
@@ -639,10 +656,19 @@ class RunPageTest(PanelCase):
         self.assertIn(f"<dt>Started at</dt><dd>{STARTED}</dd>", summary)
         self.assertIn("<dt>Ended at</dt><dd>2026-01-02T03:44:17Z</dd>",
                       summary)
+        self.assertIn("<dt>Duration</dt><dd>40m 12s</dd>", summary)
+        self.assertIn("<dt>Model</dt><dd>qwen/qwen3.5-9b · "
+                      "http://127.0.0.1:1234/v1</dd>", summary)
+        self.assertIn("<dt>Run</dt><dd>27/48 rounds · 22/48 tool calls · "
+                      "2 observations · 25 HTTP requests</dd>", summary)
+        self.assertIn(f"<dt>Labels</dt><dd>{LABELS_LINE} "
+                      '<a class="raw" href="/runs/r1/file?path=labels.json">'
+                      "[raw]</a></dd>", summary)
         self.assertIn("<dt>Summary</dt><dd>Upstream moved.", summary)
         self.assertIn("<dt>Uncertainties</dt><dd>Few checks.</dd>",
                       summary)
         self.assertNotIn("<dt>Errors</dt>", summary)
+        self.assertNotIn("<dt>Status</dt>", summary)
         self.assertIn("<dt>Raw report</dt><dd>"
                       '<a href="/runs/r1/file?path=run.json">run.json'
                       "</a></dd>", summary)
@@ -675,6 +701,9 @@ class RunPageTest(PanelCase):
         summary = section(text, "summary")
         self.assertNotIn("<dt>Summary</dt>", summary)
         self.assertNotIn("<dt>Uncertainties</dt>", summary)
+        self.assertNotIn("<dt>Labels</dt>", summary)
+        self.assertIn("<dt>Status</dt><dd>finish_investigation rejected 5 "
+                      "times</dd>", summary)
         self.assertIn("<dt>Errors</dt><dd><ul class=\"errors\">"
                       "<li>quote not verbatim</li>"
                       "<li>url not observed</li></ul></dd>", summary)
@@ -689,8 +718,12 @@ class RunPageTest(PanelCase):
         text = self.get("/runs/bare")
         summary = section(text, "summary")
         for absent in ("<dt>Summary</dt>", "<dt>Uncertainties</dt>",
-                       "<dt>Errors</dt>"):
+                       "<dt>Errors</dt>", "<dt>Labels</dt>",
+                       "<dt>Model</dt>", "<dt>Run</dt>",
+                       "<dt>Status</dt>"):
             self.assertNotIn(absent, summary)
+        # both stamps are the same stored start: the run took 0s
+        self.assertIn("<dt>Duration</dt><dd>0s</dd>", summary)
         self.assertNotIn('id="observations"', text)
         self.assertIn('<a href="/runs/bare/file?path=run.json">run.json'
                       "</a>", summary)
@@ -711,7 +744,9 @@ class RunPageTest(PanelCase):
         self.assertIn(f"<dt>Started at</dt><dd>{STARTED}</dd>", summary)
         self.assertIn("<dt>Raw report</dt><dd>-</dd>", summary)
         for absent in ("<dt>Ended at</dt>", "<dt>Summary</dt>",
-                       "<dt>Uncertainties</dt>"):
+                       "<dt>Uncertainties</dt>", "<dt>Labels</dt>",
+                       "<dt>Duration</dt>", "<dt>Model</dt>",
+                       "<dt>Run</dt>", "<dt>Status</dt>"):
             self.assertNotIn(absent, summary)
         self.assertTrue(status_line(text).startswith("1 running | 0 failed"
                                                      " | "), status_line(text))
