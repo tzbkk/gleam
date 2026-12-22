@@ -24,7 +24,7 @@ A duration is a number followed by one unit among `s`, `m`, `h`, `d`, `w`: `90m`
 
 The top-level keys of a task file:
 
-- `every` or `interval`: required, exactly one of the two (both or neither is a usage error), a duration (at least 60 s). `every` is a fixed cadence counted from the previous cycle's start. `interval` is the pause after a cycle, counted from its finish: `interval: 90m` starts the next cycle 90 minutes after the last one finished (see Scheduling semantics).
+- `every` or `interval`: required, exactly one of the two, a duration of at least 60 s. Both or neither is a usage error. See Scheduling semantics for their different clocks.
 - `enabled`: optional boolean, default `true`. A disabled task is never scheduled; enable or disable a task by editing its file (there is no UI write, ever).
 - `pre-run`: optional Starlark statements that open every cycle (see Variables and snippets).
 - `run`: required, a non-empty list of steps.
@@ -39,7 +39,7 @@ run:
       package: ncdu
 ```
 
-Parameter keys are the module's flag names in underscore form, as listed in that module's section of the README: `package`, `model`, `model_base`, `no_bts`, `max_rounds` or `datasets` for `investigate`, `start` for `searxng`, and so on; `check` takes no parameter except the optional `run` (`check: {}` validates the whole store). A value is either plain YAML, validated when the task file is loaded with the same rules as the CLI flag (names, types, ranges), or `!starlark <expression>`, a Starlark expression evaluated over the task's variables right before the step runs. A plain YAML list belongs to a repeatable flag such as `datasets` and is never expanded into several runs.
+Parameter keys are the module's flag names in underscore form, as listed by `gleam help MODULE`: `package`, `model`, `model_base`, `no_bts`, `max_rounds` or `datasets` for `investigate`, `start` for `searxng`, and so on; `check` takes no parameter except the optional `run` (`check: {}` validates the whole store). A value is either plain YAML, validated when the task file is loaded with the same rules as the CLI flag (names, types, ranges), or `!starlark <expression>`, a Starlark expression evaluated over the task's variables right before the step runs. A plain YAML list belongs to a repeatable flag such as `datasets` and is never expanded into several runs.
 
 Refused in a task file: `json`, `verbose` and `env_file` for every module; `store` for `check` and `investigate`; `origin` and `model_api_key` for `investigate`. Serve injects `--json` for every child, `--store` for `check` and `investigate`, and its own provenance for `investigate` with `--origin serve/<task>/<step>[/<item>]` (`<step>` is the step's position in `run`, counted from 1; `<item>` is the element when the step ran once per element). A `check` step that sets `run` is the one exception: serve injects no `--store` and the child checks that run directory alone. The model API key is refused as well: a child reads it from `.env` the way any manual run does, never from the task file. A parameter that has no CLI flag (an env-only setting) cannot be set in a task file either.
 
@@ -144,7 +144,11 @@ The scheduler keeps its history in `<store>/gleam-sigma.state.json` (machine-own
 
 ## The HTTP panel
 
-The panel (`gleam sigma`; the command that serves it stays `gleam serve`) is read-only, GET only, no cookies, no auth. Bind it to loopback (the default) and keep it there. Default URL: `http://127.0.0.1:8090`. It has two pages, the runs page at `/` and the run page at `/runs/{run_id}`, plus the plain-text file view behind every raw link; anything else is a redirect or the error page of its status code. Pages are styled by a single inline stylesheet (system fonts, one light color scheme) and carry no external assets: no webfonts, nothing fetched beyond the panel's own routes. The one script is a single inline block per page (the SSE live client, vanilla, no external src); it updates the page in place instead of reloading it, and every feature works without JavaScript, because the filter boxes are a native GET form with native `<datalist>` suggestions. Every page opens with a crimson header that carries the white wordmark and one status line, `N running | N failed | Last activity time: <UTC stamp>`: `running` counts the runs in flight, `failed` every failed run in the store (not only today's), and the stamp is the store's latest change in UTC (`-` for an empty store).
+The panel (`gleam sigma`; the command that serves it stays `gleam serve`) is read-only, GET only, with no cookies or authentication. Bind it to loopback (the default) and keep it there. Default URL: `http://127.0.0.1:8090`.
+
+It has two pages, `/` and `/runs/{run_id}`, plus the plain-text file view behind every raw link; anything else is a redirect or an error page. Pages use system fonts, one light color scheme, one inline stylesheet, and no external assets or webfonts; nothing is fetched beyond the panel's own routes. One inline vanilla SSE script updates pages in place, while every feature also works without JavaScript through native GET forms and `<datalist>` suggestions.
+
+Every page opens with a crimson header and one status line, `N running | N failed | Last activity time: <UTC stamp>`. `running` counts runs in flight, `failed` counts every failed run in the store, and the stamp is the store's latest UTC change (`-` for an empty store).
 
 | Route | What it shows |
 |---|---|
@@ -226,7 +230,7 @@ TimeoutStopSec=45
 WantedBy=default.target
 ```
 
-`gleam serve --stop --store <store>` sends SIGTERM to that store's serve and waits (35 s) for its graceful exit; `gleam serve --status --store <store>` reports its pid and address. Without `--store`, both read the process table: `gleam serve --status` reports every serve process of the current user with the store each was started with, and `gleam serve --stop` stops the one serve that is running — when several run it lists them and refuses (exit 2) rather than guess. Where the platform has no process table, both ask for `--store` (exit 2). Each action combines only with `--store` and `--verbose`.
+From another terminal, `gleam serve --stop --store <store>` requests a graceful stop and `gleam serve --status --store <store>` reports the process. Their process-table fallback, exit codes, and allowed flag combinations are covered under Lifecycle, exit codes.
 
 ## Storage
 

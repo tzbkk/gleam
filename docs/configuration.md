@@ -1,6 +1,6 @@
 # Configuration (.env)
 
-Every module reads an optional `.env` file. Configuration resolution is explicit args, then the `.env` file, then built-in defaults: a CLI flag always wins over an `.env` value, which always wins over the default.
+Except for `serve`, modules read an optional `.env` file. Serve itself reads no `.env`; its child processes read `./.env` from the working directory they inherit, exactly like manually invoked commands. Configuration resolution is explicit args, then the `.env` file, then built-in defaults: a CLI flag always wins over an `.env` value, which always wins over the default.
 
 - Pass `--env-file PATH` to read an explicit file; without it, gleam reads `./.env` in the current directory when present.
 - The process environment is never read. Configuration comes from CLI flags and the `.env` file only.
