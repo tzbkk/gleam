@@ -136,6 +136,9 @@ ERRORS = ["quote not verbatim", "url not observed"]
 DETAIL = ("finish_investigation accepted; report validated against "
           "observed evidence; proposal pending human review")
 
+#: The dynamic version the run document records.
+GLEAM = "0.2.4+git87.gf3e5b1d"
+
 
 def land(path: str, doc: JSON) -> None:
     """Write ``doc`` to ``path`` ATOMICALLY, the way the store's
@@ -168,6 +171,7 @@ def make_report_run(store: str, run_id: str, validation: str = "ok",
             "finish_investigation rejected 5 times",
             "mode": {"model": "qwen/qwen3.5-9b",
                      "model_base": "http://127.0.0.1:1234/v1"},
+            "gleam_version": GLEAM,
             "counts": {"rounds": 27, "tool_calls": 22, "observations": 2,
                        "http_requests": 25, "model_errors": 0},
             "parameters": {"limits": {"max_rounds": 48,
@@ -661,6 +665,7 @@ class RunPageTest(PanelCase):
                       "http://127.0.0.1:1234/v1</dd>", summary)
         self.assertIn("<dt>Run</dt><dd>27/48 rounds · 22/48 tool calls · "
                       "2 observations · 25 HTTP requests</dd>", summary)
+        self.assertIn(f"<dt>Gleam</dt><dd>{GLEAM}</dd>", summary)
         self.assertIn(f"<dt>Labels</dt><dd>{LABELS_LINE} "
                       '<a class="raw" href="/runs/r1/file?path=labels.json">'
                       "[raw]</a></dd>", summary)
@@ -720,7 +725,7 @@ class RunPageTest(PanelCase):
         for absent in ("<dt>Summary</dt>", "<dt>Uncertainties</dt>",
                        "<dt>Errors</dt>", "<dt>Labels</dt>",
                        "<dt>Model</dt>", "<dt>Run</dt>",
-                       "<dt>Status</dt>"):
+                       "<dt>Gleam</dt>", "<dt>Status</dt>"):
             self.assertNotIn(absent, summary)
         # both stamps are the same stored start: the run took 0s
         self.assertIn("<dt>Duration</dt><dd>0s</dd>", summary)
@@ -746,7 +751,8 @@ class RunPageTest(PanelCase):
         for absent in ("<dt>Ended at</dt>", "<dt>Summary</dt>",
                        "<dt>Uncertainties</dt>", "<dt>Labels</dt>",
                        "<dt>Duration</dt>", "<dt>Model</dt>",
-                       "<dt>Run</dt>", "<dt>Status</dt>"):
+                       "<dt>Run</dt>", "<dt>Gleam</dt>",
+                       "<dt>Status</dt>"):
             self.assertNotIn(absent, summary)
         self.assertTrue(status_line(text).startswith("1 running | 0 failed"
                                                      " | "), status_line(text))

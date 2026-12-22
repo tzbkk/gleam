@@ -55,6 +55,7 @@ DURATION = "7m 19s"
 MODEL = "qwen/qwen3.5-9b · http://127.0.0.1:1234/v1"
 RUN = ("27/48 rounds · 22/48 tool calls · 21 observations · "
        "25 HTTP requests")
+GLEAM = "0.2.4+git87.gf3e5b1d"
 
 #: Every character :func:`esc` must neutralise, bare and inside a
 #: text; the escaped form of that text; a closing-tag payload.
@@ -99,8 +100,8 @@ def make_rows() -> list[dict]:
 
 def view(**changes) -> dict:
     """One C4 run view -- a completed nas run with a validated report,
-    no derived facts and no labels record, the twenty-one keys of
-    contract C4; ``changes`` override keys."""
+    no derived facts, no recorded gleam version and no labels record,
+    the twenty-two keys of contract C4; ``changes`` override keys."""
     return {
         "run_id": NAS,
         "package": "nas",
@@ -112,6 +113,7 @@ def view(**changes) -> dict:
         "duration": None,
         "model": None,
         "run": None,
+        "gleam_version": None,
         "detail": None,
         "labels": None,
         "state": "completed",
@@ -858,7 +860,8 @@ class RunPageTest(PageCase):
 
     def test_facts_follow_the_contract_order(self):
         html, root = self.page(errors=["one", "two"], labels=LABELS_LINE,
-                               duration=DURATION, model=MODEL, run=RUN)
+                               duration=DURATION, model=MODEL, run=RUN,
+                               gleam_version=GLEAM)
         section = root.find("section", id="summary")
         self.assertIs(section.parent, root.find("main"))
         self.assertEqual((section.classes, section.find("h2").text),
@@ -867,16 +870,17 @@ class RunPageTest(PageCase):
         self.assertEqual(
             labels(section),
             ["Package", "Started at", "Ended at", "Duration", "Model",
-             "Run", "Labels", "Summary", "Uncertainties", "Errors",
-             "Raw report"])
+             "Run", "Gleam", "Labels", "Summary", "Uncertainties",
+             "Errors", "Raw report"])
         cells = dict(facts(section))
         self.assertEqual(
             [cells[label].text for label in ("Package", "Started at",
                                              "Ended at", "Duration",
-                                             "Model", "Run", "Labels",
-                                             "Summary", "Uncertainties")],
+                                             "Model", "Run", "Gleam",
+                                             "Labels", "Summary",
+                                             "Uncertainties")],
             ["nas", "2026-12-02T13:38:58Z", "2026-12-02T13:44:17Z",
-             DURATION, MODEL, RUN, f"{LABELS_LINE} [raw]",
+             DURATION, MODEL, RUN, GLEAM, f"{LABELS_LINE} [raw]",
              "nas 1.9.7 is orphaned upstream.", "Few lineage checks."])
         self.assertIn(
             "<dl class=\"facts\">\n<dt>Package</dt><dd>nas</dd>\n"
@@ -892,6 +896,7 @@ class RunPageTest(PageCase):
         self.assertNotIn("Duration", labels(section))
         self.assertNotIn("Model", labels(section))
         self.assertNotIn("Run", labels(section))
+        self.assertNotIn("Gleam", labels(section))
 
     def test_status_row_stands_in_for_the_summary_without_a_valid_report(
             self):
@@ -916,11 +921,12 @@ class RunPageTest(PageCase):
 
     def test_derived_facts_are_escaped(self):
         html, root = self.page(duration=HOSTILE_TEXT, model=HOSTILE_TEXT,
-                               run=HOSTILE_TEXT, detail=HOSTILE_TEXT)
+                               run=HOSTILE_TEXT, gleam_version=HOSTILE_TEXT,
+                               detail=HOSTILE_TEXT)
         cells = dict(facts(root.find("section", id="summary")))
-        for label in ("Duration", "Model", "Run"):
+        for label in ("Duration", "Model", "Run", "Gleam"):
             self.assertEqual(cells[label].text, HOSTILE_TEXT, label)
-        self.assertEqual(html.count(f">{ESCAPED}</dd>"), 3)
+        self.assertEqual(html.count(f">{ESCAPED}</dd>"), 4)
         failed, root = self.page(status="budget-exhausted", state="failed",
                                  report_valid=False, detail=HOSTILE_TEXT)
         self.assertEqual(

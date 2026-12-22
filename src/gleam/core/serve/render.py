@@ -333,7 +333,8 @@ def _summary(view: Mapping[str, Any]) -> str:
     """The SUMMARY facts in contract order, each by its presence rule:
     ``Ended at`` only once the run is no longer running;
     ``Duration``, ``Model`` and ``Run`` only when the document let the
-    view derive them; ``Labels`` (the display class, its
+    view derive them; ``Gleam`` only when the document records
+    ``gleam_version``; ``Labels`` (the display class, its
     ``labels.json`` one ``[raw]`` link away) only when the run holds
     that record; ``Summary`` and ``Uncertainties`` only for a
     validated report; ``Status``, the document's status sentence, only
@@ -353,6 +354,8 @@ def _summary(view: Mapping[str, Any]) -> str:
         ("Duration", text(view["duration"]), view["duration"] is not None),
         ("Model", text(view["model"]), view["model"] is not None),
         ("Run", text(view["run"]), view["run"] is not None),
+        ("Gleam", text(view["gleam_version"]),
+         view["gleam_version"] is not None),
         ("Labels", record, labels is not None),
         ("Summary", text(_or_dash(view["summary"])), view["report_valid"]),
         ("Uncertainties", text(_or_dash(view["uncertainties"])),

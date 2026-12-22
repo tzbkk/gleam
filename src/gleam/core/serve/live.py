@@ -752,7 +752,9 @@ def run_view(run_dir: str, run_id: str, doc: Mapping[str, Any] | None,
     or None without such a record. ``duration``, ``model``, ``run``
     (its counts against its limits) and ``detail`` (the status
     sentence) are derived from the document by
-    :mod:`gleam.core.serve.facts`, None when it lacks them.
+    :mod:`gleam.core.serve.facts`, None when it lacks them;
+    ``gleam_version`` is the document's ``gleam_version`` string, None
+    when it records none.
     ``summary`` and ``uncertainties`` exist only for a validated
     report (None otherwise), as do ``observations``; ``errors`` is
     the document's list of error strings; ``log`` is the LOG of
@@ -790,6 +792,7 @@ def run_view(run_dir: str, run_id: str, doc: Mapping[str, Any] | None,
         "duration": elapsed_text(started, finished),
         "model": model_text(doc.get("mode")),
         "run": run_text(doc),
+        "gleam_version": _stamp(doc.get("gleam_version")),
         "detail": _text(doc, "detail").strip() or None,
         "labels": _labels_of(run_real),
         "state": state_of(status),

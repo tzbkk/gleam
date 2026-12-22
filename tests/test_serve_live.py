@@ -588,10 +588,10 @@ class StatusPayloadTest(unittest.TestCase):
                                   "changed": recent})
 
 
-#: The twenty-one keys of the C4 run view.
+#: The twenty-two keys of the C4 run view.
 VIEW_KEYS = {"run_id", "package", "task", "status", "status_detail",
              "started_at", "finished_at", "duration", "model", "run",
-             "detail", "labels", "state", "running",
+             "gleam_version", "detail", "labels", "state", "running",
              "report_valid", "summary", "uncertainties", "errors",
              "raw_report", "observations", "log"}
 
@@ -670,7 +670,7 @@ class RunViewTest(unittest.TestCase):
              "started_at": STAMP_ISO,
              "finished_at": "2026-01-02T03:09:17Z",
              "duration": "5m 12s", "model": None, "run": None,
-             "detail": None,
+             "gleam_version": None, "detail": None,
              "labels": LABELS_LINE,
              "state": "completed", "running": False,
              "report_valid": True, "summary": "Upstream moved.",
@@ -726,15 +726,18 @@ class RunViewTest(unittest.TestCase):
                        "parameters": {"limits": {"max_rounds": 48,
                                                  "max_tool_calls": 48}},
                        "context_truncations": [{"round": 3}],
+                       "gleam_version": "0.2.4+git87.gf3e5b1d",
                        "detail": "finish_investigation accepted"})
             view = live.run_view(run_dir, "run", read_run_json(run_dir),
                                  NOW)
         self.assertEqual(
-            (view["duration"], view["model"], view["run"], view["detail"]),
+            (view["duration"], view["model"], view["run"],
+             view["gleam_version"], view["detail"]),
             ("5m 12s",
              "qwen/qwen3.5-9b · http://127.0.0.1:1234/v1",
              "27/48 rounds · 22/48 tool calls · 21 observations · "
              "25 HTTP requests · 2 model errors · 1 context truncation",
+             "0.2.4+git87.gf3e5b1d",
              "finish_investigation accepted"))
 
     def test_labels_need_a_labels_json_that_names_a_display_class(self):
@@ -770,7 +773,7 @@ class RunViewTest(unittest.TestCase):
              "status": "running", "status_detail": None,
              "started_at": STAMP_ISO, "finished_at": None,
              "duration": None, "model": None, "run": None,
-             "detail": None,
+             "gleam_version": None, "detail": None,
              "labels": None,
              "state": "running", "running": True,
              "report_valid": False, "summary": None,
