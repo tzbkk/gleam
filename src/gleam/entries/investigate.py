@@ -13,17 +13,31 @@ observed evidence, quotes must be verbatim substrings of returned text,
 and GitHub repositories seen in search results or page links must have
 been engaged by the run; rejected drafts get bounded repair attempts
 (--max-report-repairs), and a report that still fails ends the run with
-the invalid-report outcome.
+the invalid-report outcome. The investigator writes the report's summary
+itself, as six items in a fixed order (ORIGIN, VERSION, FORKS, ACTIVITY,
+MOVED, Remaining doubts; a fact the run's tool results do not establish
+is written as Not established). After an accepted report the run ends
+with one review step: fourteen yes/no questions (seven axes, two
+polarities) asked about that summary compose five labels --
+upstream_origin (debian-native, external, debian-only), active_successor
+(active, none), debian_version_parity (latest, behind), upstream_activity
+(active, inactive) and project_moved (moved, not_moved). A label the
+summary does not settle is unknown and one the answers contradict is
+conflict; a failed or incomplete label call, or an invalid yes/no
+answer, makes its label error. The review calls use the same endpoint
+with fixed request settings, are bounded by --model-timeout, are never
+retried, and never change the run status.
 
-Usage: gleam investigate --model NAME --model-base URL [flags]
+Usage: gleam investigate --package NAME --model NAME --model-base URL [flags]
 
---model and --model-base are required at start-up: without them the
-run is rejected (exit 2) before any run directory is created.
+--package, --model and --model-base are required at start-up:
+without them the run is rejected (exit 2) before any run directory
+is created.
 
 Flags, grouped:
 
   Query fields (same meaning as in gleam udd):
-    --package NAME          Debian source package name
+    --package NAME          Debian source package name (required)
     --dataset NAME          dataset in scope for fetch_udd; repeatable
     --release NAME          release filter, e.g. sid or trixie
     --limit N               per-dataset row selection cap, 1..50
@@ -48,8 +62,8 @@ Flags, grouped:
   Model policy:
     --model-max-tokens N    per-round output tokens (default 8192,
                             max 65536)
-    --model-timeout SECONDS per-round model timeout (default 120,
-                            max 600)
+    --model-timeout SECONDS timeout of each model request, the label
+                            calls included (default 120, max 600)
     --model-retries N       retries of a failed model request in the
                             same round (default 2, max 10)
     --search-timeout SECONDS  SearXNG query timeout (default 10,
@@ -127,7 +141,9 @@ Value flags also read from their GLEAM_* .env keys; a flag beats the
 .env value, which beats the default.
 
 Output and exit codes: human-readable text by default; --json switches
-stdout to the Result envelope. ok exits 0; partial, failed, and
+stdout to the Result envelope. The human output prints the report, then
+the labels. data carries the five labels (labels; null when the run
+did not complete). ok exits 0; partial, failed, and
 storage-error results exit 1 (a partial run's evidence is kept);
 usage and configuration errors exit 2 with nothing written.
 
@@ -414,6 +430,12 @@ def render_human(result: Result) -> str:
             lines.append("Model prose preserved (not an accepted report):")
             lines.append(wrap(prose))
             lines.append("")
+    labels = data.get("labels")
+    if labels:
+        lines.append("Labels")
+        for name, value in labels.items():
+            lines.append(f"  {name}: {value}")
+        lines.append("")
     errors = data.get("errors") or []
     for error in errors[:10]:
         lines.append(wrap(f"! {error}", "  ", "    "))

@@ -55,10 +55,23 @@ class ScriptedModel:
     document merge is exercised even with the client doubled.
     """
 
-    def __init__(self, turns):
+    def __init__(self, turns, review=None):
         self.turns = list(turns)
         self.seen_messages = []
         self.audit = None
+        self.review = review
+        self.review_calls: list[tuple] = []
+
+    def complete(self, messages, settings=None):
+        """The tool-less review-step label calls: an optional ``review``
+        callback ``(messages, settings) -> ChatResult``, else
+        ``{"answer": "no"}`` (all pairs UNKNOWN)."""
+
+        self.review_calls.append((json.loads(json.dumps(list(messages))),
+                                  json.loads(json.dumps(settings or {}))))
+        if self.review is not None:
+            return self.review(messages, settings)
+        return prose_result('{"answer": "no"}')
 
     def chat(self, messages, tools=None):
         self.seen_messages.append(json.loads(json.dumps(list(messages))))

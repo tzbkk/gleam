@@ -132,8 +132,9 @@ CHECK_DATA_FIELDS = [
 #: investigate Result data fields (shipped shape).
 INVESTIGATE_DATA_FIELDS = {
     "run_id", "store", "package", "status_detail", "detail", "counts",
-    "final_report", "final_report_validation", "fallback_final_prose",
-    "fact_citation_index", "context_truncations", "errors",
+    "final_report", "final_report_validation", "labels",
+    "fallback_final_prose", "fact_citation_index", "context_truncations",
+    "errors",
 }
 #: serve Result data field ORDER (ordered, not a set; the shutdown
 #: summary of a serve that ran zero cycles and served three

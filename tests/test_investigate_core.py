@@ -2924,6 +2924,13 @@ class _ScriptedModelClient:
         self.endpoint = f"{base.rstrip('/')}/chat/completions"
         self.seen_messages: list[list[dict[str, Any]]] = []
 
+    def complete(self, messages: list[dict[str, Any]],
+                 settings: dict | None = None) -> ChatResult:
+        """The tool-less review-step label calls: ``no`` for every
+        question (all pairs UNKNOWN)."""
+
+        return _prose_turn('{"answer": "no"}')
+
     def chat(self, messages: list[dict[str, Any]]) -> ChatResult:
         snapshot = json.loads(json.dumps(messages))
         self.seen_messages.append(snapshot)

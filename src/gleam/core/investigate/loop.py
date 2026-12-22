@@ -29,6 +29,7 @@ from .prompts import (
     SEARCH_ENGINE, TOOL_POLICY_KEYS, UDD_POLICY_KEYS,
     attempt_document, count_phrase, round_document, user_task,
 )
+from .review import run_review
 from .tools import InvestigateConfig, RuntimeDeps, ToolRuntime
 from .validate import cap_context, collect_dismissals, validate_report
 
@@ -99,6 +100,10 @@ _RUN_NOTES = [
     "the shared HTTP request budget covers fetch/robots requests, "
     "search requests, BTS requests, GitHub client usage and "
     "Repology requests alike; no path bypasses it",
+    "after the report is accepted one review step runs outside the "
+    "round loop: fourteen yes/no questions about the report's own "
+    "summary compose the five labels; unknown, conflict and error pass "
+    "through and a failed review call never changes the run status",
 ]
 
 
@@ -589,6 +594,13 @@ def execute_investigation(
             _storage_error_result(exc, config=cfg, run_id=store.run_id))
 
     terminal = outcome["status"]
+    labels: dict[str, str] | None = None
+    if terminal == "completed" and isinstance(
+            outcome.get("final_report"), dict):
+        labels = run_review(
+            model_client,
+            summary_text=outcome["final_report"]["summary"],
+            report_date=str(store.started_at)[:10])
     outcome_counts: dict[str, int] = {}
     for rec in ctx.records:
         outcome_counts[rec["outcome"]] = (
@@ -632,6 +644,7 @@ def execute_investigation(
         "observation_ids": observation_ids,
         "final_report": outcome["final_report"],
         "final_report_validation": outcome["final_report_validation"],
+        "labels": labels,
         "fallback_final_prose": outcome["fallback_final_prose"],
         "context_truncations": outcome["context_truncations"],
         "fact_citation_index": outcome["fact_citation_index"],
@@ -667,6 +680,7 @@ def execute_investigation(
             "detail": outcome["status_detail"], "counts": counts,
             "final_report": outcome["final_report"],
             "final_report_validation": outcome["final_report_validation"],
+            "labels": labels,
             "fallback_final_prose": outcome["fallback_final_prose"],
             "fact_citation_index": outcome["fact_citation_index"],
             "context_truncations": outcome["context_truncations"],
