@@ -38,7 +38,7 @@ their names; only the distribution name differs.
    exactly one changed golden, `tests/goldens/investigate-completed-ok.json`
    (one line, the id only); review that diff and commit it with the bump.
    ```bash
-   uv run python tests/goldens/regenerate.py
+    uv run --no-sync python tests/goldens/regenerate.py
    git diff --stat tests/goldens/
    ```
    Any other changed golden is a bug to fix, not a release step.
