@@ -4,7 +4,8 @@ Each `investigate` run gets its own directory, created only after all budget and
 
 ```text
 <store>/<UTC-stamp>-<package>-<uuid4>/
-  run.json                     # close-out: identity, status, rounds, observations, labels
+  run.json                     # close-out: identity, status, rounds, observations
+  labels.json                  # review step; only after an accepted report
   rounds/NNNN.json             # one self-contained document per investigation round
   observations/<sha256>.json   # one file per observation; the file name IS the observation id
   fetch_url/<sha256>.json      # normalized source documents, one directory per source
@@ -24,9 +25,31 @@ Each `investigate` run gets its own directory, created only after all budget and
 - `fetch_udd` documents instead carry dataset rows under `extra.datasets`; their observations hold only per-dataset row counts.
 - A robots document stores the exact robots.txt body behind a fetch decision. Its `content_sha256` hashes that body, while the file name hashes the whole document. An observation citing the decision references both the document and body hash, with a null body hash when no body existed.
 
-## Close-out and labels
+## Close-out and `labels.json`
 
-`run.json` also carries `labels`, the five labels the review step composes from the accepted report's own summary (`final_report.summary`). The fourteen review calls are not stored as rounds; `rounds/` holds only the investigation's model rounds.
+`run.json` is the close-out: identity, status, the round summaries, observation ids, and the final report when one was accepted.
+
+After an accepted report, the review step asks fourteen yes/no questions about the report's own summary (`final_report.summary`) and writes `labels.json` at the run root, before `run.json`:
+
+- `schema`: `gleam.labels/1`.
+- `status`: `ok` when all fourteen calls answered yes or no, else `failed`. The labels are composed either way.
+- `question_set`: the `id` of the shipped question set (`v1`) and the sha256 of everything a label call sends: system prompt, template, rule, the questions, and the request settings.
+- `input`: the field the questions were asked about (`final_report.summary`) and its sha256.
+- `model`: the model that answered, the investigation's own.
+- `calls`: fourteen records in question order, each with `axis`, `polarity` (`pos` or `neg`), `answer` (`yes`, `no`, or `null`), and `p_yes`, the yes share of the yes and no logprobs at the answer position (`null` when the endpoint returned no usable logprobs). A call that failed or gave an invalid answer has `answer: null` and an `error` with its `kind` and `message`.
+- `display`: the five label values on one line under `rule` `display/1`, one segment per label in order, for example `external | successor:none | parity:latest | activity:inactive | moved:not_moved`; any `conflict` value prefixes `review | `.
+
+`labels` holds the five labels, each with its `value` and `from`, the axes it is composed from:
+
+| Label | Composed from | Ordinary values |
+|---|---|---|
+| `upstream_origin` | `native`, `external` | `debian-native`, `external`, `debian-only` |
+| `active_successor` | `fork` | `active`, `none` |
+| `debian_version_parity` | `version` | `latest`, `behind` |
+| `upstream_activity` | `activity_g`, `activity_dated` | `active`, `inactive` |
+| `project_moved` | `moved_g` | `moved`, `not_moved` |
+
+Every label can additionally be `unknown`, `conflict`, or `error`. A failed or invalid review call marks the labels composed from its axis `error` and never changes the run status: `run.json` still records `completed`. Review calls are not stored as rounds; `rounds/` holds only the investigation's model rounds. `labels.json` depends on nothing outside its run: the stored summary, the question set named by its hash, and the report date (the `started_at` date in `run.json`) reproduce it.
 
 ## Write behavior
 
