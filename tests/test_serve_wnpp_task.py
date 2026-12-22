@@ -547,18 +547,18 @@ class CapTest(WnppHarness):
     ORDER = ["knews", "openssl", "nas", "htdig", "fpgatools", "lua-md5",
              "yafc", "apcupsd", "dhelp", "gwhois", "wizznic", "sendmail"]
 
-    def test_six_oldest_due_requests_per_cycle_in_since_bug_order(self):
+    def test_eight_oldest_due_requests_per_cycle_in_since_bug_order(self):
         """Twelve due requests, two filed at the same time: a cycle
-        takes the six oldest by ``(since, bug)`` whatever the answer's
-        order, and the next cycle the next six."""
+        takes the eight oldest by ``(since, bug)`` whatever the answer's
+        order, and the next cycle the next four."""
         self.discover(*[row(*request) for request in reversed(self.REQUESTS)])
         cycle = self.run_cycle()
         self.assertEqual((cycle["status"], self.variables()["todo"],
                           self.investigated(cycle)),
-                         ("completed", self.ORDER[:6], self.ORDER[:6]))
+                         ("completed", self.ORDER[:8], self.ORDER[:8]))
         cycle = self.run_cycle(NOW + HOUR)
         self.assertEqual((cycle["status"], self.investigated(cycle)),
-                         ("completed", self.ORDER[6:]))
+                         ("completed", self.ORDER[8:]))
         cycle = self.run_cycle(NOW + 2 * HOUR)
         self.assertEqual((cycle["status"], self.investigated(cycle)),
                          ("completed", []))

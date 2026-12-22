@@ -2,7 +2,7 @@
 # has an open O/RFA/RFH request in WNPP (about 1,200 packages today).
 #
 # One cycle: SearXNG up, index the evidence store, read the current set
-# from UDD, investigate the six oldest requests that are due, record
+# from UDD, investigate the eight oldest requests that are due, record
 # every child's outcome in the task's variables.
 #
 # The store is the record. `check` lists every completed run it holds;
@@ -82,7 +82,7 @@ run:
               and started - failed[r["source"]]["at"]
                   < gaps[min(failed[r["source"]]["attempts"], 4) - 1]
           )
-      ][:6]
+      ][:8]
       todo = [r["source"] for r in todo_rows]
       todo_bugs = {r["source"]: r["bug"] for r in todo_rows}
   - investigate:
