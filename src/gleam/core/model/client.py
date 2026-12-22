@@ -225,6 +225,28 @@ class ModelClient:
             "messages": list(messages),
             "tools": tools,
         }
+        return self._request(payload)
+
+    def complete(self, messages: list,
+                 settings: dict | None = None) -> ChatResult:
+        """One tool-less chat/completions turn with explicit settings.
+
+        The label questions of ``gleam.core.investigate.review`` send
+        their own ``settings`` (temperature, max_tokens,
+        reasoning_effort, response_format, logprobs, ...) and no
+        ``tools`` array; none of the constructor defaults are merged in.
+        Audit record, transport errors, response parsing and the safety
+        gate are those of :meth:`chat`.
+        """
+
+        payload = {
+            "model": self._model,
+            "messages": list(messages),
+            **(settings or {}),
+        }
+        return self._request(payload)
+
+    def _request(self, payload: dict) -> ChatResult:
         started = time.monotonic()
         status: int | None = None
         body = ""

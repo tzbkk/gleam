@@ -175,6 +175,25 @@ class ChatTransportTests(unittest.TestCase):
         # No response_format: tool selection must not stack with it.
         self.assertNotIn("response_format", sent)
 
+    def test_complete_sends_settings_without_tools(self):
+        audit = []
+        settings = {"temperature": 0, "max_tokens": 16,
+                    "reasoning_effort": "none",
+                    "response_format": {"type": "json_schema"}}
+        with _patched_http(200, _choices_body({"content": "ok"})) as hc:
+            _install_fakes(hc)
+            result = _client(audit=audit.append).complete(
+                messages=[{"role": "user", "content": "hi"}],
+                settings=settings)
+        conn = _FakeHTTPConnection.created[0]
+        sent = json.loads(conn.calls[0]["body"])
+        self.assertEqual(sent, {"model": "q", "messages": [
+            {"role": "user", "content": "hi"}], **settings})
+        self.assertNotIn("tools", sent)
+        self.assertIsNone(result.error)
+        self.assertEqual(result.turn.content, "ok")
+        self.assertEqual(audit[0]["request"], sent)
+
     def test_base_prefix_path_joins_endpoint(self):
         with _patched_http(200, _choices_body({"content": "x"})) as hc:
             _install_fakes(hc)
