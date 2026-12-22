@@ -358,7 +358,17 @@ TOOL_SPECS = [
         "parameters": {
             "type": "object",
             "properties": {
-                "summary": {"type": "string"},
+                "summary": {"type": "string",
+                            "description": "Plain text for a reviewer "
+                                           "who must decide what to do "
+                                           "with this package: the six "
+                                           "items of rule (9) in this "
+                                           "order, ORIGIN, VERSION, "
+                                           "FORKS, ACTIVITY, MOVED and "
+                                           "Remaining doubts, each in "
+                                           "its own plain sentence, "
+                                           "each fact only from tool "
+                                           "results of this run."},
                 "candidates": {"type": "array", "items": {
                     "type": "object",
                     "properties": {
