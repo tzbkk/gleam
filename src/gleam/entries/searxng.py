@@ -42,10 +42,10 @@ Flags:
   --search-base URL   base URL to probe (default
                       http://127.0.0.1:8888, the same trusted base
                       investigate uses; .env key GLEAM_SEARCH_BASE)
-   --json              print the machine-readable Result envelope
-   --verbose           narrate progress to stderr (mutually exclusive
-                       with --json)
-   --env-file PATH     explicit .env path (default: ./.env when present)
+  --json              print the machine-readable Result envelope
+  --verbose           narrate progress to stderr (mutually exclusive
+                      with --json)
+  --env-file PATH     explicit .env path (default: ./.env when present)
 
 The module adds no .env key of its own.
 

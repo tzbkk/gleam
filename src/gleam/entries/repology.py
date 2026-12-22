@@ -25,12 +25,12 @@ Flags:
   --repology-max-bytes BYTES      answer byte cap (default 2000000,
                                   range 262144..4194304); a larger
                                   answer is a failure, never parsed
-   --json                          print the machine-readable Result
-                                   envelope
-   --verbose                       narrate progress to stderr (mutually
-                                   exclusive with --json)
-   --env-file PATH                 explicit .env path (default: ./.env
-                                   when present)
+  --json                          print the machine-readable Result
+                                  envelope
+  --verbose                       narrate progress to stderr (mutually
+                                  exclusive with --json)
+  --env-file PATH                 explicit .env path (default: ./.env
+                                  when present)
 
 Value flags also read from their GLEAM_* .env keys; a flag beats the
 .env value, which beats the default. The built-in client skips the

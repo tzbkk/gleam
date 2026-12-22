@@ -35,16 +35,16 @@ Flags:
   --max-rows N       rows kept per --sql statement, 1..5000
                      (default 1000)
   --dsn URL          PostgreSQL DSN (default: the public read-only
-                      mirror, postgresql://udd-mirror.debian.net/udd,
-                      with its published udd-mirror account; .env key
-                      GLEAM_UDD_DSN)
+                     mirror, postgresql://udd-mirror.debian.net/udd,
+                     with its published udd-mirror account; .env key
+                     GLEAM_UDD_DSN)
   --timeout SECONDS  query deadline: socket deadline plus a
                      per-statement budget (default 45)
   --list-datasets    catalog mode switch (see Modes)
-   --json             print the machine-readable Result envelope
-   --verbose          narrate progress to stderr (mutually exclusive
-                      with --json)
-   --env-file PATH    explicit .env path (default: ./.env when present)
+  --json             print the machine-readable Result envelope
+  --verbose          narrate progress to stderr (mutually exclusive
+                     with --json)
+  --env-file PATH    explicit .env path (default: ./.env when present)
 
 Value flags also read from their GLEAM_* .env keys; a flag beats the
 .env value, which beats the default.

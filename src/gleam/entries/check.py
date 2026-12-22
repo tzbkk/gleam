@@ -6,10 +6,14 @@ was found wrong with each problematic run. There is no repair
 function; an empty or missing store is a valid store with zero counts.
 `--store` takes the store ROOT (the directory whose children are run
 directories); `--run` validates exactly one run directory instead.
-Passing one run's own directory to `--store`, or a directory that
-holds no runs at all, is rejected as a usage error (exit 2) instead of
-being misread as a store full of broken runs; so is a `--run` path
-that is not a run directory.
+Passing one run's own directory to `--store` is rejected as a usage
+error (exit 2) instead of being misread as a store full of broken
+runs. So is a directory where no child directory is a run (none holds
+run.json or a run's evidence directories) yet at least one child
+directory is not empty. A missing path, a file, an empty directory,
+and a directory whose child directories are all empty each stay a
+valid store with zero counts. A `--run` path that is not a run
+directory is rejected as well.
 
 Usage: gleam check [flags]
 
@@ -21,10 +25,10 @@ Flags:
                      of a whole store (must contain run.json or the
                      run's evidence directories; cannot be combined
                      with --store)
-   --json             print the machine-readable Result envelope
-   --verbose          narrate progress to stderr (mutually exclusive
-                      with --json)
-   --env-file PATH    explicit .env path (default: ./.env when present)
+  --json             print the machine-readable Result envelope
+  --verbose          narrate progress to stderr (mutually exclusive
+                     with --json)
+  --env-file PATH    explicit .env path (default: ./.env when present)
 
 Value flags also read from their GLEAM_* .env keys; a flag beats the
 .env value, which beats the default.
@@ -39,7 +43,8 @@ nothing under the store is created, modified, or removed.
 Examples:
   python -m gleam check --store runs
   python -m gleam check --store runs --json
-  python -m gleam check --run runs/20260101T000000Z-wizznic-11111111-1111-4111-8111-111111111111
+  python -m gleam check --run \\
+      runs/20260101T000000Z-wizznic-11111111-1111-4111-8111-111111111111
 """
 
 # Dev notes: all classification capability lives in the storage domain;
