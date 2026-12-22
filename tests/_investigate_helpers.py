@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import math
 import os
 import re
 import socket
@@ -129,6 +130,40 @@ def prose_result(text):
     turn = AssistantTurn(content=text, finish_reason="stop",
                          tool_calls=(), safety_failure=False)
     return chat_result(turn)
+
+
+def label_result(answer, p_yes=None):
+    """A label-call answer (``"yes"`` or ``"no"``); with ``p_yes`` the
+    body carries the logprobs that read back as that p(yes). As a real
+    endpoint does, the answer position lists the bare answers first and a
+    ``" no"`` with a leading space much further down."""
+
+    content = json.dumps({"answer": answer})
+    logprobs = None
+    if p_yes is not None:
+        other = "no" if answer == "yes" else "yes"
+        emitted = p_yes if answer == "yes" else 1.0 - p_yes
+        logprobs = {"content": [
+            {"token": "{", "logprob": -14.9, "top_logprobs": []},
+            {"token": " \"answer\"", "logprob": -1.1, "top_logprobs": []},
+            {"token": " \"", "logprob": -0.02, "top_logprobs": []},
+            {"token": answer, "logprob": math.log(emitted), "top_logprobs": [
+                {"token": answer, "logprob": math.log(emitted)},
+                {"token": other, "logprob": math.log(1.0 - emitted)},
+                {"token": "unknown", "logprob": -10.5},
+                {"token": " no", "logprob": -12.2},
+            ]},
+            {"token": "\"}", "logprob": -0.001, "top_logprobs": []},
+        ]}
+    return ChatResult(
+        model="q", endpoint="http://127.0.0.1:1/chat/completions",
+        status=200,
+        body=json.dumps({"choices": [{
+            "message": {"role": "assistant", "content": content},
+            "finish_reason": "stop", "logprobs": logprobs}]}),
+        turn=AssistantTurn(content=content, finish_reason="stop",
+                           tool_calls=(), safety_failure=False),
+        error=None, duration_s=0.0)
 
 
 def transport_error_result(kind="connection-error"):

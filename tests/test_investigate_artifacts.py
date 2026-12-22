@@ -525,7 +525,7 @@ class StoreLayoutEndToEnd(unittest.TestCase):
 
     def test_six_source_run_full_layout_contract(self):
         """The complete layout contract on one real run directory:
-        nine dirs + run.json only, merged round documents
+        nine dirs + labels.json + run.json, merged round documents
         with embedded results, content-addressed evidence files, robots
         provenance, UDD rows externalized, one BTS artifact, no stray
         residue anywhere, and the run classifies valid through the
@@ -536,9 +536,11 @@ class StoreLayoutEndToEnd(unittest.TestCase):
             self.assertEqual(result.kind, "completed")
             run_dir = only_run_dir(store)
 
-            # (1) top level: exactly the nine evidence dirs + run.json
+            # (1) top level: exactly the nine evidence dirs + the
+            # review step's labels.json + run.json
             self.assertEqual(sorted(os.listdir(run_dir)),
-                             sorted(list(LAYOUT_DIRS) + ["run.json"]))
+                             sorted(list(LAYOUT_DIRS)
+                                    + ["labels.json", "run.json"]))
 
             # (2) run.json carries the completion status; rounds[]
             # summaries carry exactly the four keys (no tools_file, no

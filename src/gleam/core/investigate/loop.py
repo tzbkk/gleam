@@ -102,8 +102,9 @@ _RUN_NOTES = [
     "Repology requests alike; no path bypasses it",
     "after the report is accepted one review step runs outside the "
     "round loop: fourteen yes/no questions about the report's own "
-    "summary compose the five labels; unknown, conflict and error pass "
-    "through and a failed review call never changes the run status",
+    "summary compose the five labels, recorded with every call in this "
+    "run's labels.json; unknown, conflict and error pass through and a "
+    "failed review call never changes the run status",
 ]
 
 
@@ -594,11 +595,11 @@ def execute_investigation(
             _storage_error_result(exc, config=cfg, run_id=store.run_id))
 
     terminal = outcome["status"]
-    labels: dict[str, str] | None = None
+    labels_doc: dict | None = None
     if terminal == "completed" and isinstance(
             outcome.get("final_report"), dict):
-        labels = run_review(
-            model_client,
+        labels_doc = run_review(
+            model_client, model=cfg.model,
             summary_text=outcome["final_report"]["summary"],
             report_date=str(store.started_at)[:10])
     outcome_counts: dict[str, int] = {}
@@ -644,7 +645,6 @@ def execute_investigation(
         "observation_ids": observation_ids,
         "final_report": outcome["final_report"],
         "final_report_validation": outcome["final_report_validation"],
-        "labels": labels,
         "fallback_final_prose": outcome["fallback_final_prose"],
         "context_truncations": outcome["context_truncations"],
         "fact_citation_index": outcome["fact_citation_index"],
@@ -654,6 +654,8 @@ def execute_investigation(
     if cfg.origin is not None:
         summary_fields["origin"] = cfg.origin
     try:
+        if labels_doc is not None:
+            store.write_labels(labels_doc)
         store.close_run(status=terminal, **summary_fields)
     except (StorageError, OSError) as exc:
         return finalize(
@@ -680,7 +682,6 @@ def execute_investigation(
             "detail": outcome["status_detail"], "counts": counts,
             "final_report": outcome["final_report"],
             "final_report_validation": outcome["final_report_validation"],
-            "labels": labels,
             "fallback_final_prose": outcome["fallback_final_prose"],
             "fact_citation_index": outcome["fact_citation_index"],
             "context_truncations": outcome["context_truncations"],

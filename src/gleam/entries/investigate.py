@@ -26,7 +26,10 @@ summary does not settle is unknown and one the answers contradict is
 conflict; a failed or incomplete label call, or an invalid yes/no
 answer, makes its label error. The review calls use the same endpoint
 with fixed request settings, are bounded by --model-timeout, are never
-retried, and never change the run status.
+retried, and never change the run status. Their record is the run's
+labels.json: the fourteen calls with their answers and p(yes), the five
+labels with the questions each comes from, and the one-line display
+class.
 
 Usage: gleam investigate --package NAME --model NAME --model-base URL [flags]
 
@@ -142,14 +145,15 @@ Value flags also read from their GLEAM_* .env keys; a flag beats the
 
 Output and exit codes: human-readable text by default; --json switches
 stdout to the Result envelope. The human output prints the report, then
-the labels. data carries the five labels (labels; null when the run
-did not complete). ok exits 0; partial, failed, and
+the labels from the run's labels.json; the Result envelope carries no
+labels. ok exits 0; partial, failed, and
 storage-error results exit 1 (a partial run's evidence is kept);
 usage and configuration errors exit 2 with nothing written.
 
 Storage: each run creates one append-only directory under --store,
 only after all start-up checks pass; a failed write preserves the
-half-written directory so gleam check can report it.
+half-written directory so gleam check can report it. A run that
+completes with an accepted report also holds labels.json.
 
 Examples:
   python -m gleam investigate --package wizznic --store runs \\
@@ -177,13 +181,15 @@ Examples:
 # failed; storage failure -> storage-error with the half-written run
 # directory preserved. EVERY disk write goes through the run store
 # (rounds/NNNN.json per round, observations/, per-source documents,
-# run.json close-out). run() never prints and never terminates;
+# labels.json for an accepted report, run.json close-out). run() never
+# prints and never terminates;
 # main(argv) does bind -> run -> render -> exit via the unified
 # mapper. Structure shared by every entry module: parser / run /
 # render_human / render_json / main.
 
 from __future__ import annotations
 
+import os
 import sys
 import time
 from typing import Any, Sequence
@@ -215,7 +221,7 @@ from gleam.core.sources.github import GithubClient
 from gleam.core.sources.repology import RepologyClient
 from gleam.core.sources.searxng import SearxngClient
 from gleam.core.sources.udd import UddClient
-from gleam.core.storage import utc_now
+from gleam.core.storage import LABELS_FILE, read_labels, utc_now
 from gleam.core.transport import Fetcher
 from gleam.entries._cli import run_entry_main
 from gleam.entries._human import problem_lines, wrap
@@ -380,6 +386,26 @@ def _headline(package: object, summary: str) -> str:
     return cut.rstrip(" ,;:.") + " …"
 
 
+def _labels_lines(data: dict) -> list[str]:
+    """The Labels block of the human output, read from the run's
+    ``labels.json``; empty when the run has none. An unreadable file is
+    reported on its own line."""
+
+    if not (data.get("store") and data.get("run_id")):
+        return []
+    try:
+        document = read_labels(os.path.join(data["store"], data["run_id"]))
+    except (OSError, ValueError) as exc:
+        return [f"Labels: {LABELS_FILE} is unreadable ({exc})", ""]
+    if document is None:
+        return []
+    lines = [f"Labels ({LABELS_FILE})",
+             f"  {document['display']['class']}"]
+    lines.extend(f"  {name}: {label['value']}"
+                 for name, label in document["labels"].items())
+    return lines + [""]
+
+
 def render_human(result: Result) -> str:
     """Human-readable text (stdout whenever ``--json`` is absent)."""
     data = result.data
@@ -430,12 +456,7 @@ def render_human(result: Result) -> str:
             lines.append("Model prose preserved (not an accepted report):")
             lines.append(wrap(prose))
             lines.append("")
-    labels = data.get("labels")
-    if labels:
-        lines.append("Labels")
-        for name, value in labels.items():
-            lines.append(f"  {name}: {value}")
-        lines.append("")
+    lines.extend(_labels_lines(data))
     errors = data.get("errors") or []
     for error in errors[:10]:
         lines.append(wrap(f"! {error}", "  ", "    "))

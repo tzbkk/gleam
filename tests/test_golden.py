@@ -132,7 +132,7 @@ CHECK_DATA_FIELDS = [
 #: investigate Result data fields (shipped shape).
 INVESTIGATE_DATA_FIELDS = {
     "run_id", "store", "package", "status_detail", "detail", "counts",
-    "final_report", "final_report_validation", "labels",
+    "final_report", "final_report_validation",
     "fallback_final_prose", "fact_citation_index", "context_truncations",
     "errors",
 }

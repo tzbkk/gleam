@@ -45,9 +45,8 @@ BTS_BODY_CAP_FLOOR = 200
 BTS_BODY_CAP_CEIL = 2000
 BTS_MSG_CAP = 40
 
-#: Rule (9) (what the report's summary must state) is a frozen experiment
-#: text, the probe15 h1/c1 wording with its framing sentence: replace it
-#: only with a measured replacement.
+#: Rule (9) (what the report's summary must state) is fixed text: replace
+#: it only with a measured replacement.
 INVESTIGATE_SYSTEM_PROMPT = (
     "You are Gleam's investigation agent for a single Debian source "
     "package. You work step by step with tools and must ground every "

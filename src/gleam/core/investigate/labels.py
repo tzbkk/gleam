@@ -1,30 +1,41 @@
 """The label questions and their composition for the review step.
 
-Frozen from probe3/prompts/A4.json (native, external, fork, version) and
-probe11/prompts/A5.json (activity_g, activity_dated, moved_g; candidate A and MG).
-The A5 date placeholders {report_date}, {cutoff} and {cutoff_year} are filled per run.
-Pure: no I/O, no clock.
+Question set v1: seven axes (native, external, fork, version,
+activity_g, activity_dated, moved_g), each asked as a positive and a
+negative claim about the report's summary. The questions, the request
+settings and the composition rules are fixed text: replace one only
+with a measured replacement. The {report_date}, {cutoff} and
+{cutoff_year} placeholders of the activity_dated axis are filled per
+run. Pure: no I/O, no clock.
 """
 
 from __future__ import annotations
 
 import datetime
+import hashlib
 import json
+import math
 
 __all__ = [
     "AXES",
+    "DISPLAY_RULE",
+    "LABEL_AXES",
     "LABEL_NAMES",
     "LABEL_SETTINGS",
+    "QUESTION_SET",
     "QUESTIONS",
     "RULE",
     "SYSTEM",
     "TEMPLATE",
+    "answer_probability",
     "compose_labels",
     "cutoff_of",
+    "display_class",
     "label_messages",
     "pair_value",
     "parse_answer",
     "render",
+    "text_sha256",
 ]
 
 SYSTEM = 'You audit whether a short investigation report supports one claim. Use only the report text, never your own knowledge of the package. Answer from the report.'
@@ -33,14 +44,25 @@ TEMPLATE = 'Report:\n{summary}\n\nRule: {rule}\n\nScope: {scope}\n\nClaim: {clai
 
 RULE = 'Use only this report. Require clear support. Silence, mere speculation, tentative judgments or claims doubted by the narrator do not establish either side. If the report does not state it, the answer is no.'
 
-#: The seven axes asked about the summary: four A4 axes and the three selected A5 axes.
+#: The seven axes asked about the summary, each as a positive and a
+#: negative claim.
 AXES = ("native", "external", "fork", "version", "activity_g", "activity_dated", "moved_g")
 
 #: The five composed labels, in result order.
 LABEL_NAMES = ("upstream_origin", "active_successor", "debian_version_parity",
                "upstream_activity", "project_moved")
 
-#: The frozen label request settings of probe10/common10.label_request (labeler A).
+#: The axes each label is composed from; the groups do not overlap.
+LABEL_AXES = {
+    "upstream_origin": ("native", "external"),
+    "active_successor": ("fork",),
+    "debian_version_parity": ("version",),
+    "upstream_activity": ("activity_g", "activity_dated"),
+    "project_moved": ("moved_g",),
+}
+
+#: The request settings of every label call: no sampling, at most the
+#: one answer object, and the logprobs p(yes) is read from.
 LABEL_SETTINGS = {
     "temperature": 0,
     "presence_penalty": 0,
@@ -65,8 +87,8 @@ LABEL_SETTINGS = {
     "top_logprobs": 20,
 }
 
-#: axis -> the frozen scope, the positive and negative claim, the evidence requirements,
-#: and the worked examples (the A4 template text unchanged).
+#: axis -> the scope, the positive and negative claim, the evidence each
+#: answer requires, and the worked examples.
 QUESTIONS = {
     'native': {
         'scope': 'Debian package format only. Debian maintenance alone does not establish format.',
@@ -126,6 +148,23 @@ QUESTIONS = {
     },
 }
 
+#: Identity of the shipped question set: the ``question_set.id`` of
+#: ``labels.json`` and the sha256 of everything a label call sends
+#: (system prompt, template, rule, the seven axes' questions and the
+#: request settings) as canonical JSON with sorted keys.
+QUESTION_SET = {
+    "id": "v1",
+    "sha256": hashlib.sha256(json.dumps(
+        {"system": SYSTEM, "template": TEMPLATE, "rule": RULE,
+         "questions": QUESTIONS, "settings": LABEL_SETTINGS},
+        sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest(),
+}
+
+#: The display rule of ``labels.json`` and, per label in result order,
+#: the prefix of its segment in the display class.
+DISPLAY_RULE = "display/1"
+_DISPLAY_PREFIXES = ("", "successor:", "parity:", "activity:", "moved:")
+
 _PAIR = {
     ("yes", "no"): "TRUE",
     ("no", "yes"): "FALSE",
@@ -149,7 +188,7 @@ def cutoff_of(report_date: str) -> dict:
 
 
 def render(axis: str, polarity: str, summary: str, report_date: str) -> str:
-    """The label question user message: the A4/A5 template rendered for one axis and polarity."""
+    """The label question user message: the template rendered for one axis and polarity."""
 
     spec = QUESTIONS[axis]
     values = cutoff_of(report_date)
@@ -235,7 +274,7 @@ def _activity(verdict: str, dated: str) -> str:
 
 
 def compose_labels(pairs: dict) -> dict:
-    """The five labels from the seven pair values (probe10 / probe11 rules)."""
+    """The five labels from the seven pair values."""
 
     return {
         "upstream_origin": _origin(pairs["native"], pairs["external"]),
@@ -244,3 +283,69 @@ def compose_labels(pairs: dict) -> dict:
         "upstream_activity": _activity(pairs["activity_g"], pairs["activity_dated"]),
         "project_moved": _binary(pairs["moved_g"], "moved", "not_moved"),
     }
+
+
+def text_sha256(text: str) -> str:
+    """The sha256 of a UTF-8 text (``input.sha256`` of ``labels.json``)."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _bare(token: object) -> str:
+    """A logprob token without the JSON delimiters around it."""
+    return str(token).strip().strip('"\\').strip()
+
+
+def _number(value: object) -> float | None:
+    """``value`` as a float when the endpoint sent a number, else None."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    return None
+
+
+def answer_probability(body: str, answer: str) -> float | None:
+    """``p(yes)`` at the answer position of one completion body, or None.
+
+    The answer position is the last response token carrying an
+    alphanumeric character; it must hold ``answer``. ``p(yes)`` is the
+    yes share of the yes and no logprobs at that position. None when
+    the body carries no logprobs, the token is not ``answer``, or yes
+    and no are not among the alternatives.
+    """
+
+    choice = (json.loads(body).get("choices") or [{}])[0]
+    positions = (choice.get("logprobs") or {}).get("content") or []
+    answered = [index for index, item in enumerate(positions)
+                if any(char.isalnum() for char in str(item.get("token", "")))]
+    if not answered:
+        return None
+    last = positions[answered[-1]]
+    if _bare(last.get("token", "")) != answer:
+        return None
+    # One answer has several surface forms ("no", " no"): the likeliest
+    # one is the answer's logprob.
+    logprobs: dict[str, float] = {}
+    candidates = list(last.get("top_logprobs") or []) + [last]
+    for top in candidates:
+        key = _bare(top.get("token", ""))
+        value = _number(top.get("logprob"))
+        if value is not None and value > logprobs.get(key, -math.inf):
+            logprobs[key] = value
+    yes = logprobs.get("yes")
+    no = logprobs.get("no")
+    if yes is None or no is None:
+        return None
+    p_yes = math.exp(yes) / (math.exp(yes) + math.exp(no))
+    return round(p_yes, 4) if math.isfinite(p_yes) else None
+
+
+def display_class(values: dict) -> dict:
+    """``{"rule": ..., "class": ...}``: the five label values on one
+    line, one segment per label in result order, prefixed ``review |``
+    when any label is ``conflict``."""
+
+    line = " | ".join(
+        prefix + values[name]
+        for name, prefix in zip(LABEL_NAMES, _DISPLAY_PREFIXES, strict=True))
+    if "conflict" in values.values():
+        line = "review | " + line
+    return {"rule": DISPLAY_RULE, "class": line}
