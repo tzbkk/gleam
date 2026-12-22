@@ -66,19 +66,9 @@ Each entry in `runs` contains:
 
 ### investigate
 
-Kinds other than `storage-error` carry `run_id`, `store`, `package`, `status_detail`, `detail`, `counts`, `final_report`, `final_report_validation`, `labels`, `fallback_final_prose`, `fact_citation_index`, `context_truncations`, and `errors`.
+Kinds other than `storage-error` carry `run_id`, `store`, `package`, `status_detail`, `detail`, `counts`, `final_report`, `final_report_validation`, `fallback_final_prose`, `fact_citation_index`, `context_truncations`, and `errors`.
 
-`final_report.summary` is the six-item summary written by the investigator. After an accepted report, fourteen yes/no questions about that summary compose `labels`:
-
-| Label | Ordinary values |
-|---|---|
-| `upstream_origin` | `debian-native`, `external`, `debian-only` |
-| `active_successor` | `active`, `none` |
-| `debian_version_parity` | `latest`, `behind` |
-| `upstream_activity` | `active`, `inactive` |
-| `project_moved` | `moved`, `not_moved` |
-
-Every label can additionally be `unknown`, `conflict`, or `error`. `labels` is `null` unless the run completed with an accepted report. A failed review call or invalid answer marks the affected labels `error` and never changes the run status. Review calls use fixed request settings, are bounded by `--model-timeout`, and are never retried.
+`final_report.summary` is the six-item summary written by the investigator. The five labels the review step composes from it are not part of the Result: they are stored in the run's `labels.json`, described in [Evidence store](evidence-store.md). A failed review call or invalid answer never changes the Result's status.
 
 ## Verbose output
 
