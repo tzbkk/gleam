@@ -65,7 +65,7 @@ Validate a whole evidence store or one run directory, read-only, with per-run st
 
 Run a bounded investigation of one package with a local model over an OpenAI-compatible endpoint. Every fact arrives through a model tool call, and the final report's URLs, quotes, and GitHub claims are checked against the evidence actually exposed to the model.
 
-The investigator writes a six-item decision summary: ORIGIN, VERSION, FORKS, ACTIVITY, MOVED, and Remaining doubts. After the report is accepted, a separate review step composes five labels from that summary: `upstream_origin`, `active_successor`, `debian_version_parity`, `upstream_activity`, and `project_moved`. Unsettled, contradictory, and failed-or-invalid review outcomes remain explicit, and review failures never change the investigation's run status.
+The investigator writes a six-item decision summary: ORIGIN, VERSION, FORKS, ACTIVITY, MOVED, and Remaining doubts. After the report is accepted, a separate review step composes five labels from that summary: `upstream_origin`, `active_successor`, `debian_version_parity`, `upstream_activity`, and `project_moved`. Unsettled, contradictory, and failed-or-invalid review outcomes remain explicit, and review failures never change the investigation's run status. The labels, with the record of every review call, are stored in the run's `labels.json`.
 
 Runs are append-only and keep their rounds, observations, source documents, and final labels in the evidence store. See `gleam help investigate`, [Evidence store](docs/evidence-store.md), [Result JSON](docs/result-json.md), and [Security boundaries](docs/security-boundaries.md).
 
