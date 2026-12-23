@@ -30,10 +30,10 @@ __all__ = [
     "render_argv",
 ]
 
-#: The modules a task step may run, in canonical order; the six
+#: The modules a task step may run, in canonical order; the seven
 #: request-field entries (serve/help/version are not schedulable).
 SERVE_RUNNABLE_MODULES: tuple[str, ...] = (
-    "udd", "bts", "repology", "check", "investigate", "searxng"
+    "udd", "bts", "repology", "metadata", "check", "investigate", "searxng"
 )
 MODULES: tuple[str, ...] = SERVE_RUNNABLE_MODULES
 

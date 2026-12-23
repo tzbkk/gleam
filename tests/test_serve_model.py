@@ -50,8 +50,8 @@ class ModuleParamsTest(unittest.TestCase):
 
     def test_covers_exactly_the_serve_modules(self):
         self.assertEqual(
-            MODULES, ("udd", "bts", "repology", "check", "investigate",
-                      "searxng"))
+            MODULES, ("udd", "bts", "repology", "metadata", "check",
+                      "investigate", "searxng"))
         for module in MODULES:
             with self.subTest(module=module):
                 params = module_params(module)
@@ -62,7 +62,8 @@ class ModuleParamsTest(unittest.TestCase):
         self.assertIs(MODULES, SERVE_RUNNABLE_MODULES)
         self.assertEqual(
             SERVE_RUNNABLE_MODULES,
-            ("udd", "bts", "repology", "check", "investigate", "searxng"))
+            ("udd", "bts", "repology", "metadata", "check", "investigate",
+             "searxng"))
 
     def test_params_are_the_spec_objects_by_name(self):
         for module in SERVE_RUNNABLE_MODULES:

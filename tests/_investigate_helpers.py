@@ -210,7 +210,8 @@ def finish_from_messages(call_id="c-finish"):
         if not obs_id or not url:
             raise AssertionError("no citable udd evidence in messages")
         report = {
-            "summary": "upstream presence found",
+            "summary": "Human brief: upstream presence found.",
+            "label_prompt": "upstream presence found",
             "candidates": [{
                 "url": url,
                 "why": "homepage in the UDD sources row",
@@ -229,6 +230,7 @@ def finish_from_messages(call_id="c-finish"):
 def forged_finish_turn(call_id):
     report = {
         "summary": "forged report",
+        "label_prompt": "forged report",
         "candidates": [{
             "url": "https://unobserved.example/forged",
             "why": "from model memory",
@@ -253,7 +255,8 @@ def finish_citing_udd(call_id="s-fin"):
             if payload.get("source_kind") != "udd-mirror-readonly-rows":
                 continue
             report = {
-                "summary": "upstream presence found",
+                "summary": "Human brief: upstream presence found.",
+                "label_prompt": "upstream presence found",
                 "candidates": [{
                     "url": "https://wizznic.example/upstream",
                     "why": "homepage in the UDD sources row",
@@ -637,7 +640,8 @@ def gate_ctx(search_client=None, fetcher=None, *, deps=None,
 def report_citing_search(payload, url="https://github.com/BratishkaErik/ncdu",
                          quote=None):
     return {
-        "summary": "upstream presence found",
+        "summary": "Human brief: upstream presence found.",
+        "label_prompt": "upstream presence found",
         "candidates": [{
             "url": url,
             "why": "repository seen in search results",

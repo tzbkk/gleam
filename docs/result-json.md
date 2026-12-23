@@ -41,6 +41,7 @@ The stable kind vocabulary is:
 | `udd` | `list-datasets`, `query-result`, `sql-result` |
 | `bts` | `bug-result` |
 | `repology` | `repology-result` |
+| `metadata` | `metadata-result` |
 | `check` | `store-valid`, `store-incomplete`, `store-error` |
 | `investigate` | `completed`, `partial`, `no-final-report`, `invalid-report`, `model-error`, `storage-error` |
 | `searxng` | `searxng-started`, `searxng-stopped`, `searxng-validated` |
@@ -51,6 +52,10 @@ The stable kind vocabulary is:
 ### udd
 
 The `sql-result` kind carries `action`, `statements`, `row_count`, `truncated`, `more_available`, and `provenance`. Each entry in `statements` carries `sql`, `columns`, `rows`, `row_count`, `limit`, `more_available`, and `hidden_row_count`.
+
+### metadata
+
+All metadata results carry `action` (`metadata`), `source`, `version`, `component`, `base_url`, `documents`, and `note`. `documents` maps `changelog` and `copyright` to a fixed field set: `status`, `url`, `final_url`, `http_status`, `content_sha256`, `content_bytes`, `body_truncated`, `robots`, `digest`, and `error`. Both documents are fetched in one call: one successful document and one failure is `partial`, both failing is `failed`, and a failed document's error also appears in `errors`. A 404 means the version is not in the archive metadata tree (unknown), never absence.
 
 ### check
 
@@ -68,7 +73,7 @@ Each entry in `runs` contains:
 
 Kinds other than `storage-error` carry `run_id`, `store`, `package`, `status_detail`, `detail`, `counts`, `final_report`, `final_report_validation`, `fallback_final_prose`, `fact_citation_index`, `context_truncations`, and `errors`.
 
-`final_report.summary` is the six-item summary written by the investigator. The five labels the review step composes from it are not part of the Result: they are stored in the run's `labels.json`, described in [Evidence store](evidence-store.md). A failed review call or invalid answer never changes the Result's status.
+`final_report.summary` is the human-readable brief written by the investigator for the reviewer; `final_report.label_prompt` is the deterministic six-item input for the automated label review. The five labels the review step composes from `label_prompt` are not part of the Result: they are stored in the run's `labels.json`, described in [Evidence store](evidence-store.md). A failed review call or invalid answer never changes the Result's status.
 
 ## Verbose output
 

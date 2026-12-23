@@ -475,10 +475,12 @@ class SuccessPathTests(unittest.TestCase):
 
     SRC_ROW = ("wizznic", "1.0-1", "sid", "QA", "https://wz.example", "",
                "git", "https://salsa.example/w/wizznic.git",
-               "https://salsa.example/w/wizznic", "games", "extra")
+               "https://salsa.example/w/wizznic", "games", "extra",
+               "main")
     SRC_ROW2 = ("wizznic", "1.0-1", "trixie", "QA", "https://wz.example",
                 "", "git", "https://salsa.example/w/wizznic.git",
-                "https://salsa.example/w/wizznic", "games", "extra")
+                "https://salsa.example/w/wizznic", "games", "extra",
+                "main")
     BC_ROW = ("wizznic", "2", "9")
 
     def _run(self, script, **kwargs):

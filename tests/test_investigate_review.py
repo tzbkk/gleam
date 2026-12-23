@@ -35,10 +35,14 @@ from tests._investigate_helpers import (
 )
 from gleam.core.model import AssistantTurn
 
-#: The investigator's summary of the finish turn that
+#: The investigator's label_prompt of the finish turn that
 #: ``finish_from_messages`` builds: the one text every label question
 #: is asked about.
 INVESTIGATOR_SUMMARY = "upstream presence found"
+
+#: The human-facing summary the same finish turn carries; review must
+#: not read it.
+HUMAN_SUMMARY = "Human brief: upstream presence found."
 
 #: p(yes) each scripted answer carries when the test asks for logprobs.
 P_YES = {"yes": 0.875, "no": 0.125}
@@ -266,7 +270,7 @@ class ReviewEndToEndTests(unittest.TestCase):
             self.assertEqual(document["calls"], expected)
             self.assertEqual(document["status"], "ok")
 
-    def test_each_question_is_asked_about_the_summary_with_fixed_settings(
+    def test_each_question_is_asked_about_label_prompt_with_fixed_settings(
             self):
         with tempfile.TemporaryDirectory() as store:
             _, script, _ = self._document(
@@ -298,7 +302,7 @@ class ReviewEndToEndTests(unittest.TestCase):
                 "sha256": hashlib.sha256(
                     shipped.encode("utf-8")).hexdigest()})
             self.assertEqual(document["input"], {
-                "field": "final_report.summary",
+                "field": "final_report.label_prompt",
                 "sha256": hashlib.sha256(
                     INVESTIGATOR_SUMMARY.encode("utf-8")).hexdigest()})
             self.assertEqual(document["model"], "q")
@@ -323,8 +327,12 @@ class ReviewEndToEndTests(unittest.TestCase):
             run_doc = read_run_json(only_run_dir(store))
             self.assertNotIn("labels", run_doc)
             self.assertEqual(run_doc["final_report"]["summary"],
+                             HUMAN_SUMMARY)
+            self.assertEqual(run_doc["final_report"]["label_prompt"],
                              INVESTIGATOR_SUMMARY)
             self.assertEqual(result.data["final_report"]["summary"],
+                             HUMAN_SUMMARY)
+            self.assertEqual(result.data["final_report"]["label_prompt"],
                              INVESTIGATOR_SUMMARY)
 
     def test_unanswered_call_is_recorded_and_fails_only_its_label(self):

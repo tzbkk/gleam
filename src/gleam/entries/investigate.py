@@ -2,7 +2,7 @@
 
 A local model on any OpenAI-compatible endpoint investigates one Debian
 package by calling tools -- fetch_url, search_web, github, fetch_bug,
-fetch_udd, read_evidence, repology, inspect_report_state,
+fetch_udd, fetch_metadata, read_evidence, repology, inspect_report_state,
 validate_report_draft, finish_investigation -- under hard budgets, and
 writes a final report proposed for human review; nothing is ever
 confirmed automatically and no action is ever executed. Nothing is
@@ -13,17 +13,19 @@ observed evidence, quotes must be verbatim substrings of returned text,
 and GitHub repositories seen in search results or page links must have
 been engaged by the run; rejected drafts get bounded repair attempts
 (--max-report-repairs), and a report that still fails ends the run with
-the invalid-report outcome. The investigator writes the report's summary
-itself, as six items in a fixed order (ORIGIN, VERSION, FORKS, ACTIVITY,
+the invalid-report outcome. The investigator writes two text fields:
+summary for a human Debian reviewer (a short, plain-language brief of
+the findings and doubts) and label_prompt for the automated label
+review, in a fixed six-item order (ORIGIN, VERSION, FORKS, ACTIVITY,
 MOVED, Remaining doubts; a fact the run's tool results do not establish
 is written as Not established). After an accepted report the run ends
 with one review step: fourteen yes/no questions (seven axes, two
-polarities) asked about that summary compose five labels --
+polarities) asked about label_prompt compose five labels --
 upstream_origin (debian-native, external, debian-only), active_successor
 (active, none), debian_version_parity (latest, behind), upstream_activity
-(active, inactive) and project_moved (moved, not_moved). A label the
-summary does not settle is unknown and one the answers contradict is
-conflict; a failed or incomplete label call, or an invalid yes/no
+(active, inactive) and project_moved (moved, not_moved). A label
+label_prompt does not settle is unknown and one the answers contradict
+is conflict; a failed or incomplete label call, or an invalid yes/no
 answer, makes its label error. The review calls use the same endpoint
 with fixed request settings, are bounded by --model-timeout, are never
 retried, and never change the run status. Their record is the run's
@@ -130,6 +132,7 @@ Flags, grouped:
     --no-udd                disable fetch_udd fetches (the dataset
                             catalog stays available)
     --no-repology           disable the repology tool
+    --no-metadata           disable the fetch_metadata tool
 
   Output:
     --origin TEXT           provenance free text recorded verbatim as
@@ -218,6 +221,7 @@ from gleam.core.model import ModelClient
 from gleam.core.result import Result, UsageError
 from gleam.core.sources.bts import BtsClient
 from gleam.core.sources.github import GithubClient
+from gleam.core.sources.metadata import MetadataClient
 from gleam.core.sources.repology import RepologyClient
 from gleam.core.sources.searxng import SearxngClient
 from gleam.core.sources.udd import UddClient
@@ -280,6 +284,7 @@ def _entry_runtime_deps() -> RuntimeDeps:
         bts_client_cls=lambda *a, **kw: BtsClient(*a, **kw),
         udd_client_cls=lambda *a, **kw: UddClient(*a, **kw),
         repology_client_cls=lambda *a, **kw: RepologyClient(*a, **kw),
+        metadata_client_cls=lambda *a, **kw: MetadataClient(*a, **kw),
         utc_now=lambda: utc_now(),
         sleep=lambda seconds: time.sleep(seconds),
     )

@@ -259,7 +259,8 @@ def uncovered_github_repos(discovered: dict[str, str],
 
 CANDIDATE_KEYS = {"url", "why", "supporting_obs_ids", "quote", "uncertainty"}
 DISMISSED_LINK_KEYS = {"url", "reason"}
-REPORT_KEYS = {"summary", "candidates", "uncertainties", "fact_evidence",
+REPORT_KEYS = {"summary", "label_prompt", "candidates", "uncertainties",
+               "fact_evidence",
                "dismissed_links"}
 
 
@@ -444,6 +445,9 @@ def validate_report(report, ctx: ValidationContext) -> list[str]:
     if not isinstance(report.get("summary"), str) \
             or not report["summary"].strip():
         problems.append("summary must be a non-empty string")
+    if not isinstance(report.get("label_prompt"), str) \
+            or not report["label_prompt"].strip():
+        problems.append("label_prompt must be a non-empty string")
     if not isinstance(report.get("uncertainties"), str):
         problems.append("uncertainties must be a string")
     candidates = report.get("candidates")

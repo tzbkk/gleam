@@ -28,14 +28,15 @@ from gleam.entries import version as version_entry
 from gleam.router import ROUTE_MODULES, dispatch
 from tests._helpers import capture_run as run_main
 
-MODULES = ("udd", "bts", "repology", "check", "investigate", "searxng",
-           "serve", "help", "version")
+MODULES = ("udd", "bts", "repology", "metadata", "check", "investigate",
+           "searxng", "serve", "help", "version")
 # Real flags from each module's parser surface; help (positional only)
 # and version (no fields) define none.
 PRIMARY_FLAGS = {
     "udd": "--list-datasets",
     "bts": "--bug-id",
     "repology": "--project",
+    "metadata": "--source",
     "check": "--store",
     "investigate": "--max-report-repairs",
     "searxng": "--start",

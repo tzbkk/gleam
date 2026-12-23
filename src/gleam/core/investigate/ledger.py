@@ -456,6 +456,7 @@ class EvidenceLedger:
             "bts",
             "udd",
             "repology-api",
+            "metadata",
         ):
             qualifying = {
                 norm_url(u)

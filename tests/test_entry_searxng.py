@@ -74,8 +74,8 @@ from tests.test_searxng_validate import (
     search_result,
 )
 
-NINE_MODULES = ("udd", "bts", "repology", "check", "investigate",
-                "searxng", "serve", "help", "version")
+NINE_MODULES = ("udd", "bts", "repology", "metadata", "check",
+                "investigate", "searxng", "serve", "help", "version")
 
 LIFECYCLE = "gleam.core.sources.searxng.lifecycle"
 VALIDATE = "gleam.core.sources.searxng.validate"

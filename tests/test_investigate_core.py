@@ -32,6 +32,7 @@ from gleam.core.investigate import (
     loop,
     prompts,
     tools,
+    tools_metadata,
     tools_sources,
     tools_web,
 )
@@ -80,6 +81,7 @@ from gleam.core.investigate.tools import (
     RuntimeDeps,
     ToolRuntime,
 )
+from gleam.core.investigate.tools_metadata import tool_fetch_metadata
 from gleam.core.investigate.tools_sources import (
     tool_fetch_bug,
     tool_fetch_udd,
@@ -113,6 +115,7 @@ from gleam.core.sources.bts.client import BtsResult
 from gleam.core.sources.bts.errors import BtsError
 from gleam.core.sources.github import GithubClient, GithubPolicy
 from gleam.core.sources.github.client import GithubResult
+from gleam.core.sources.metadata import MetadataClient
 from gleam.core.sources.repology import (
     RepologyClient,
     RepologyError,
@@ -168,6 +171,9 @@ def make_evidence(
 def valid_draft(**overrides: Any) -> dict[str, Any]:
     base: dict[str, Any] = {
         "summary": "Upstream project continues on a new repository.",
+        "label_prompt": "ORIGIN: external. VERSION: not established. "
+                        "FORKS: not established. ACTIVITY: not established. "
+                        "MOVED: moved. Remaining doubts: none.",
         "candidates": [
             {
                 "url": "https://example.org/Project?v=1",
@@ -376,15 +382,17 @@ class ValidateReportCoreTests(unittest.TestCase):
         ctx = StubValidationContext()
         draft = {
             "summary": "   ",
+            "label_prompt": "   ",
             "uncertainties": ["not a string"],
             "candidates": "not-an-array",
             "unexpected_top": True,
         }
         problems = validate_report(draft, ctx)
-        self.assertEqual(len(problems), 4)
+        self.assertEqual(len(problems), 5)
         self.assertTrue(any("report has unknown keys ['unexpected_top']" in p
                             for p in problems))
         self.assertIn("summary must be a non-empty string", problems)
+        self.assertIn("label_prompt must be a non-empty string", problems)
         self.assertIn("uncertainties must be a string", problems)
         self.assertIn("candidates must be an array", problems)
 
@@ -401,6 +409,7 @@ class ValidateReportCoreTests(unittest.TestCase):
         )
         draft = {
             "summary": "Draft with malformed candidates.",
+            "label_prompt": "Draft label prompt.",
             "uncertainties": "None.",
             "candidates": [
                 "not-a-dict",
@@ -489,6 +498,7 @@ class ValidateReportCoreTests(unittest.TestCase):
         )
         empty_draft = {
             "summary": "s",
+            "label_prompt": "p",
             "uncertainties": "u",
             "candidates": [{
                 "url": "https://example.org/missing",
@@ -503,6 +513,7 @@ class ValidateReportCoreTests(unittest.TestCase):
 
         many_draft = {
             "summary": "s",
+            "label_prompt": "p",
             "uncertainties": "u",
             "candidates": [{
                 "url": "https://example.org/missing",
@@ -579,6 +590,7 @@ class ValidateReportCoreTests(unittest.TestCase):
         )
         draft = {
             "summary": "s",
+            "label_prompt": "p",
             "uncertainties": "u",
             "candidates": [{
                 "url": "https://example.org/a",
@@ -704,6 +716,7 @@ def make_user_task(**overrides: Any) -> str:
         "bts_enabled": True,
         "github_enabled": True,
         "repology_enabled": True,
+        "metadata_enabled": True,
     }
     kwargs.update(overrides)
     return user_task("wizznic", **kwargs)
@@ -766,6 +779,8 @@ class UserTaskTests(unittest.TestCase):
         self.assertNotEqual(baseline, make_user_task(udd_enabled=False))
         self.assertNotEqual(
             baseline, make_user_task(repology_enabled=False))
+        self.assertNotEqual(
+            baseline, make_user_task(metadata_enabled=False))
 
 
 class AttemptDocumentTests(unittest.TestCase):
@@ -963,6 +978,8 @@ class PackageReExportTests(unittest.TestCase):
         "tool_validate_report_draft",
     )
 
+    PLANNED_TOOLS_METADATA_SYMBOLS = ("tool_fetch_metadata",)
+
     PLANNED_TOOLS_SOURCES_SYMBOLS = (
         "tool_fetch_bug",
         "tool_fetch_udd",
@@ -1007,6 +1024,7 @@ class PackageReExportTests(unittest.TestCase):
             (tools, self.PLANNED_TOOLS_SYMBOLS),
             (tools_web, self.PLANNED_TOOLS_WEB_SYMBOLS),
             (tools_sources, self.PLANNED_TOOLS_SOURCES_SYMBOLS),
+            (tools_metadata, self.PLANNED_TOOLS_METADATA_SYMBOLS),
         )
         for mod, expected in surfaces:
             self.assertEqual(set(mod.__all__), set(expected))
@@ -1665,6 +1683,7 @@ class InvestigateConfigAndRuntimeDepsTests(unittest.TestCase):
         self.assertIs(deps.bts_client_cls, BtsClient)
         self.assertIs(deps.udd_client_cls, UddClient)
         self.assertIs(deps.repology_client_cls, RepologyClient)
+        self.assertIs(deps.metadata_client_cls, MetadataClient)
         self.assertIs(deps.utc_now, core_utc_now)
         self.assertIs(deps.sleep, time.sleep)
         with self.assertRaises(FrozenInstanceError):
@@ -1712,6 +1731,7 @@ class InvestigateConfigAndRuntimeDepsTests(unittest.TestCase):
             bts_control_mode="full",
             no_udd=False,
             no_repology=True,
+            no_metadata=True,
             origin="ci/test",
             verbose=True,
             env_file=".env.custom",
@@ -1723,6 +1743,7 @@ class InvestigateConfigAndRuntimeDepsTests(unittest.TestCase):
         self.assertEqual(cfg.bts_control_mode, "full")
         self.assertTrue(cfg.no_github)
         self.assertTrue(cfg.no_repology)
+        self.assertTrue(cfg.no_metadata)
         self.assertEqual(cfg.origin, "ci/test")
         self.assertEqual(cfg.env_file, ".env.custom")
         self.assertEqual(cfg.repology_max_bytes, 3000000)
@@ -1749,6 +1770,7 @@ class InvestigateConfigAndRuntimeDepsTests(unittest.TestCase):
                 "fetch_bug": tool_fetch_bug,
                 "fetch_udd": tool_fetch_udd,
                 "repology": tool_repology,
+                "fetch_metadata": tool_fetch_metadata,
                 "read_evidence": tool_read_evidence,
                 "inspect_report_state": tool_inspect_report_state,
                 "validate_report_draft": tool_validate_report_draft,
@@ -2133,6 +2155,7 @@ class ToolRuntimeWebToolsTests(unittest.TestCase):
 
         draft = {
             "summary": "Maintained fork confirmed.",
+            "label_prompt": "Maintained fork confirmed.",
             "candidates": [
                 {
                     "url": "https://example.org/p",
@@ -3116,6 +3139,7 @@ class InvestigationLoopCoreTests(unittest.TestCase):
                     "finish_investigation",
                     {
                         "summary": "Upstream confirmed at example.org.",
+                        "label_prompt": "Upstream confirmed at example.org.",
                         "candidates": [
                             {
                                 "url": url,
@@ -3309,6 +3333,7 @@ class InvestigationLoopCoreTests(unittest.TestCase):
                         "finish_investigation",
                         {
                             "summary": "Done after tool cap.",
+                            "label_prompt": "Done after tool cap.",
                             "candidates": [],
                             "uncertainties": "Cap reached.",
                         },
@@ -3366,7 +3391,8 @@ class InvestigationLoopCoreTests(unittest.TestCase):
             bad_finish = _tool_turn(
                 "c-bad",
                 "finish_investigation",
-                {"summary": "Broken", "candidates": "not-a-list"},
+                {"summary": "Broken", "label_prompt": "Broken",
+                 "candidates": "not-a-list"},
             )
             model = _ScriptedModelClient(
                 [bad_finish, bad_finish],
@@ -3423,6 +3449,7 @@ class InvestigationLoopCoreTests(unittest.TestCase):
                         "finish_investigation",
                         {
                             "summary": "Recovered on attempt 4.",
+                            "label_prompt": "Recovered on attempt 4.",
                             "candidates": [],
                             "uncertainties": "Transient errors.",
                         },
@@ -3501,6 +3528,7 @@ class InvestigationLoopCoreTests(unittest.TestCase):
                         "finish_investigation",
                         {
                             "summary": "Finished after context halving.",
+                            "label_prompt": "Finished after context halving.",
                             "candidates": [],
                             "uncertainties": "Body truncated in context.",
                         },
@@ -3513,7 +3541,7 @@ class InvestigationLoopCoreTests(unittest.TestCase):
                 store=store,
                 model_client=model,
                 limits=_default_limits(
-                    max_rounds=3, max_body_chars=20000, max_context_chars=12000
+                    max_rounds=3, max_body_chars=20000, max_context_chars=13000
                 ),
                 truncation=_default_truncation(),
                 round_call=round_call,
@@ -3558,6 +3586,7 @@ class InvestigationLoopCoreTests(unittest.TestCase):
                             "finish_investigation",
                             {
                                 "summary": "Direct core execution ok.",
+                                "label_prompt": "Direct core execution ok.",
                                 "candidates": [],
                                 "uncertainties": "None.",
                             },

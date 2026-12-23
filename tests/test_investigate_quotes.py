@@ -129,7 +129,8 @@ class QuoteVerbatimValidation(unittest.TestCase):
                     {"action": "readme", "owner": "BratishkaErik",
                      "repo": "ncdu"})
             problems = inv.validate_report({
-                "summary": "fork", "uncertainties": "none",
+                "summary": "fork", "label_prompt": "fork",
+                "uncertainties": "none",
                 "candidates": [{
                     "url": "https://github.com/BratishkaErik/ncdu",
                     "why": "maintenance fork",
@@ -173,6 +174,7 @@ class QuoteRejectionNamesHolder(unittest.TestCase):
         to TEXT_B, which page A does not hold."""
         return {
             "summary": "upstream presence found",
+            "label_prompt": "upstream presence found",
             "candidates": [{
                 "url": self.URL_A,
                 "why": "page A describes the tool",
@@ -290,8 +292,8 @@ class QuoteRejectionNamesHolder(unittest.TestCase):
         self.assertIn(self.URL_B, results[3]["problems"][0])
 
     def _draft_without_candidates(self, **extra):
-        return {"summary": "s", "candidates": [], "uncertainties": "none",
-                **extra}
+        return {"summary": "s", "label_prompt": "p", "candidates": [],
+                "uncertainties": "none", **extra}
 
     def test_draft_without_candidates_is_accepted(self):
         """fact_evidence is read after the candidate loop even when

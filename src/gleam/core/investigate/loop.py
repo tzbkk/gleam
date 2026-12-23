@@ -102,9 +102,9 @@ _RUN_NOTES = [
     "Repology requests alike; no path bypasses it",
     "after the report is accepted one review step runs outside the "
     "round loop: fourteen yes/no questions about the report's own "
-    "summary compose the five labels, recorded with every call in this "
-    "run's labels.json; unknown, conflict and error pass through and a "
-    "failed review call never changes the run status",
+    "label_prompt compose the five labels, recorded with every call in "
+    "this run's labels.json; unknown, conflict and error pass through "
+    "and a failed review call never changes the run status",
 ]
 
 
@@ -175,7 +175,8 @@ def run_investigation_loop(
             udd_max_calls=ctx.udd_max_calls, udd_max_rows=ctx.udd_max_rows,
             udd_enabled=ctx.udd_enabled, bts_enabled=ctx.bts_enabled,
             github_enabled=bool(ctx.github_base),
-            repology_enabled=ctx.repology_enabled)},
+            repology_enabled=ctx.repology_enabled,
+            metadata_enabled=ctx.metadata_enabled)},
     ]
     rounds: list[dict[str, Any]] = []
     truncations: list[dict[str, Any]] = []
@@ -563,6 +564,7 @@ def execute_investigation(
         bts_control_mode=cfg.bts_control_mode,
         repology_enabled=not cfg.no_repology,
         repology_base=repology_base, repology_policy=repology_policy,
+        metadata_enabled=not cfg.no_metadata,
         robots_exempt_hosts=cfg.robots_exempt_hosts, verbose=verbose,
         deps=resolved_deps)
     round_call: list[dict[str, Any]] = []
@@ -600,7 +602,7 @@ def execute_investigation(
             outcome.get("final_report"), dict):
         labels_doc = run_review(
             model_client, model=cfg.model,
-            summary_text=outcome["final_report"]["summary"],
+            summary_text=outcome["final_report"]["label_prompt"],
             report_date=str(store.started_at)[:10])
     outcome_counts: dict[str, int] = {}
     for rec in ctx.records:

@@ -29,7 +29,7 @@ The top-level keys of a task file:
 - `pre-run`: optional Starlark statements that open every cycle (see Variables and snippets).
 - `run`: required, a non-empty list of steps.
 
-A step is a mapping whose single module key is one of `udd`, `bts`, `repology`, `check`, `investigate`, `searxng`; its value is the parameter mapping, and an optional `post-run` key holds Starlark statements:
+A step is a mapping whose single module key is one of `udd`, `bts`, `repology`, `metadata`, `check`, `investigate`, `searxng`; its value is the parameter mapping, and an optional `post-run` key holds Starlark statements:
 
 ```yaml
 run:

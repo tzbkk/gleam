@@ -23,7 +23,8 @@ Public surface (consumed by the investigate entry and direct unit tests):
   ``ToolRuntime``, ``InvestigationContext``, ``tool_fetch_url``,
   ``tool_search_web``, ``tool_github``, ``tool_read_evidence``,
   ``tool_inspect_report_state``, ``tool_validate_report_draft``,
-  ``tool_fetch_bug``, ``tool_fetch_udd``, ``tool_repology``,
+  ``tool_fetch_bug``, ``tool_fetch_udd``, ``tool_fetch_metadata``,
+  ``tool_repology``,
   ``udd_effective_limit``, ``udd_candidate_urls``
 - loop: ``KIND_COMPLETED``, ``KIND_PARTIAL``, ``KIND_NO_FINAL_REPORT``,
   ``KIND_INVALID_REPORT``, ``KIND_MODEL_ERROR``, ``KIND_STORAGE_ERROR``,
@@ -81,6 +82,7 @@ from .tools import (
     RuntimeDeps,
     ToolRuntime,
 )
+from .tools_metadata import tool_fetch_metadata
 from .tools_sources import (
     tool_fetch_bug,
     tool_fetch_udd,
@@ -167,6 +169,7 @@ __all__ = [
     "run_investigation_loop",
     "source_document",
     "tool_fetch_bug",
+    "tool_fetch_metadata",
     "tool_fetch_udd",
     "tool_fetch_url",
     "tool_github",

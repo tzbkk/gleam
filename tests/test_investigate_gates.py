@@ -360,6 +360,7 @@ class UrlGateNamesTheFailedObservation(unittest.TestCase):
             fetches = [ctx.tool_fetch_url({"url": url}) for url in urls]
             report = {
                 "summary": "upstream presence found",
+                "label_prompt": "upstream presence found",
                 "candidates": [{
                     "url": candidate,
                     "why": "seen in a fetch result",

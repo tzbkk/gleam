@@ -75,7 +75,8 @@ _DS_SOURCES = (
     "       coalesce(homepage,'') AS homepage, coalesce(bin,'') AS bin,\n"
     "       coalesce(vcs_type,'') AS vcs_type, coalesce(vcs_url,'') AS vcs_url,\n"
     "       coalesce(vcs_browser,'') AS vcs_browser,\n"
-    "       coalesce(section,'') AS section, coalesce(priority,'') AS priority\n"
+    "       coalesce(section,'') AS section, coalesce(priority,'') AS priority,\n"
+    "       coalesce(component,'') AS component\n"
     "FROM sources WHERE source = :source " + _RELEASE_FILTER + "\n"
     "ORDER BY release")
 
@@ -291,7 +292,7 @@ DATASETS: dict[str, dict] = {
         "order_by": "release",
         "columns": ["source", "version", "release", "maintainer",
                     "homepage", "bin", "vcs_type", "vcs_url",
-                    "vcs_browser", "section", "priority"],
+                    "vcs_browser", "section", "priority", "component"],
         "template": _DS_SOURCES,
         "joins": "none",
         "release_scoped": True,

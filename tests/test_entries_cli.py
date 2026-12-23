@@ -1,7 +1,7 @@
 """The shared entry CLI shell: emit_result / run_entry_main.
 
-Every Result-carrying entry module (udd, bts, repology, check,
-investigate, searxng, serve run mode) now delegates its main() to this
+Every Result-carrying entry module (udd, bts, repology, metadata,
+check, investigate, searxng, serve run mode) now delegates its main() to this
 shell, so the shell contract is pinned here directly: render_human vs
 render_json on the --json switch, the --verbose diagnostics dump on
 stderr before rendering (--json excluded, belt-and-suspenders), the
@@ -29,9 +29,9 @@ from gleam.entries._cli import emit_result, run_entry_main
 from tests._helpers import capture_run as run_main
 from tests.test_verbose import FIXED_TIME
 
-#: The seven migrated entry modules, in the canonical MODULES order.
-MIGRATED = ("udd", "bts", "repology", "check", "investigate", "searxng",
-            "serve")
+#: The eight migrated entry modules, in the canonical MODULES order.
+MIGRATED = ("udd", "bts", "repology", "metadata", "check", "investigate",
+            "searxng", "serve")
 
 #: Pinned first line of each migrated module's docstring (the help
 #: title); a migration that rewrites or empties a docstring trips this.
@@ -40,6 +40,8 @@ DOC_TITLES = {
     "bts": "bts - fetch one Debian BTS bug's public discussion",
     "repology": "repology - query the Repology cross-distro version "
                 "tracker",
+    "metadata": "metadata - read Debian packaging changelog and copyright "
+                "for one version",
     "check": "check - validate an evidence store for structural "
              "integrity",
     "investigate": "investigate - run a bounded, tool-calling "

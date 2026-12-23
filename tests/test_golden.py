@@ -60,9 +60,11 @@ from gleam.entries.udd import (
     KIND_QUERY_RESULT,
     KIND_SQL_RESULT,
 )
+from gleam.entries.metadata import KIND_METADATA_RESULT
 from gleam.entries.repology import KIND_REPOLOGY_RESULT
 from gleam.entries import bts as bts_entry
 from gleam.entries import check as check_entry
+from gleam.entries import metadata as metadata_entry
 from gleam.entries import repology as repology_entry
 from gleam.entries import udd as udd_entry
 
@@ -81,6 +83,7 @@ from tests._investigate_helpers import (
 )
 from tests.test_entry_serve import faked_serve_run
 from tests.test_entry_udd import fake_udd_result, fake_udd_sql_result
+from tests.test_entry_metadata import fake_metadata_result
 from tests.test_entry_repology import fake_repology_result
 
 UDD_WHERE = "gleam.core.sources.udd"
@@ -123,6 +126,11 @@ REPOLOGY_DATA_FIELDS = {
 #: failure leaves the request facts and the adapter note).
 REPOLOGY_FAILED_DATA_FIELDS = {
     "api_url", "http_status", "robots", "note",
+}
+#: metadata.data field set (same keys for every status).
+METADATA_DATA_FIELDS = {
+    "action", "source", "version", "component", "base_url",
+    "documents", "note",
 }
 #: check.data field ORDER (ordered, not a set).
 CHECK_DATA_FIELDS = [
@@ -281,6 +289,27 @@ def build_repology_failed():
                         message="repology.org unreachable in test",
                         where="gleam.core.sources.repology")])
             return repology_entry.run(argv=["--project", "ncdu"])
+
+
+def _build_metadata(status):
+    with _tmp_cwd():
+        with patch("gleam.entries.metadata.MetadataClient") as client_cls:
+            client_cls.return_value.query.return_value = \
+                fake_metadata_result(status=status)
+            return metadata_entry.run(
+                argv=["--source", "xonix", "--version", "1.5-5"])
+
+
+def build_metadata_ok():
+    return _build_metadata("ok")
+
+
+def build_metadata_partial():
+    return _build_metadata("partial")
+
+
+def build_metadata_failed():
+    return _build_metadata("failed")
 
 
 def _check_store_with(state):
@@ -470,6 +499,27 @@ GOLDEN_CASES = [
         "kind": KIND_REPOLOGY_RESULT,
         "build": build_repology_failed,
         "data_fields": REPOLOGY_FAILED_DATA_FIELDS, "ordered_data": False,
+    },
+    {
+        "name": "metadata-metadata-result-ok",
+        "module": "metadata", "status": "ok",
+        "kind": KIND_METADATA_RESULT,
+        "build": build_metadata_ok,
+        "data_fields": METADATA_DATA_FIELDS, "ordered_data": False,
+    },
+    {
+        "name": "metadata-metadata-result-partial",
+        "module": "metadata", "status": "partial",
+        "kind": KIND_METADATA_RESULT,
+        "build": build_metadata_partial,
+        "data_fields": METADATA_DATA_FIELDS, "ordered_data": False,
+    },
+    {
+        "name": "metadata-metadata-result-failed",
+        "module": "metadata", "status": "failed",
+        "kind": KIND_METADATA_RESULT,
+        "build": build_metadata_failed,
+        "data_fields": METADATA_DATA_FIELDS, "ordered_data": False,
     },
     {
         "name": "check-store-valid-ok",

@@ -1,9 +1,10 @@
-"""Declarative FlagSpec/ConfigSpec data for the nine entry modules.
+"""Declarative FlagSpec/ConfigSpec data for the ten entry modules.
 
 Three layers are expressed here:
 
-- the CLI flag surfaces of ``udd`` / ``bts`` / ``repology`` / ``check`` /
-  ``investigate`` / ``searxng`` / ``serve`` / ``help`` / ``version``;
+- the CLI flag surfaces of ``udd`` / ``bts`` / ``repology`` /
+  ``metadata`` / ``check`` / ``investigate`` / ``searxng`` / ``serve`` /
+  ``help`` / ``version``;
 - the closed table of ``GLEAM_*`` ``.env`` keys. The table below is a
   verbatim transcription of the frozen contract; keys must never be
   generated from field names, and no key outside the table may exist.
@@ -24,35 +25,21 @@ are frozen (budgets, ``per_page``, model token/timeout caps) they are
 transcribed exactly; where only a default is frozen, the range is the
 minimal safe bound (positive/non-negative) and is documented per key.
 
-``GLEAM_MODEL_API_KEY`` joins the shared group after
-``GLEAM_MODEL_BASE`` — an optional bearer token for authenticated
-OpenAI-compatible endpoints, default unset (an empty ``.env`` value
-means unset). The key is a secret: it is consumed only as a request
-header by the model client and never appears in audit records, results,
-or storage.
+``GLEAM_MODEL_API_KEY`` is an optional bearer token for authenticated
+OpenAI-compatible endpoints (default unset; a secret, consumed only as
+a request header and never recorded). ``GLEAM_ROBOTS_EXEMPT_FILE`` is
+the operator-owned robots.txt exemption list (default
+``robots-exempt.txt``, resolved relative to the CWD at build_config).
 
-``GLEAM_ROBOTS_EXEMPT_FILE`` joins the investigate group — the
-operator-owned robots.txt exemption list (a bare-hostname file, default
-``robots-exempt.txt`` resolved relative to the process CWD). The file is
-read once at build_config time; the derived ``robots_exempt_hosts``
-frozenset is what downstream consumes.
+Five Repology policy keys join the table (``MAX_REQUESTS`` 6,
+``MIN_INTERVAL`` 1.1, ``TIMEOUT`` 40.0, ``BASE`` https://repology.org,
+``MAX_BYTES`` 2000000); the base key is shared by the ``repology``
+entry and the investigate ``repology`` tool. The ``metadata`` entry
+and ``fetch_metadata`` tool use fixed policy defaults and add no key.
 
-Five Repology policy keys join the table (budget follows the BTS
-precedent; the API terms require <=1 request/second) —
-``GLEAM_REPOLOGY_MAX_REQUESTS`` (6), ``GLEAM_REPOLOGY_MIN_INTERVAL``
-(1.1), ``GLEAM_REPOLOGY_TIMEOUT`` (40.0), ``GLEAM_REPOLOGY_BASE``
-(https://repology.org), ``GLEAM_REPOLOGY_MAX_BYTES`` (2000000; the
-client fetch policy's answer byte cap). The base key is shared by the
-``repology`` entry and the investigate ``repology`` tool; the
-``searxng`` entry adds no key of its own (its ``--search-base`` reuses
-``GLEAM_SEARCH_BASE``).
-
-``GLEAM_BTS_CONTROL_MODE`` sits with the BTS keys but is a request
-field that is never handed to ``BtsPolicy``: it selects how messages
-addressed to ``control@bugs.debian.org`` are rendered, as
-``--bts-control-mode`` on BOTH the ``bts`` entry (the human output;
-``--json`` always carries verbatim bodies) and ``investigate`` (the
-``fetch_bug`` tool).
+``GLEAM_BTS_CONTROL_MODE`` is a request field (never handed to
+``BtsPolicy``): it selects how control@bugs.debian.org messages are
+rendered on both the ``bts`` entry and investigate's ``fetch_bug``.
 
 Purity: this module is data plus consistency checks. No I/O, no output,
 no process-environment access, no argv parsing.
@@ -76,13 +63,11 @@ __all__ = [
     "SOURCE_NAME_MAX",
 ]
 
-#: The nine entry modules in canonical order (``repology`` follows
-#: ``bts`` so the source modules stay grouped; ``searxng`` — the
-#: deployment manager for the shared search backend — and ``serve``
-#: — the scheduling daemon with its read-only panel — precede the
-#: informational pair).
-MODULES = ("udd", "bts", "repology", "check", "investigate", "searxng",
-           "serve", "help", "version")
+#: The ten entry modules in canonical order (``repology`` and
+#: ``metadata`` follow ``bts`` so the source modules stay grouped;
+#: ``searxng`` and ``serve`` precede the informational pair).
+MODULES = ("udd", "bts", "repology", "metadata", "check", "investigate",
+           "searxng", "serve", "help", "version")
 
 _KINDS = ("str", "int", "float", "url", "choice", "source_name", "bug_id", "bool")
 
@@ -440,6 +425,22 @@ _REPOLOGY_PARAMS: tuple[ParamSpec, ...] = (
     _ENV_FILE_PARAM,
 )
 
+# metadata flag surface: both --source and --version are required (the
+# mode check stays with the entry); no env key exists for metadata.
+_METADATA_PARAMS: tuple[ParamSpec, ...] = (
+    ParamSpec("source", "source_name", flag="--source",
+              help="Debian source package name"),
+    ParamSpec("version", "str", flag="--version",
+              help="Debian source version, e.g. 1.5-5"),
+    ParamSpec("component", "choice", flag="--component", default="main",
+              choices=("main", "contrib", "non-free",
+                       "non-free-firmware"),
+              help="archive component (default main)"),
+    _JSON_PARAM,
+    _VERBOSE_PARAM,
+    _ENV_FILE_PARAM,
+)
+
 # investigate flag surface (inherited udd query fields plus the budget
 # flags). Policy keys without a CLI flag are env/function-arg only and
 # appear here without ``flag`` so they still bind onto the investigate
@@ -593,6 +594,8 @@ _INVESTIGATE_PARAMS: tuple[ParamSpec, ...] = (
               boolean=True, help="disable fetch_udd fetches (list stays available)"),
     ParamSpec("no_repology", "bool", flag="--no-repology", default=False,
               boolean=True, help="disable the repology tool"),
+    ParamSpec("no_metadata", "bool", flag="--no-metadata", default=False,
+              boolean=True, help="disable the fetch_metadata tool"),
     _JSON_PARAM,
     _VERBOSE_PARAM,
     _ENV_FILE_PARAM,
@@ -673,11 +676,12 @@ _HELP_PARAMS: tuple[ParamSpec, ...] = (
 
 _VERSION_PARAMS: tuple[ParamSpec, ...] = ()
 
-#: Flag/Config surfaces of the nine entry modules.
+#: Flag/Config surfaces of the ten entry modules.
 MODULE_SPECS: Mapping[str, tuple[ParamSpec, ...]] = {
     "udd": _UDD_PARAMS,
     "bts": _BTS_PARAMS,
     "repology": _REPOLOGY_PARAMS,
+    "metadata": _METADATA_PARAMS,
     "check": _CHECK_PARAMS,
     "investigate": _INVESTIGATE_PARAMS,
     "searxng": _SEARXNG_PARAMS,

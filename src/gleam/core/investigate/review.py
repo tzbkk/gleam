@@ -1,9 +1,9 @@
 """The review step of an investigation: the ``labels.json`` document.
 
 Runs once after a final report is accepted. The fourteen label calls ask
-the fixed atomic yes/no questions about the report's own summary (the
-investigator wrote it under rule (9) of the system prompt) and their
-pair values compose the five labels. Every call is recorded with its
+the fixed atomic yes/no questions about the report's own label_prompt
+(the investigator wrote it under rule (9)(b) of the system prompt) and
+their pair values compose the five labels. Every call is recorded with its
 answer; a failed or invalid call is recorded with its error and turns
 its axis pair ERROR.
 """
@@ -16,7 +16,7 @@ __all__ = ["LABELS_SCHEMA", "run_review"]
 
 LABELS_SCHEMA = "gleam.labels/1"
 
-_INPUT_FIELD = "final_report.summary"
+_INPUT_FIELD = "final_report.label_prompt"
 
 
 def _call(model_client, axis: str, polarity: str, text: str,

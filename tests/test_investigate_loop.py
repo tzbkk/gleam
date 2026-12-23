@@ -476,8 +476,8 @@ class InvestigateModelRetries(unittest.TestCase):
             script = ScriptedModel([
                 transport_error_result("timeout"),
                 tool_call_turn("c-finish", "finish_investigation",
-                               {"summary": "s", "candidates": [],
-                                "uncertainties": "none"}),
+                               {"summary": "s", "label_prompt": "p",
+                                "candidates": [], "uncertainties": "none"}),
             ])
             with patch("gleam.entries.investigate.utc_now",
                        side_effect=stamp_clock()):
@@ -607,8 +607,8 @@ class InvestigateModelRetries(unittest.TestCase):
 
     def test_http_connection_and_malformed_body_errors_are_retried(self):
         finish = tool_call_turn("c-finish", "finish_investigation",
-                                {"summary": "s", "candidates": [],
-                                 "uncertainties": "none"})
+                                {"summary": "s", "label_prompt": "p",
+                                 "candidates": [], "uncertainties": "none"})
         malformed = {"kind": "malformed-json",
                      "message": "completion body missing non-empty "
                                 "choices array"}

@@ -45,8 +45,8 @@ BTS_BODY_CAP_FLOOR = 200
 BTS_BODY_CAP_CEIL = 2000
 BTS_MSG_CAP = 40
 
-#: Rule (9) (what the report's summary must state) is fixed text: replace
-#: it only with a measured replacement.
+#: Rule (9) (what the report's summary and label_prompt must state) is
+#: fixed text: replace it only with a measured replacement.
 INVESTIGATE_SYSTEM_PROMPT = (
     "You are Gleam's investigation agent for a single Debian source "
     "package. You work step by step with tools and must ground every "
@@ -139,9 +139,22 @@ INVESTIGATE_SYSTEM_PROMPT = (
      "draft and call validate_report_draft; revise and preview it again "
      "until accepted, then submit that same draft with "
      "finish_investigation."
-     " (9) Your final report's summary is written for a reviewer who must "
-     "decide what to do with this package. State each of these facts in "
-     "its own plain sentence, in this order, only from the material, "
+     " (9) Your final report carries two text fields. (a) summary is "
+     "written for a human Debian reviewer deciding what to do with this "
+     "package: a short, natural brief in about three to six sentences "
+     "covering what the material shows about the upstream project (where "
+     "its source lives, the latest upstream release and how Debian's "
+     "version compares, forks or successors, the original upstream's "
+     "activity, any move or rename, and notable author/maintainer "
+     "identity or conflicting-source details worth a reviewer's "
+     "attention). Write readable prose for a colleague, not a fixed "
+     "checklist or label vocabulary, and state only facts the tool "
+     "results of this run show. (b) label_prompt is the deterministic "
+     "input for the automated label review, not human prose; write it "
+     "exactly as follows. Your final report's label_prompt is written for "
+     "a reviewer who must decide what to do with this package. State each "
+     "of these facts in its own plain sentence, in this order, only from "
+     "the material, "
      "meaning the tool results of this run: (1) ORIGIN: where the upstream "
      "source lives. Use "
      "exactly one of these three: 'Debian-native' only when the material "
@@ -254,7 +267,8 @@ def count_phrase(count: int, noun: str) -> str:
 def user_task(package: str, *, limits: dict, request_cap: int,
               udd_max_calls: int, udd_max_rows: int, udd_enabled: bool,
               bts_enabled: bool, github_enabled: bool,
-              repology_enabled: bool) -> str:
+              repology_enabled: bool,
+              metadata_enabled: bool = True) -> str:
     github_note = ("github gives structured GitHub repository facts "
                    "(repo/readme/releases/commits/forks; forks lists "
                    "child forks sorted by most recently pushed)"
@@ -275,6 +289,14 @@ def user_task(package: str, *, limits: dict, request_cap: int,
                      "with debian tiers)"
                      if repology_enabled
                      else "repology is disabled this run")
+    metadata_note = ("fetch_metadata returns Debian changelog and "
+                     "copyright digests for one version (pass the "
+                     "version from fetch_udd sources; component "
+                     "defaults to main) with complete entries for "
+                     "keyword-matched versions — upstream status "
+                     "statements, maintainer lineage and author identity"
+                     if metadata_enabled
+                     else "fetch_metadata is disabled this run")
     return (
         f"TASK: Investigate the Debian source package \"{package}\" and "
         f"propose where its CURRENT upstream project presence lives "
@@ -290,9 +312,10 @@ def user_task(package: str, *, limits: dict, request_cap: int,
         f"versions, bugs, removals and packaging facts; (6) "
         f"{repology_note} — cross-distro version ladders ground "
         f"\"is Debian shipping the newest upstream version\" comparisons; "
-        f"(7) read_evidence re-reads a stored observation's text (use "
+        f"(7) {metadata_note}; "
+        f"(8) read_evidence re-reads a stored observation's text (use "
         f"offsets to page forward) — use it to copy a quote exactly; "
-        f"(8) finish with finish_investigation. Any URL in "
+        f"(9) finish with finish_investigation. Any URL in "
         f"your final report must have been shown by a tool result in THIS "
         f"run. Budget: at most {limits['max_rounds']} model rounds, "
         f"{limits['max_tool_calls']} tool calls, "

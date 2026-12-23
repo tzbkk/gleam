@@ -1,4 +1,4 @@
-"""Status x kind reachability matrix for all nine entries.
+"""Status x kind reachability matrix for all ten entries.
 
 Every REACHABLE combo below is produced by the REAL entry -- ``main()``
 with ``--json`` (adapter classes / model client doubled exactly like
@@ -20,6 +20,8 @@ Combo census (30 reachable + 2 asserted-unreachable = 32 minimum):
   sql-result), (failed, sql-result)
 - bts: (ok, bug-result), (partial, bug-result), (failed, bug-result)
 - repology: (ok, repology-result), (failed, repology-result)
+- metadata: (ok, metadata-result), (partial, metadata-result),
+  (failed, metadata-result)
 - check: (ok, store-valid), (partial, store-incomplete),
   (storage-error, store-error)
 - investigate: (ok, completed), (partial, partial), (failed,
@@ -42,7 +44,7 @@ Combo census (30 reachable + 2 asserted-unreachable = 32 minimum):
   are pinned as exit 0 == ``exit_code_for("ok")`` plus non-empty stdout
   text; this is also why they carry no JSON golden.
 
-UNREACHABLE pair proof (udd/bts/repology x storage-error,
+UNREACHABLE pair proof (udd/bts/repology/metadata x storage-error,
 zero-storage entries) uses two independent layers:
 
 - contract level: the entry module source never mentions
@@ -95,6 +97,8 @@ from gleam.entries.udd import (
     KIND_SQL_RESULT,
 )
 from gleam.entries.udd import main as udd_main
+from gleam.entries.metadata import KIND_METADATA_RESULT
+from gleam.entries.metadata import main as metadata_main
 from gleam.entries.repology import KIND_REPOLOGY_RESULT
 from gleam.entries.repology import main as repology_main
 from gleam.entries.searxng import (
@@ -123,6 +127,7 @@ from tests._investigate_helpers import (
     udd_patch,
 )
 from tests.test_entry_udd import fake_udd_result, fake_udd_sql_result
+from tests.test_entry_metadata import fake_metadata_result
 from tests.test_entry_repology import fake_repology_result
 from tests.test_entry_serve import faked_serve_run
 from tests.test_searxng_validate import blocker_outcome, pass_outcome
@@ -333,6 +338,33 @@ class RepologyMatrix(MatrixTestCase):
         self.assertCombo(code, payload, "failed", KIND_REPOLOGY_RESULT)
 
 
+def _metadata_main_json(adapter):
+    with patch("gleam.entries.metadata.MetadataClient") as client_cls:
+        client_cls.return_value.query.return_value = adapter
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = metadata_main(
+                ["--source", "xonix", "--version", "1.5-5", "--json"])
+    assert err.getvalue() == "", err.getvalue()
+    return code, json.loads(out.getvalue())
+
+
+class MetadataMatrix(MatrixTestCase):
+    def test_metadata_ok_metadata_result(self):
+        code, payload = _metadata_main_json(fake_metadata_result())
+        self.assertCombo(code, payload, "ok", KIND_METADATA_RESULT)
+
+    def test_metadata_partial_metadata_result(self):
+        code, payload = _metadata_main_json(
+            fake_metadata_result(status="partial"))
+        self.assertCombo(code, payload, "partial", KIND_METADATA_RESULT)
+
+    def test_metadata_failed_metadata_result(self):
+        code, payload = _metadata_main_json(
+            fake_metadata_result(status="failed"))
+        self.assertCombo(code, payload, "failed", KIND_METADATA_RESULT)
+
+
 class SearxngMatrix(MatrixTestCase):
     """--validate faked at the entry's run_validate seam; --start and
     --stop through the entry's lifecycle/validate seams in their ok
@@ -540,6 +572,21 @@ class UnreachableCombos(unittest.TestCase):
             client_cls.return_value.query.side_effect = OSError("boom")
             with self.assertRaises(OSError):
                 repology_module.run(argv=["--project", "ncdu"])
+
+    def test_metadata_storage_error_is_unreachable(self):
+        from gleam.entries import metadata as metadata_module
+        self._assert_entry_never_mints_storage_error(metadata_module)
+        with patch("gleam.entries.metadata.MetadataClient") as client_cls:
+            client_cls.return_value.query.return_value = \
+                fake_metadata_result(status="failed")
+            result = metadata_module.run(
+                argv=["--source", "xonix", "--version", "1.5-5"])
+        self.assertEqual(result.status, "failed")
+        with patch("gleam.entries.metadata.MetadataClient") as client_cls:
+            client_cls.return_value.query.side_effect = OSError("boom")
+            with self.assertRaises(OSError):
+                metadata_module.run(
+                    argv=["--source", "xonix", "--version", "1.5-5"])
 
 
 if __name__ == "__main__":

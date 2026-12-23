@@ -8,7 +8,7 @@ check); its shape is checked as structural invariants rather than a
 hardcoded size, so adding a declared key only requires adding it to
 exactly one group.
 
-Also pins the nine modules' CLI flag surfaces, the object reuse of
+Also pins the ten modules' CLI flag surfaces, the object reuse of
 udd query specs by investigate, the budget defaults and hard ranges,
 and the rule that action switches never gain env keys.
 """
@@ -341,7 +341,7 @@ class BudgetDefaultsAndRangesTest(unittest.TestCase):
 
 
 class ModuleFlagSurfaceTest(unittest.TestCase):
-    """The nine modules' flag surfaces."""
+    """The ten modules' flag surfaces."""
 
     def setUp(self):
         self.flags = {
@@ -349,7 +349,7 @@ class ModuleFlagSurfaceTest(unittest.TestCase):
             for module, params in MODULE_SPECS.items()
         }
 
-    def test_module_registry_is_the_nine_entries(self):
+    def test_module_registry_is_the_ten_entries(self):
         self.assertEqual(set(MODULE_SPECS), set(MODULES))
 
     def test_udd_flags(self):
@@ -370,6 +370,12 @@ class ModuleFlagSurfaceTest(unittest.TestCase):
             "--project", "--search", "--repology-base",
             "--repology-max-requests", "--repology-min-interval",
             "--repology-timeout", "--repology-max-bytes", "--json",
+            "--verbose", "--env-file",
+        })
+
+    def test_metadata_flags(self):
+        self.assertEqual(self.flags["metadata"], {
+            "--source", "--version", "--component", "--json",
             "--verbose", "--env-file",
         })
 
@@ -407,6 +413,7 @@ class ModuleFlagSurfaceTest(unittest.TestCase):
             self.assertNotIn(removed, investigate)
         self.assertIn("--package", investigate)
         self.assertIn("--dataset", investigate)
+        self.assertIn("--no-metadata", investigate)
         self.assertIn("--json", investigate)
         self.assertIn("--env-file", investigate)
 
@@ -416,7 +423,8 @@ class ModuleFlagSurfaceTest(unittest.TestCase):
         self.assertEqual(self.flags["version"], set())
         for module in MODULES:
             self.assertNotIn("--help", self.flags[module])
-            self.assertNotIn("--version", self.flags[module])
+            if module != "metadata":  # metadata has a real --version flag
+                self.assertNotIn("--version", self.flags[module])
 
     def test_help_takes_one_positional_module_choice(self):
         (param,) = MODULE_SPECS["help"]
@@ -472,6 +480,7 @@ class SpecReuseAndBoundariesTest(unittest.TestCase):
         self.assertEqual(env_keys_of("searxng"), {"GLEAM_SEARCH_BASE"})
         self.assertEqual(env_keys_of("serve"), set())
         self.assertEqual(env_keys_of("repology"), REPOLOGY_POLICY_KEYS)
+        self.assertEqual(env_keys_of("metadata"), set())
         self.assertEqual(env_keys_of("help"), set())
         self.assertEqual(env_keys_of("version"), set())
         # investigate reaches every shared key plus every investigate

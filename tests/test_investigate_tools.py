@@ -118,6 +118,7 @@ class InvestigateToolsAndAntiForgery(unittest.TestCase):
                 quote = " ".join(text.split()[12:22])
                 report = {
                     "summary": "deep quote validated",
+                    "label_prompt": "deep quote validated",
                     "candidates": [{
                         "url": "http://example.org/x",
                         "why": "page text",

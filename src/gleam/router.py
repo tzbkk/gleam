@@ -1,6 +1,6 @@
 """Subcommand router: pure routing, zero business logic.
 
-Maps the first argv token to one of the nine entry modules and
+Maps the first argv token to one of the ten entry modules and
 delegates the remaining argv unchanged to that module's ``main``.
 Empty argv routes to the help entry (general overview, stdout,
 exit 0); an unknown token also routes to the help entry, which
@@ -31,6 +31,7 @@ ROUTE_MODULES: dict[str, str] = {
     "udd": "gleam.entries.udd",
     "bts": "gleam.entries.bts",
     "repology": "gleam.entries.repology",
+    "metadata": "gleam.entries.metadata",
     "check": "gleam.entries.check",
     "investigate": "gleam.entries.investigate",
     "searxng": "gleam.entries.searxng",

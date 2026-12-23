@@ -1,6 +1,6 @@
 """help - show the gleam overview or one module's own help
 
-With no argument, print the one-page overview of all nine modules.
+With no argument, print the one-page overview of all ten modules.
 With a module name, print that module's own self-contained help: what
 it does, its modes, every flag with its default, exit codes, storage
 behavior, and examples. The module name is a positional argument, not
@@ -11,8 +11,8 @@ unknown flags, unknown targets, and stray arguments are usage errors
 Usage: gleam help [MODULE]
 
 Argument:
-  MODULE    one of: udd, bts, repology, check, investigate, searxng,
-            serve, help, version (omitted: the overview)
+  MODULE    one of: udd, bts, repology, metadata, check, investigate,
+            searxng, serve, help, version (omitted: the overview)
 
 Output: the requested text on stdout, exit 0. On a usage error the
 diagnostic goes to stderr, nothing goes to stdout, and the exit code
@@ -61,6 +61,7 @@ _OVERVIEW = textwrap.dedent(
       udd          query live UDD package facts for Debian QA packages
       bts          fetch one Debian BTS bug's public discussion
       repology     query the Repology cross-distro version tracker
+      metadata     read Debian packaging changelog and copyright
       check        validate an evidence store for structural integrity
       investigate  run a bounded tool-calling investigation of one package
       searxng      manage the local SearXNG search service (start/stop/validate)
@@ -82,7 +83,7 @@ def parser(
 
     The flag surface is the declarative ``MODULE_SPECS["help"]``:
     one optional positional ``target_module`` restricted to
-    the nine module names. Unknown flags (including ``-h``/``--help``),
+    the ten module names. Unknown flags (including ``-h``/``--help``),
     unknown targets (choice violation), and extra positionals
     raise ``UsageError`` here.
     """

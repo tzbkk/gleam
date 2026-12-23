@@ -12,6 +12,7 @@ from gleam.core.model import ModelClient
 from gleam.core.sources.bts import BtsClient, BtsPolicy
 from gleam.core.sources.bts.errors import BtsError
 from gleam.core.sources.github import GithubClient, GithubPolicy
+from gleam.core.sources.metadata import MetadataClient, MetadataError
 from gleam.core.sources.repology import (
     RepologyClient,
     RepologyError,
@@ -21,7 +22,7 @@ from gleam.core.sources.searxng import SearxngClient, SearxngPolicy
 from gleam.core.sources.udd import UddClient, UddPolicy
 from gleam.core.storage import RunStore, StorageError, utc_now as _utc_now
 from gleam.core.transport import Fetcher, FetchOutcome
-from gleam.core.verbose import QUIET, format_count, format_kb
+from gleam.core.verbose import QUIET
 
 from .ledger import (
     EvidenceLedger,
@@ -29,7 +30,8 @@ from .ledger import (
     SharedRequestBudget,
     UddBudgetLedger,
 )
-from .prompts import count_phrase
+from .tool_lines import tool_arg, tool_outcome
+from .tools_metadata import tool_fetch_metadata
 from .tools_sources import (
     tool_fetch_bug,
     tool_fetch_udd,
@@ -66,6 +68,7 @@ class RuntimeDeps:
     bts_client_cls: Callable[..., Any] = BtsClient
     udd_client_cls: Callable[..., Any] = UddClient
     repology_client_cls: Callable[..., Any] = RepologyClient
+    metadata_client_cls: Callable[..., Any] = MetadataClient
     utc_now: Callable[[], str] = _utc_now
     sleep: Callable[[float], Any] = time.sleep
 
@@ -114,6 +117,7 @@ class InvestigateConfig:
     bts_control_mode: str = "summary"
     no_udd: bool = False
     no_repology: bool = False
+    no_metadata: bool = False
     origin: str | None = None
     verbose: bool = False
     env_file: str | None = None
@@ -170,6 +174,7 @@ class InvestigateConfig:
             bts_control_mode=config.bts_control_mode,
             no_udd=bool(config.no_udd),
             no_repology=bool(config.no_repology),
+            no_metadata=bool(config.no_metadata),
             origin=config.origin,
             verbose=bool(config.verbose),
             env_file=resolved_env,
@@ -183,6 +188,7 @@ TOOL_DISPATCH: dict[str, Callable[[Any, dict[str, Any]], dict[str, Any]]] = {
     "fetch_bug": tool_fetch_bug,
     "fetch_udd": tool_fetch_udd,
     "repology": tool_repology,
+    "fetch_metadata": tool_fetch_metadata,
     "read_evidence": tool_read_evidence,
     "inspect_report_state": tool_inspect_report_state,
     "validate_report_draft": tool_validate_report_draft,
@@ -220,7 +226,8 @@ class ToolRuntime:
         repology_enabled: bool,
         repology_base: str | None,
         repology_policy: RepologyPolicy,
-        robots_exempt_hosts: frozenset[str],
+        metadata_enabled: bool = True,
+        robots_exempt_hosts: frozenset[str] = frozenset(),
         verbose: Callable[[str], None] | None = None,
         search_base: str | None = None,
         search_timeout: float | None = None,
@@ -265,6 +272,8 @@ class ToolRuntime:
         self.repology_base = repology_base
         self.repology_policy = repology_policy
         self._repology_client: Any = None
+        self.metadata_enabled = metadata_enabled
+        self._metadata_client: Any = None
         self._request_budget = SharedRequestBudget(
             request_cap,
             fetcher_count=lambda: (
@@ -486,6 +495,24 @@ class ToolRuntime:
 
     _repology = get_repology_client
 
+    def get_metadata_client(self) -> Any:
+        if self._metadata_client is None:
+            def shared_budget(what: str) -> None:
+                error = self.reserve_shared_request(
+                    f"fetch_metadata {what}")
+                if error:
+                    raise MetadataError(
+                        "budget-exhausted", error["message"])
+
+            self._metadata_client = self.deps.metadata_client_cls(
+                operator_exempt_hosts=self.robots_exempt_hosts,
+                budget_check=shared_budget,
+                verbose=self.verbose,
+            )
+        return self._metadata_client
+
+    _metadata = get_metadata_client
+
     def _udd_effective_limit(self) -> int:
         return udd_effective_limit(self.udd_limit, self.udd_policy)
 
@@ -607,114 +634,14 @@ class ToolRuntime:
         payload: dict[str, Any],
     ) -> str:
         parts = [f"round {round_no}:", name]
-        arg = self._tool_arg(name, args)
+        arg = tool_arg(self, name, args)
         if arg:
             parts.append(arg)
         if payload.get("error"):
             parts.append(f"-> error {payload['error'].get('kind')}")
         else:
-            parts.append(f"-> {self._tool_outcome(name, payload)}")
+            parts.append(f"-> {tool_outcome(name, payload)}")
         return " ".join(parts)
-
-    def _tool_arg(self, name: str, args: dict[str, Any]) -> str:
-        match name:
-            case "fetch_url":
-                url = args.get("url")
-                return url if isinstance(url, str) else "?"
-            case "search_web":
-                query = args.get("query")
-                return f"'{query}'" if isinstance(query, str) else "'?'"
-            case "github":
-                owner, repo = args.get("owner"), args.get("repo")
-                if (
-                    isinstance(owner, str)
-                    and owner.strip()
-                    and isinstance(repo, str)
-                    and repo.strip()
-                ):
-                    return f"repo={owner}/{repo}"
-                action = args.get("action")
-                return f"action={action}" if isinstance(action, str) else "?"
-            case "fetch_bug":
-                return f"bug={args.get('bug_id')}"
-            case "fetch_udd":
-                if args.get("action") == "list":
-                    return "action=list"
-                datasets = args.get("datasets")
-                if isinstance(datasets, list) and all(
-                    isinstance(d, str) for d in datasets
-                ):
-                    return (
-                        f"package={self.package} "
-                        f"datasets={','.join(datasets)}"
-                    )
-                return f"package={self.package} datasets=?"
-            case "repology":
-                if args.get("action") == "project":
-                    return f"project={args.get('slug')}"
-                if args.get("action") == "search":
-                    query = args.get("query")
-                    return (
-                        f"search '{query}'"
-                        if isinstance(query, str)
-                        else "search '?'"
-                    )
-                return "?"
-            case "read_evidence":
-                obs_id = args.get("observation_id")
-                return (
-                    f"observation_id={obs_id}"
-                    if isinstance(obs_id, str)
-                    else "?"
-                )
-            case "inspect_report_state" | "validate_report_draft":
-                return ""
-            case _:
-                return "?"
-
-    def _tool_outcome(self, name: str, payload: dict[str, Any]) -> str:
-        match name:
-            case "fetch_url":
-                return (
-                    f"{payload.get('status')}, "
-                    f"{format_kb(int(payload.get('content_bytes') or 0))}"
-                )
-            case "search_web":
-                count = int(payload.get("result_count") or 0)
-                return count_phrase(count, "result")
-            case "github" | "repology":
-                return f"{payload.get('status')}"
-            case "fetch_bug":
-                return count_phrase(
-                    int(payload.get("messages_count") or 0), "message"
-                )
-            case "fetch_udd":
-                if payload.get("action") == "list":
-                    return count_phrase(
-                        len(payload.get("catalog") or []), "dataset"
-                    )
-                total = sum(
-                    int(entry.get("row_count") or 0)
-                    for entry in (payload.get("datasets_data") or {}).values()
-                )
-                return count_phrase(total, "row")
-            case "read_evidence":
-                window = payload.get("body_text_window") or {}
-                return count_phrase(int(window.get("chars") or 0), "char")
-            case "inspect_report_state":
-                count = len(payload.get("uncovered_repositories") or [])
-                return (
-                    f"{format_count(count)} uncovered "
-                    f"{'repository' if count == 1 else 'repositories'}"
-                )
-            case "validate_report_draft":
-                if payload.get("accepted"):
-                    return "accepted"
-                return count_phrase(
-                    len(payload.get("problems") or []), "problem"
-                )
-            case _:
-                return "ok"
 
     def tool_inspect_report_state(self, args: dict[str, Any]) -> dict[str, Any]:
         return tool_inspect_report_state(self, args)
@@ -738,6 +665,9 @@ class ToolRuntime:
 
     def tool_fetch_udd(self, args: dict[str, Any]) -> dict[str, Any]:
         return tool_fetch_udd(self, args)
+
+    def tool_fetch_metadata(self, args: dict[str, Any]) -> dict[str, Any]:
+        return tool_fetch_metadata(self, args)
 
     def tool_repology(self, args: dict[str, Any]) -> dict[str, Any]:
         return tool_repology(self, args)

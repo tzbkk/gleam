@@ -61,11 +61,11 @@ class CreationTest(unittest.TestCase):
             os.path.dirname(store.run_dir),
             self.base,  # run dirs live directly under the store
         )
-        # Exactly the nine evidence directories exist.
+        # Exactly the ten evidence directories exist.
         self.assertEqual(LAYOUT_DIRS,
                          ("rounds", "observations", "fetch_url",
                           "search_web", "github", "fetch_bug", "fetch_udd",
-                          "repology", "robots"))
+                          "repology", "fetch_metadata", "robots"))
         self.assertEqual(set(SOURCE_DIRS) | {"rounds", "observations"},
                          set(LAYOUT_DIRS))
         self.assertEqual(sorted(os.listdir(store.run_dir)),
@@ -409,6 +409,8 @@ class RoundAndSourceDocumentTest(unittest.TestCase):
         self.assertEqual(source_dir_for_label("agent-udd"), "fetch_udd")
         self.assertEqual(source_dir_for_label("agent-repology"),
                          "repology")
+        self.assertEqual(source_dir_for_label("agent-metadata"),
+                         "fetch_metadata")
         with self.assertRaises(ValueError):
             source_dir_for_label("unknown")
         with self.assertRaises(ValueError):

@@ -469,7 +469,7 @@ class ToolsProtocolTests(unittest.TestCase):
         self.assertEqual(
             {t["function"]["name"] for t in TOOL_SPECS},
             {"fetch_url", "search_web", "github", "read_evidence",
-             "fetch_bug", "fetch_udd", "repology",
+             "fetch_bug", "fetch_udd", "fetch_metadata", "repology",
              "inspect_report_state", "validate_report_draft",
              "finish_investigation"})
 
@@ -482,6 +482,15 @@ class ToolsProtocolTests(unittest.TestCase):
                 enum = spec["function"]["parameters"]["properties"][
                     "action"]["enum"]
         self.assertEqual(enum, list(REPOLOGY_ACTIONS))
+
+    def test_fetch_metadata_component_enum_matches_live_catalog(self):
+        from gleam.core.sources.metadata import METADATA_COMPONENTS
+        enum = None
+        for spec in TOOL_SPECS:
+            if spec["function"]["name"] == "fetch_metadata":
+                enum = spec["function"]["parameters"]["properties"][
+                    "component"]["enum"]
+        self.assertEqual(enum, list(METADATA_COMPONENTS))
 
     def test_every_spec_is_wellformed_function_schema(self):
         for spec in TOOL_SPECS:

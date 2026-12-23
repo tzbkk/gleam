@@ -54,6 +54,12 @@ Design notes:
     quote from memory, and a rejected candidate quote is repaired by
     reading a cited observation back through read_evidence, never by
     resubmitting it unchanged.
+- The managed tools include ``fetch_metadata`` (both ``changelog`` and
+  ``copyright`` digests from the Debian archive metadata service for one
+  exact version; the version comes from UDD ``sources``, component
+  defaults to ``main``); the source adapter lives in
+  ``gleam.core.sources.metadata`` and the tool in
+  ``gleam.core.investigate.tools_metadata``.
 - The 7th managed tool is ``repology`` (actions ``search``/``project``
   against the operator-configured Repology base, default
   https://repology.org), and the 3rd CLI module ``gleam repology``
@@ -302,6 +308,47 @@ TOOL_SPECS = [
                        "additionalProperties": False},
     }},
     {"type": "function", "function": {
+        "name": "fetch_metadata",
+        "description": "Fetch the Debian packaging changelog and "
+                       "copyright for one source version from the "
+                       "Debian archive metadata service "
+                       "(metadata.ftp-master.debian.org). version is "
+                       "required: pass the Debian source version "
+                       "exactly as shown by fetch_udd sources (e.g. "
+                       "1.5-5). component defaults to main; for other "
+                       "components pass the component from fetch_udd "
+                       "sources. Returns deterministic digests: complete "
+                       "changelog entries for the newest versions and "
+                       "every version whose entry hits a keyword clue "
+                       "(upstream lifecycle status, maintainer lineage, "
+                       "homepage/repository moves, external repository "
+                       "links, forwarded patches; entries are never cut "
+                       "mid-way), and copyright fields "
+                       "(Upstream-Name/Contact, Comment, Files "
+                       "stanzas and license names). Both documents are "
+                       "fetched in one call; each gets its own "
+                       "observation id whose full raw text is "
+                       "available through read_evidence and whose "
+                       "exposed digest text is quote-able. A 404 "
+                       "means the version is not in the archive "
+                       "metadata tree (unknown), never proof that the "
+                       "package has no changelog or copyright.",
+        "parameters": {"type": "object",
+                       "properties": {
+                           "version": {"type": "string",
+                                       "description": "Debian source "
+                                       "version, e.g. 1.5-5 (from "
+                                       "fetch_udd sources)"},
+                           "component": {
+                               "type": "string",
+                               "enum": ["main", "contrib", "non-free",
+                                        "non-free-firmware"],
+                               "description": "archive component; "
+                                              "default main"}},
+                       "required": ["version"],
+                       "additionalProperties": False},
+    }},
+    {"type": "function", "function": {
         "name": "repology",
         "description": "Cross-distro package version tracker "
                        "(Repology API). action=search resolves a name "
@@ -359,16 +406,28 @@ TOOL_SPECS = [
             "type": "object",
             "properties": {
                 "summary": {"type": "string",
-                            "description": "Plain text for a reviewer "
-                                           "who must decide what to do "
-                                           "with this package: the six "
-                                           "items of rule (9) in this "
-                                           "order, ORIGIN, VERSION, "
-                                           "FORKS, ACTIVITY, MOVED and "
-                                           "Remaining doubts, each in "
-                                           "its own plain sentence, "
-                                           "each fact only from tool "
-                                           "results of this run."},
+                            "description": "Human-readable brief for a "
+                                           "Debian reviewer deciding what "
+                                           "to do with this package: "
+                                           "natural prose of about three "
+                                           "to six sentences covering the "
+                                           "main upstream findings and "
+                                           "doubts, per rule (9)(a); "
+                                           "facts only from tool results "
+                                           "of this run. Free of fixed "
+                                           "checklist or label wording."},
+                "label_prompt": {"type": "string",
+                                 "description": "Deterministic six-item "
+                                                "review input for the "
+                                                "automated label review, "
+                                                "per rule (9)(b): the "
+                                                "exact ORIGIN, VERSION, "
+                                                "FORKS, ACTIVITY, MOVED "
+                                                "and Remaining doubts "
+                                                "format, each in its own "
+                                                "plain sentence, facts "
+                                                "only from tool results "
+                                                "of this run."},
                 "candidates": {"type": "array", "items": {
                     "type": "object",
                     "properties": {
@@ -429,7 +488,8 @@ TOOL_SPECS = [
                         "required": ["url", "reason"],
                         "additionalProperties": False}},
             },
-            "required": ["summary", "candidates", "uncertainties"],
+            "required": ["summary", "label_prompt", "candidates",
+                         "uncertainties"],
             "additionalProperties": False},
      }},
      {"type": "function", "function": {
@@ -453,9 +513,9 @@ TOOL_SPECS = [
                         "consume a finish_investigation repair.",
          "parameters": {"type": "object", "properties": {
              "draft": {"type": "object",
-                       "description": "Complete report draft with summary, "
-                                      "candidates, uncertainties, optional "
-                                      "fact_evidence and dismissed_links"},
+             "description": "Complete report draft with summary, "
+                            "label_prompt, candidates, uncertainties, "
+                            "optional fact_evidence and dismissed_links"},
          }, "required": ["draft"], "additionalProperties": False},
      }},
 ]

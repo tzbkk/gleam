@@ -20,10 +20,11 @@ Implements the frozen contract:
 - Run directories live directly under ``<store>/`` (no inner ``runs/``
   directory level).
 
-Inside-run layout: every new run directory contains exactly nine
+Inside-run layout: every new run directory contains exactly ten
 evidence subdirectories (``LAYOUT_DIRS``): ``rounds/``, ``observations/``
-and the seven per-source directories ``fetch_url/``, ``search_web/``,
-``github/``, ``fetch_bug/``, ``fetch_udd/``, ``repology/``, ``robots/``.
+and the eight per-source directories ``fetch_url/``, ``search_web/``,
+``github/``, ``fetch_bug/``, ``fetch_udd/``, ``repology/``,
+``fetch_metadata/``, ``robots/``.
 One round document lands at ``rounds/NNNN.json`` (written once per
 round), observations at ``observations/<sha256>.json`` (the file name IS
 the observation ID carried by the stored record and by ``run.json``),
@@ -80,13 +81,14 @@ SAFE_ID = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.+-]*$")
 #: (one rounds/ series, observations/, and one directory per
 #: evidence source).
 LAYOUT_DIRS = ("rounds", "observations", "fetch_url", "search_web",
-               "github", "fetch_bug", "fetch_udd", "repology", "robots")
+               "github", "fetch_bug", "fetch_udd", "repology",
+               "fetch_metadata", "robots")
 
 #: Per-source document directories (LAYOUT_DIRS minus the rounds/
 #: and observations/ series); the valid ``source`` values of
 #: :meth:`RunStore.write_source_document`.
 SOURCE_DIRS = ("fetch_url", "search_web", "github", "fetch_bug",
-               "fetch_udd", "repology", "robots")
+               "fetch_udd", "repology", "fetch_metadata", "robots")
 
 #: The run-root file of the investigate review step; only a run that
 #: completed with an accepted report carries it.
@@ -104,6 +106,7 @@ LABEL_SOURCE_DIRS = {
     "agent-bts": "fetch_bug",
     "agent-udd": "fetch_udd",
     "agent-repology": "repology",
+    "agent-metadata": "fetch_metadata",
 }
 
 #: Status recorded by the best-effort close-out on a mid-run write
